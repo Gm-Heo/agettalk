@@ -1121,8 +1121,13 @@ message ever carries a user name or a password; the owner enters them on the PC 
   Kotlin/Swift `KINDS`) keeps the kind off by default; the Dart app turns it on only while the Bridge announces
   `browser.credential.v1` (`ApproveV1Gates.signableWith`) and shows the request card. Kotlin/Swift still refuse it.
 - **Remembering**: `session` (in memory, ≤ 12 h, ends with the run, the lock or a site edit) or 1/7/30 days
-  (stored, bound to the site id, its origins, the agent id and its profile digest; dropped by a site edit of
-  origins or agents, a removal, the emergency lock, or a revoke on the PC or the phone).
+  (stored). Both are bound to the site id and revision, its origins, the agent id, its profile digest and the
+  approving device; dropped by **any** site edit (the revision moves; `alsoAllowOrigins` and flags included), a
+  removal, the emergency lock, a revoke on the PC or the phone, or when the approving device is revoked or loses
+  `browser.credential` (a fill also checks the device). The signed text does not list `alsoAllowOrigins`.
+- **Asking**: the page is checked against the site's origins before the phone is asked (no request for a fill
+  the page would refuse); one open request per site and agent across its runs; after a rejection the same run is
+  not asked again for 60 s.
 
 ### 13.10 Live view of the agent browser (`browser.view.v1`, 2026-12-16, gate off)
 

@@ -172,13 +172,20 @@ browser.credential on`).
 - **Store** (`bridge-storage/src/browser.rs`, schema 6): table `browser_site` (id `site-<32 hex>`, label, up to 8
   origin entries, user name and password, allowed agents ≤ 32, flags `headed`, `httpAllowed` (always false from
   the PC), `alsoAllowOrigins` ≤ 8, `tosChecked`, revision, creation time) and `browser_approval` (remembered phone
-  approvals, bound to the site id, a digest of its origins, the agent id, its profile digest and the device;
-  at most 30 days). Rows are sealed like every row (AES-GCM, AAD = store, schema, table, row id); `Debug` hides
-  the values; neither table goes into a backup. An edit is compare-and-set on the revision; an edit of origins or
-  agents drops the approvals it no longer covers in the same commit; the emergency lock drops every approval.
+  approvals, bound to the site id **and revision**, a digest of its origins, the agent id, its profile digest and
+  the device; at most 30 days). Rows are sealed like every row (AES-GCM, AAD = store, schema, table, row id);
+  `Debug` hides the values; neither table goes into a backup. An edit is compare-and-set on the revision; **any**
+  edit (label, origins, `alsoAllowOrigins`, flags, values, agents) drops the site's approvals in the same commit
+  (session approvals too: they also bind the revision); the emergency lock drops every approval, and while it is
+  on the store itself refuses a new approval or site write (decided under the same lock, so an approval signed
+  before the lock and written after it does not get in). Revoking the approving device, or taking
+  `browser.credential` from it, drops its approvals in the same commit; a fill also checks that the approving
+  device is still active and holds the permission (stored and session approvals).
 - **PC only** (admin commands `browserSiteList/Add/Edit/Remove`, `browserApprovalRevoke`; GUI screen
   "저장된 로그인"; CLI `agettalk-admin browser-site list|add|edit|remove|revoke`): the values are typed masked in
   the dialog (`Expect::SiteSecret`, wiped buffers, a new widget id per dialog) and sent once; never shown again.
+  A user name or password has **3 characters at least** (`SITE_SECRET_MIN_CHARS`, checked at entry and by the
+  daemon's decoder): a shorter value would be masked wherever its characters appear in what the agent reads.
   Origins are checked with `bridge_browser::origin` on both sides (https only, `*.domain` subdomains only, no
   wildcard over a public suffix); punycode hosts are shown in both forms, mixed scripts get a look-alike warning,
   every wildcard a subdomain warning. Saving needs `로그인 저장` typed and the terms checkbox; removing
@@ -189,27 +196,41 @@ browser.credential on`).
   the closed format of `bridge_rooms::browser_cred` (site id, revision, label, each origin ASCII and Unicode, agent
   id, remember scope `session|1d|7d|30d`). Vectors: `browserVectors` in `docs/security/approve-v1-vectors.json`
   (Rust and Dart checked; Kotlin/Swift know the kind but keep it **off**, so they refuse it).
-- **Fill** (`browser_fill_credential{site, field}`, `browser/manager.rs`, `cdp_engine.rs`): the backend checks the
-  gate, the lock, that the agent is allowed and an approval holds (else it asks the phone and answers
-  `browser.cred_approval_pending`). The page checks run in an isolated world: focused element in the main frame,
-  page origin matches an entry, https (or an owner-listed http origin for a site with `httpAllowed`), document
-  loaded and secure context, a visible enabled editable input of the right type (password field for the password,
-  text/email/tel for the user name) under a hit test at its centre. Then the context is **locked first**
-  (requests and proxied connections), both values are added to the redactor, and the value is typed with
-  `Input.insertText` and verified by its length. Result: `done`, or one error code (`browser.cred_origin`,
+- **Fill** (`browser_fill_credential{site, field}`, `browser/manager.rs`, `cdp_engine.rs`): the page is checked
+  **first** against the site's origins (`CredBackend::page_plan`: gate, lock, agent allowed, no approval looked
+  at), so the phone is never asked for a fill the page would refuse; then the backend checks that an approval
+  holds (else it asks the phone and answers `browser.cred_approval_pending`; one open request per site and agent
+  across its runs, and after a rejection the run is not asked again for 60 s), and the page is checked again with
+  the approved plan. The page checks run in an isolated world: focused element in the main frame, page origin
+  matches an entry, https (or an owner-listed http origin for a site with `httpAllowed`), document loaded
+  (`location.href` without its `#fragment` equals the frame tree's URL, so `#/login` routes work) and secure
+  context, and for https the tab's `Security.visibleSecurityStateChanged` state is known and `secure`/`neutral`/
+  `info` without a certificate error; a visible enabled editable input of the right type (password field for
+  the password, text/email/tel for the user name) under a hit test at its centre. Then the context is **locked
+  first** (requests and proxied connections), both values are added to the redactor, the field is registered for
+  masking (it stays masked even if the insert fails), emptied by a property set (no `select()`, no page handler),
+  checked to still be the focused node, and the value is typed with `Input.insertText` and verified by its length.
+  **Certificate warnings**: click, focus, type, key, select and script are refused on a tab with a certificate
+  error and on the browser's error pages, so the agent can not press through (`thisisunsafe`, "Proceed", the
+  page's own controller). **Masking fails closed**: a screenshot is not given when any box can not be computed
+  (box model, frame tree, world, script, more than 64 password fields); a filled field gone from the document or
+  not rendered needs no box. A live-view frame is dropped likewise (also when its scan ran out of budget). Result: `done`, or one error code (`browser.cred_origin`,
   `browser.cred_insecure`, `browser.cred_loading`, `browser.cred_no_field`, `browser.cred_frame`,
   `browser.cred_hidden`, `browser.cred_field_type`, `browser.cred_readonly`, `browser.cred_changed`,
   `browser.cred_verify`, `browser.cred_failed`, and the backend's `browser.cred_*`). Audit
   `browserCredentialFill site= field= agent= scheme= host= port= ok=` (no value).
-- **Not built / residual**: the phone's request card and approval sheet (the phone ignores the challenge for now;
-  the gate is off); certificate errors rely on Chrome refusing them plus `isSecureContext` (no Security domain
-  tracking); a pending navigation is seen only through `readyState` and the URL; between check and type the page
-  can change (mitigated by a re-check and lock-first); session-only approvals are not listed on the PC (they end
-  with the run, a lock or a site edit; the phone can revoke them).
+- **Not built / residual**: the signed card text does not list `alsoAllowOrigins` (the approval binds the
+  revision, so a later change of them ends it, but the phone does not show them at signing); a pending navigation
+  is seen only through `readyState` and the URL; between the last focus check and the insert the page's own
+  timers could still move the focus (mitigated by lock-first and masking before the insert); session-only
+  approvals are not listed on the PC (they end with the run, a lock, a site edit or the device; the phone can
+  revoke them); a certificate state of `neutral` (mixed passive content) is accepted.
 - **Tests**: `bridge-storage` (no plaintext on disk, AAD binding, compare-and-set, migration 5→6),
   `bridge-rooms` (vectors, closed format, gate), `bridge-daemon` fake-engine fill tests, `bridge-admin` protocol,
   `admin-view` form and dialog, and the ignored live tests `credential_fill_on_the_real_edge` /
-  `credential_fill_refuses_a_wrong_origin_on_the_real_edge` in `tests/browser_live.rs`.
+  `credential_fill_refuses_a_wrong_origin_on_the_real_edge` / `credential_fill_hash_routes_and_certificate_errors_on_the_real_edge`
+  (a self-signed https server: the warning can not be pressed through and nothing is filled on it) in
+  `tests/browser_live.rs`; `bridge-browser` proxy test of a body after `100 Continue`.
 
 ## 8. Step 6: live view (daemon)
 
