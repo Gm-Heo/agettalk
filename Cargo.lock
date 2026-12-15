@@ -121,6 +121,7 @@ name = "admin-view"
 version = "0.1.0"
 dependencies = [
  "bridge-admin",
+ "bridge-browser",
  "bridge-rooms",
  "serde_json",
  "zeroize",
@@ -709,6 +710,7 @@ dependencies = [
  "idna",
  "libc",
  "percent-encoding",
+ "png",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -755,6 +757,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

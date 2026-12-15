@@ -44,6 +44,7 @@ pub mod abandon;
 pub mod actions;
 pub mod ai_group;
 pub mod app;
+pub mod browser_site;
 pub mod config;
 pub mod convert;
 pub mod dialog;

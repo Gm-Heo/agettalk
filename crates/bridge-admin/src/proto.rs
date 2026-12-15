@@ -1393,6 +1393,8 @@ wire_enum! {
         RoomWrite = "room.write",
         RoomApprove = "room.approve",
         RoomCreate = "room.create",
+        /// Answer the agent browser's saved-login requests (step 5).
+        BrowserCredential = "browser.credential",
     }
 }
 
@@ -4546,6 +4548,17 @@ strict_enum! {
         /// End and remove a schedule (narrows; the GUI and the CLI ask for
         /// [`SCHEDULE_DELETE_WORD`]; audited).
         ScheduleDelete(ScheduleRef) = "scheduleDelete",
+        /// The agent browser's saved logins (step 5): never a value, only whether one is set.
+        BrowserSiteList(Empty) = "browserSiteList",
+        /// Save a login (widens: refused during the emergency lock; audited without values).
+        BrowserSiteAdd(BrowserSiteAdd) = "browserSiteAdd",
+        /// Change a login (refused during the emergency lock; approvals that its new origins or
+        /// agents no longer cover are removed with it).
+        BrowserSiteEdit(BrowserSiteEdit) = "browserSiteEdit",
+        /// Remove a login and its approvals (narrows; allowed during the emergency lock).
+        BrowserSiteRemove(BrowserSiteRef) = "browserSiteRemove",
+        /// Revoke a remembered phone approval (narrows).
+        BrowserApprovalRevoke(BrowserApprovalRef) = "browserApprovalRevoke",
     }
 }
 
@@ -6102,7 +6115,8 @@ impl OkResult {
             | OkResult::McpRefused(_)
             | OkResult::McpReview(_)
             | OkResult::ScheduleList(_)
-            | OkResult::ScheduleRefused(_) => None,
+            | OkResult::ScheduleRefused(_)
+            | OkResult::BrowserSiteList(_) => None,
         }
     }
 }
@@ -7601,7 +7615,11 @@ strict_struct! {
 
 wire_enum! {
     /// A permission that the PC owner may give a paired device. Off by default.
-    pub enum GrantablePermission { RoomCreate = "room.create" }
+    pub enum GrantablePermission {
+        RoomCreate = "room.create",
+        /// Answer the agent browser's saved-login requests (step 5).
+        BrowserCredential = "browser.credential",
+    }
 }
 
 strict_struct! {
@@ -7689,6 +7707,10 @@ strict_enum! {
         ScheduleResumed(ScheduleChanged) = "scheduleResumed",
         /// The schedule is ended and removed (`state` = `ended`).
         ScheduleDeleted(ScheduleChanged) = "scheduleDeleted",
+        BrowserSiteAdded(BrowserSiteChanged) = "browserSiteAdded",
+        BrowserSiteEdited(BrowserSiteChanged) = "browserSiteEdited",
+        BrowserSiteRemoved(BrowserSiteRef) = "browserSiteRemoved",
+        BrowserApprovalRevoked(BrowserApprovalRef) = "browserApprovalRevoked",
     }
 }
 
@@ -7787,6 +7809,8 @@ strict_enum! {
         ScheduleList(ScheduleListView) = "scheduleList",
         /// `schedulePause`, `scheduleResume`, `scheduleDelete`: nothing changed, and why.
         ScheduleRefused(ScheduleRefusedView) = "scheduleRefused",
+        /// Only in the answer to `browserSiteList`.
+        BrowserSiteList(BrowserSiteListView) = "browserSiteList",
     }
 }
 
@@ -7935,6 +7959,7 @@ enum ConfigRead {
     McpDetect(u64),
     McpPreview(u64),
     ScheduleList,
+    BrowserSites,
 }
 
 /// Tells two transmissions' arguments apart **inside this process**, without keeping them:
@@ -8023,6 +8048,12 @@ enum ConfigCmd {
     SchedulePause(ArgsTag),
     ScheduleResume(ArgsTag),
     ScheduleDelete(ArgsTag),
+    /// Tagged by the label only (never by a value: [`ArgsTag::id_tag`]).
+    BrowserSiteAdd(ArgsTag),
+    /// The site's ID is the tag's second part.
+    BrowserSiteEdit(ArgsTag),
+    BrowserSiteRemove(ArgsTag),
+    BrowserApprovalRevoke(ArgsTag),
 }
 
 impl ConfigCmd {
@@ -8123,6 +8154,20 @@ impl ConfigCmd {
             ConfigDone::ScheduleDeleted(c) => matches!(
                 self,
                 Self::ScheduleDelete(t) if t.1 == ArgsTag::id_tag(c.schedule_id.as_str())
+            ),
+            // A new site has no ID before the answer.
+            ConfigDone::BrowserSiteAdded(_) => matches!(self, Self::BrowserSiteAdd(_)),
+            ConfigDone::BrowserSiteEdited(c) => matches!(
+                self,
+                Self::BrowserSiteEdit(t) if t.1 == ArgsTag::id_tag(c.site_id.as_str())
+            ),
+            ConfigDone::BrowserSiteRemoved(r) => matches!(
+                self,
+                Self::BrowserSiteRemove(t) if t.1 == ArgsTag::id_tag(r.site_id.as_str())
+            ),
+            ConfigDone::BrowserApprovalRevoked(r) => matches!(
+                self,
+                Self::BrowserApprovalRevoke(t) if t.1 == ArgsTag::id_tag(r.approval_id.as_str())
             ),
         }
     }
@@ -8387,6 +8432,24 @@ impl Asked {
             Command::ScheduleDelete(r) => {
                 Asked::ConfigChange(ConfigCmd::ScheduleDelete(ArgsTag::of_schedule(r)))
             }
+            Command::BrowserSiteList(_) => Asked::ConfigRead(ConfigRead::BrowserSites),
+            Command::BrowserSiteAdd(a) => Asked::ConfigChange(ConfigCmd::BrowserSiteAdd(
+                ArgsTag(ArgsTag::id_tag(a.label.as_str()), 0),
+            )),
+            Command::BrowserSiteEdit(e) => {
+                let id = ArgsTag::id_tag(e.site_id.as_str());
+                let rev = ArgsTag::id_tag(&format!("{}:{}", e.label.as_str(), e.expected_revision));
+                Asked::ConfigChange(ConfigCmd::BrowserSiteEdit(ArgsTag(rev, id)))
+            }
+            Command::BrowserSiteRemove(r) => Asked::ConfigChange(ConfigCmd::BrowserSiteRemove(
+                ArgsTag(ArgsTag::of(r).0, ArgsTag::id_tag(r.site_id.as_str())),
+            )),
+            Command::BrowserApprovalRevoke(r) => Asked::ConfigChange(
+                ConfigCmd::BrowserApprovalRevoke(ArgsTag(
+                    ArgsTag::of(r).0,
+                    ArgsTag::id_tag(r.approval_id.as_str()),
+                )),
+            ),
         }
     }
 
@@ -8689,6 +8752,7 @@ impl SentRequest {
                 matches!(asked, Asked::ConfigChange(c) if c.is_mcp_reviewed_by(r))
             }
             OkResult::ScheduleList(_) => asked == Asked::ConfigRead(ConfigRead::ScheduleList),
+            OkResult::BrowserSiteList(_) => asked == Asked::ConfigRead(ConfigRead::BrowserSites),
             // Only about the schedule this command names.
             OkResult::ScheduleRefused(r) => matches!(
                 asked,
@@ -8925,6 +8989,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // elevation tool, a setuid or group-writable file on Unix).
         // Folder labels: one breaks the rule, or there are more than folders (`invalidProfile`).
         ErrorCode::InvalidProfile => decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
                 | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
@@ -8938,6 +9003,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | BackupCreate(_) | BackupInspect(_) | AiSettingsSet(_) | AiAgentIconClear(_)),
         ErrorCode::ForbiddenTarget => decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
                 | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
@@ -8954,6 +9020,8 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // a port below 1024 or both ports the same, a name that breaks the rule). Retention
         // periods out of range (H4).
         ErrorCode::InvalidSetting => decide!(change,
+            NotRun: BrowserSiteAdd(_) | BrowserSiteEdit(_),
+            NotAllowed: BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             // P3g2: a port below 1024, a version that is not semver.
             NotRun: McpPortSet(_) | CliVerifiedSet(_),
@@ -8975,6 +9043,8 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // for folder labels also a profile whose digest is not `expectedDigest` any more. For a
         // key replacement: no such key; for a history clear: no such AI room.
         ErrorCode::ItemNotFound => decide!(change,
+            NotRun: BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
+            NotAllowed: BrowserSiteAdd(_),
             // P4e: no such schedule (also a repeat of a lost delete).
             NotRun: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             // P3g2: no such profile (or disabled), a stale revision, a version not listed.
@@ -8992,6 +9062,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // A TLS anchor file of a profile, or a key file. For an execution profile: the
         // executable, an entry file or a folder can't be opened and measured.
         ErrorCode::FileUnreadable => decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             // P3g2: a config file that can't be used is an `mcpManual` answer, not this code.
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
@@ -9007,6 +9078,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconClear(_)),
         ErrorCode::KeyNotEncrypted | ErrorCode::KeyUnsupported => {
             decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
                 NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_)
                     | CliVerifiedRemove(_) | McpApply(_) | McpRemove(_) | McpRestore(_)
@@ -9025,6 +9097,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // For `serverKeyPrepare`: a next key is already announced (cancel or switch first).
         ErrorCode::AlreadyExists => {
             decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
                 // P3g2: a version already verified; a static token already issued.
                 NotRun: CliVerifiedSet(_) | McpStaticTokenIssue(_),
@@ -9042,6 +9115,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                     | AiSettingsSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_))
         }
         ErrorCode::KeyInUse => decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
                 | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
@@ -9056,6 +9130,8 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         ErrorCode::TooMany => decide!(change,
+            NotRun: BrowserSiteAdd(_),
+            NotAllowed: BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotRun: CliVerifiedSet(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedRemove(_) | McpApply(_)
@@ -9072,6 +9148,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // For the server key: no next key is announced, or it was announced too long ago
         // (`serverKeyActivate`), or none to cancel.
         ErrorCode::NotPending => decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
                 | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
@@ -9087,6 +9164,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         // For `serverKeyActivate`: another next key is announced than the one shown.
         ErrorCode::FingerprintMismatch => decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
                 | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
@@ -9101,6 +9179,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
                 | ServerKeyCancel(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         ErrorCode::CodeMismatch => decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
                 | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
@@ -9119,6 +9198,8 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // new key: refused too. Ending the CLIs, the retention periods and a history clear are
         // allowed during the lock.
         ErrorCode::ConfigLocked => decide!(change,
+            NotRun: BrowserSiteAdd(_) | BrowserSiteEdit(_),
+            NotAllowed: BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             // P4e: resuming widens (refused during the lock); pausing and deleting narrow.
             NotRun: ScheduleResume(_),
             NotAllowed: SchedulePause(_) | ScheduleDelete(_),
@@ -9140,6 +9221,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | BackupInspect(_)),
         // The write said that nothing was written, and nothing was put in effect.
         ErrorCode::ConfigNotSaved => decide!(change,
+            NotRun: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotRun: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotRun: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
                 | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
@@ -9153,6 +9235,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         ErrorCode::ConfigSaveUnknown => decide!(change,
+            Unclear: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             Unclear: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             Unclear: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
                 | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
@@ -9167,6 +9250,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         // A PC history clear (H4) while the room's process runs: stop it first.
         ErrorCode::RoomRunning => decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
                 | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
@@ -9182,6 +9266,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         // A backup file that doesn't open with this passphrase (or was changed).
         ErrorCode::WrongPassphrase => decide!(change,
+            NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
                 | McpApply(_) | McpRemove(_) | McpRestore(_) | McpStaticTokenIssue(_)
@@ -13084,5 +13169,253 @@ mod ai_mcp_access_tests {
             serde_json::to_string(&AiMcpAccess::OFF).unwrap(),
             r#"{"on":false,"rw":false}"#
         );
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// The agent browser's saved logins (design `agent-browser.md` step 5), PC only.
+//
+// Variants of `Command`, `OkResult` and `ConfigDone`; the daemon answers them in
+// `admin/browser_sites.rs`. Read `browserSiteList{}` → `browserSiteList{BrowserSiteListView}`
+// (never a user name or a password: only whether one is set). Changes `browserSiteAdd`,
+// `browserSiteEdit`, `browserSiteRemove`, `browserApprovalRevoke` → `configSaved{change:
+// browserSiteAdded|browserSiteEdited|browserSiteRemoved|browserApprovalRevoked}`. The values go
+// from the PC to the daemon only in `browserSiteAdd`/`browserSiteEdit` ([`SiteSecret`]: wiped
+// when dropped, hidden from `Debug`); no phone message ever carries one. Adding and editing are
+// refused during the emergency lock (`configLocked`); removing and revoking are not.
+// ------------------------------------------------------------------------------------------
+
+/// Sites in one [`BrowserSiteListView`] (the store's limit).
+pub const BROWSER_SITES_MAX: usize = 64;
+/// Remembered approvals in one [`BrowserSiteListView`].
+pub const BROWSER_APPROVALS_MAX: usize = 256;
+/// Origins of one site, and its `alsoAllowOrigins`.
+pub const BROWSER_SITE_ORIGINS_MAX: usize = 8;
+/// Agents allowed to use one site.
+pub const BROWSER_SITE_AGENTS_MAX: usize = 32;
+/// Longest user name or password.
+pub const SITE_SECRET_MAX_BYTES: usize = 1024;
+/// The typed confirmation of saving a login on the PC (the GUI's and the CLI's; the wire
+/// command has no confirmation field).
+pub const BROWSER_SITE_SAVE_WORD: &str = "로그인 저장";
+/// The typed confirmation of removing a saved login.
+pub const BROWSER_SITE_REMOVE_WORD: &str = "로그인 삭제";
+
+/// `site-` + 32 lowercase hex.
+fn is_browser_site_id(s: &str) -> bool {
+    s.strip_prefix("site-").is_some_and(|h| {
+        h.len() == 32 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// `bap-` + 1 to 124 of `A-Z a-z 0-9 . _ : -`.
+fn is_browser_approval_id(s: &str) -> bool {
+    s.len() <= 128
+        && s.strip_prefix("bap-").is_some_and(|r| {
+            !r.is_empty()
+                && r.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        })
+}
+
+/// An origin entry as typed: 1 to 300 printable ASCII characters without a space (the daemon
+/// parses and normalises it; a Unicode host is typed as punycode or left to the GUI's
+/// conversion).
+fn is_site_origin(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 300 && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// 1 to 128 bytes, no control character.
+fn is_site_label(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+}
+
+validated_string!(
+    /// A saved login's ID.
+    BrowserSiteId,
+    is_browser_site_id
+);
+validated_string!(
+    /// A remembered approval's ID.
+    BrowserApprovalId,
+    is_browser_approval_id
+);
+validated_string!(
+    /// An origin entry: `https://host[:port]` or `https://*.domain[:port]`.
+    SiteOrigin,
+    is_site_origin
+);
+validated_string!(
+    /// A saved login's name.
+    SiteLabel,
+    is_site_label
+);
+
+/// A user name or password from the PC: 0 to [`SITE_SECRET_MAX_BYTES`] bytes without a control
+/// character, wiped when dropped, `Debug` shows nothing.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct SiteSecret(Zeroizing<String>);
+
+impl SiteSecret {
+    pub fn new(s: Zeroizing<String>) -> Result<Self, ProtoError> {
+        if s.len() <= SITE_SECRET_MAX_BYTES && !s.chars().any(char::is_control) {
+            Ok(Self(s))
+        } else {
+            Err(ProtoError::Invalid("SiteSecret"))
+        }
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SiteSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl<'de> Deserialize<'de> for SiteSecret {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = SecretString::deserialize(d)?;
+        SiteSecret::new(s.0).map_err(|_| de::Error::custom("a user name or password breaks a rule"))
+    }
+}
+
+impl Serialize for SiteSecret {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+strict_struct! {
+    /// One saved login as the PC lists it: never the values, only whether each is set.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BrowserSiteView {
+        pub site_id: BrowserSiteId = "siteId",
+        pub label: SiteLabel = "label",
+        pub origins: Bounded<SiteOrigin, BROWSER_SITE_ORIGINS_MAX> = "origins",
+        pub allowed_agents: Bounded<ExecProfileId, BROWSER_SITE_AGENTS_MAX> = "allowedAgents",
+        pub headed: bool = "headed",
+        pub also_allow_origins: Bounded<SiteOrigin, BROWSER_SITE_ORIGINS_MAX> = "alsoAllowOrigins",
+        pub revision: u64 = "revision",
+        pub created_at: UnixTime = "createdAt",
+        pub has_username: bool = "hasUsername",
+        pub has_password: bool = "hasPassword",
+    }
+}
+
+strict_struct! {
+    /// One remembered phone approval (revocable here and on the phone).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BrowserApprovalView {
+        pub approval_id: BrowserApprovalId = "approvalId",
+        pub site_id: BrowserSiteId = "siteId",
+        pub agent_id: ExecProfileId = "agentId",
+        pub device_id: DeviceId = "deviceId",
+        pub granted_at: UnixTime = "grantedAt",
+        pub expires_at: UnixTime = "expiresAt",
+    }
+}
+
+strict_struct! {
+    /// `browserSiteList{}`'s answer.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BrowserSiteListView {
+        pub sites: Bounded<BrowserSiteView, BROWSER_SITES_MAX> = "sites",
+        pub approvals: Bounded<BrowserApprovalView, BROWSER_APPROVALS_MAX> = "approvals",
+        /// The `browser_credentials` feature is in effect (off: nothing is ever filled).
+        pub credentials_on: bool = "credentialsOn",
+    }
+}
+
+strict_struct! {
+    /// Save a new login. `tosChecked` must be `true` (the owner confirmed that the site's terms
+    /// allow an automated login).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BrowserSiteAdd {
+        pub label: SiteLabel = "label",
+        pub origins: Bounded<SiteOrigin, BROWSER_SITE_ORIGINS_MAX> = "origins",
+        pub username: SiteSecret = "username",
+        pub password: SiteSecret = "password",
+        pub allowed_agents: Bounded<ExecProfileId, BROWSER_SITE_AGENTS_MAX> = "allowedAgents",
+        pub headed: bool = "headed",
+        pub also_allow_origins: Bounded<SiteOrigin, BROWSER_SITE_ORIGINS_MAX> = "alsoAllowOrigins",
+        pub tos_checked: bool = "tosChecked",
+    }
+}
+
+strict_struct! {
+    /// Change a saved login whose revision is still `expectedRevision`. A `null` user name or
+    /// password keeps the stored one.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BrowserSiteEdit {
+        pub site_id: BrowserSiteId = "siteId",
+        pub expected_revision: u64 = "expectedRevision",
+        pub label: SiteLabel = "label",
+        pub origins: Bounded<SiteOrigin, BROWSER_SITE_ORIGINS_MAX> = "origins",
+        pub username: Option<SiteSecret> = "username",
+        pub password: Option<SiteSecret> = "password",
+        pub allowed_agents: Bounded<ExecProfileId, BROWSER_SITE_AGENTS_MAX> = "allowedAgents",
+        pub headed: bool = "headed",
+        pub also_allow_origins: Bounded<SiteOrigin, BROWSER_SITE_ORIGINS_MAX> = "alsoAllowOrigins",
+        pub tos_checked: bool = "tosChecked",
+    }
+}
+
+strict_struct! {
+    /// `browserSiteRemove` (its approvals go with it).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BrowserSiteRef {
+        pub site_id: BrowserSiteId = "siteId",
+    }
+}
+
+strict_struct! {
+    /// `browserApprovalRevoke`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BrowserApprovalRef {
+        pub approval_id: BrowserApprovalId = "approvalId",
+    }
+}
+
+strict_struct! {
+    /// A saved login was added or edited.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BrowserSiteChanged {
+        pub site_id: BrowserSiteId = "siteId",
+        pub revision: u64 = "revision",
+    }
+}
+
+#[cfg(test)]
+mod browser_site_tests {
+    use super::*;
+
+    #[test]
+    fn values_are_hidden_and_checked() {
+        let add: BrowserSiteAdd = serde_json::from_str(
+            r#"{"label":"Bank","origins":["https://bank.example"],"username":"me-USER-X","password":"PW-SECRET-X","allowedAgents":["exec-0123456789abcdef0123456789abcdef"],"headed":false,"alsoAllowOrigins":[],"tosChecked":true}"#,
+        )
+        .unwrap();
+        let d = format!("{add:?}");
+        assert!(!d.contains("PW-SECRET-X") && !d.contains("me-USER-X"), "{d}");
+        assert_eq!(add.password.expose(), "PW-SECRET-X");
+        for bad in [
+            r#"{"label":"Bank","origins":["https://bank.example"],"username":"a","password":"b\n","allowedAgents":[],"headed":false,"alsoAllowOrigins":[],"tosChecked":true}"#,
+            r#"{"label":"Bank","origins":["https://bank example"],"username":"a","password":"b","allowedAgents":[],"headed":false,"alsoAllowOrigins":[],"tosChecked":true}"#,
+            r#"{"label":"Bank","origins":["https://bank.example"],"username":"a","password":"b","allowedAgents":[],"headed":false,"alsoAllowOrigins":[],"tosChecked":true,"httpAllowed":true}"#,
+        ] {
+            assert!(serde_json::from_str::<BrowserSiteAdd>(bad).is_err(), "{bad}");
+        }
+        assert!(BrowserSiteId::new("site-00112233445566778899aabbccddeeff").is_ok());
+        assert!(BrowserSiteId::new("site-1").is_err());
+        assert!(BrowserApprovalId::new("bap-1").is_ok());
+        assert!(BrowserApprovalId::new("bcr-1").is_err());
     }
 }

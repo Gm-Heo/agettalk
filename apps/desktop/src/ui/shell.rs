@@ -53,6 +53,8 @@ pub enum Screen {
     Mcp,
     /// The AI agents' schedules: list, pause, resume, delete; never approve (P4e).
     Schedules,
+    /// The agent browser's saved logins and remembered approvals (step 5).
+    BrowserSites,
     SshKeys,
     HostKeys,
     ApprovalKeys,
@@ -64,7 +66,7 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 18] = [
+    pub const ALL: [Screen; 19] = [
         Screen::Status,
         Screen::Devices,
         Screen::Pairing,
@@ -77,6 +79,7 @@ impl Screen {
         Screen::AiChat,
         Screen::Mcp,
         Screen::Schedules,
+        Screen::BrowserSites,
         Screen::SshKeys,
         Screen::HostKeys,
         Screen::ApprovalKeys,
@@ -110,6 +113,7 @@ impl Screen {
             Screen::AiChat => ("AI 채팅 설정", "AI 채팅"),
             Screen::Mcp => ("MCP 연결", "MCP"),
             Screen::Schedules => ("AI 예약", "예약"),
+            Screen::BrowserSites => ("저장된 로그인", "로그인"),
             Screen::SshKeys => ("SSH 키", "SSH"),
             Screen::HostKeys => ("호스트 키", "호스트"),
             Screen::ApprovalKeys => ("승인 키", "승인 키"),
@@ -133,6 +137,7 @@ impl Screen {
             Screen::AiChat => "AI chat settings",
             Screen::Mcp => "MCP connection",
             Screen::Schedules => "AI schedules",
+            Screen::BrowserSites => "Saved logins",
             Screen::SshKeys => "SSH keys",
             Screen::HostKeys => "Host keys",
             Screen::ApprovalKeys => "Approval keys",
@@ -151,6 +156,7 @@ impl Screen {
             Screen::Mcp => Some(ConfigScreen::Mcp),
             // P4e: `scheduleList`, read when the screen opens (PROTOCOL §13.6 appendix).
             Screen::Schedules => Some(ConfigScreen::Schedules),
+            Screen::BrowserSites => Some(ConfigScreen::BrowserSites),
             Screen::SshKeys => Some(ConfigScreen::SshKeys),
             Screen::HostKeys => Some(ConfigScreen::HostKeys),
             Screen::ApprovalKeys => Some(ConfigScreen::ApprovalKeys),
@@ -183,6 +189,7 @@ impl Screen {
                 | Screen::ApprovalKeys
                 | Screen::Mcp
                 | Screen::Schedules
+                | Screen::BrowserSites
         )
     }
 }

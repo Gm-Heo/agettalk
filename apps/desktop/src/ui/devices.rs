@@ -8,7 +8,7 @@ use std::time::Instant;
 use admin_view::actions::UserAction;
 use admin_view::config::{ConfigScreen, ConfigTarget};
 use admin_view::text;
-use bridge_admin::proto::Permission;
+use bridge_admin::proto::{GrantablePermission, Permission};
 use eframe::egui::{RichText, Ui};
 
 use super::{Frame, Probe, UiAction, earlier_results, result_lines, theme};
@@ -114,6 +114,12 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
                 .iter()
                 .any(|p| p.known() == Some(Permission::RoomCreate));
             ui.weak(text::room_create_line(room_create));
+            let browser_cred = device
+                .permissions
+                .as_slice()
+                .iter()
+                .any(|p| p.known() == Some(Permission::BrowserCredential));
+            ui.weak(text::browser_credential_line(browser_cred));
             // Its newest change isn't known to be on disk: the permission may come back at
             // the next start, so taking it is offered again.
             let unclear = model.permission_unclear(device.device_id, list.instance);
@@ -138,9 +144,12 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
                 }
                 // Give or take room.create: its own dialog, bound to this ID and this run.
                 // Giving is refused during the emergency lock.
-                if let Some(target) =
-                    ConfigTarget::permission_set(device, !room_create, list.instance)
-                {
+                if let Some(target) = ConfigTarget::permission_set(
+                    device,
+                    GrantablePermission::RoomCreate,
+                    !room_create,
+                    list.instance,
+                ) {
                     let label = if room_create {
                         "방 만들기 권한 빼기…"
                     } else {
@@ -154,7 +163,12 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
                 }
                 if unclear
                     && !room_create
-                    && let Some(target) = ConfigTarget::permission_set(device, false, list.instance)
+                    && let Some(target) = ConfigTarget::permission_set(
+                        device,
+                        GrantablePermission::RoomCreate,
+                        false,
+                        list.instance,
+                    )
                     && ui
                         .add_enabled(
                             can_permission(false),
@@ -163,6 +177,24 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
                         .clicked()
                 {
                     frame.act(UiAction::OpenConfig(Box::new(target)));
+                }
+                // Give or take browser.credential (step 5): the same dialog, its own words.
+                if let Some(target) = ConfigTarget::permission_set(
+                    device,
+                    GrantablePermission::BrowserCredential,
+                    !browser_cred,
+                    list.instance,
+                ) {
+                    let label = if browser_cred {
+                        "로그인 승인 권한 빼기…"
+                    } else {
+                        "로그인 승인 권한 주기…"
+                    };
+                    let allowed =
+                        can_permission(!browser_cred) && (browser_cred || !vm.config_locked());
+                    if ui.add_enabled(allowed, theme::button(label)).clicked() {
+                        frame.act(UiAction::OpenConfig(Box::new(target)));
+                    }
                 }
             });
         });

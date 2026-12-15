@@ -274,6 +274,21 @@ pub(crate) async fn confirm_and_send_with(
                 };
                 dialog.set_typed(i, &typed);
             }
+            // A saved login's value: typed masked here only, never an argument.
+            Expect::SiteSecret => {
+                if let Err(code) = console::require_interactive(ctx.console) {
+                    return code;
+                }
+                match ctx.console.read_secret(prompt.label) {
+                    Some(v) if Expect::SiteSecret.met(&v) => dialog.set_typed(i, &v),
+                    Some(_) => {
+                        return ctx.show(&not_run(vec![
+                            "값은 1~1024바이트이고 제어 문자가 없어야 합니다.".to_owned(),
+                        ]));
+                    }
+                    None => return ctx.show(&not_run(vec!["취소했습니다.".to_owned()])),
+                }
+            }
             // The approval code has its own command.
             Expect::SixDigits => return ctx.show(&internal()),
         }

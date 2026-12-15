@@ -631,6 +631,9 @@ fn nothing_is_written_without_a_confirmed_action() {
                 ) | (
                     ConfigList::Schedules,
                     Some(bridge_admin::proto::Command::ScheduleList(_))
+                ) | (
+                    ConfigList::BrowserSites,
+                    Some(bridge_admin::proto::Command::BrowserSiteList(_))
                 )
             );
             assert!(read, "{list:?}");
@@ -1487,9 +1490,9 @@ fn room_create_is_given_with_a_typed_yes_and_taken_with_the_button() {
     let items = page.items.as_slice();
     let active = items.iter().find(|d| d.device_id.to_string() == a).unwrap();
     let revoked = items.iter().find(|d| d.device_id.to_string() == b).unwrap();
-    assert!(ConfigTarget::permission_set(revoked, true, r1()).is_none());
+    assert!(ConfigTarget::permission_set(revoked, GrantablePermission::RoomCreate, true, r1()).is_none());
 
-    let give = ConfigTarget::permission_set(active, true, r1()).unwrap();
+    let give = ConfigTarget::permission_set(active, GrantablePermission::RoomCreate, true, r1()).unwrap();
     assert!(give.loosens());
     let mut d = dialog(give, t0);
     assert_eq!(d.prompts().len(), 1);
@@ -1507,13 +1510,30 @@ fn room_create_is_given_with_a_typed_yes_and_taken_with_the_button() {
         ))
     );
 
-    let take = ConfigTarget::permission_set(active, false, r1()).unwrap();
+    let take = ConfigTarget::permission_set(active, GrantablePermission::RoomCreate, false, r1()).unwrap();
     assert!(!take.loosens());
     let d = dialog(take, t0);
     assert!(d.prompts().is_empty());
     assert!(matches!(
         d.confirm(),
         Some(ConfigChange::DevicePermissionSet(p)) if !p.granted
+    ));
+    // browser.credential: its own words, its own permission on the wire.
+    let give = ConfigTarget::permission_set(active, GrantablePermission::BrowserCredential, true, r1())
+        .unwrap();
+    assert!(give.loosens());
+    let mut d = dialog(give, t0);
+    assert_eq!(d.prompts().len(), 1);
+    assert!(
+        d.lines().iter().any(|l| l.contains("browser.credential")),
+        "{:?}",
+        d.lines()
+    );
+    d.set_typed(0, "yes");
+    assert!(matches!(
+        d.confirm(),
+        Some(ConfigChange::DevicePermissionSet(p))
+            if p.granted && p.permission == GrantablePermission::BrowserCredential
     ));
 }
 

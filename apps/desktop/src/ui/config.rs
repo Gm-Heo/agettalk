@@ -97,6 +97,8 @@ pub struct ConfigUi {
     pub mcp_port: String,
     pub mcp_adapter: Option<McpAdapter>,
     pub mcp_version: String,
+    /// The saved-login form (step 5). Never a value: those are typed in the dialog.
+    pub browser_site: Option<super::browser_sites::SiteFormUi>,
 }
 
 /// Whether the owner may open a change's dialog on `screen` now: not while another dialog is

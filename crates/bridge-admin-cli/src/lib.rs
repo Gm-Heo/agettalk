@@ -9,6 +9,7 @@ pub mod activity_run;
 pub mod ai_run;
 pub mod args;
 pub mod backup_run;
+pub mod browser_site_run;
 pub mod codes;
 pub mod config_args;
 pub mod config_run;

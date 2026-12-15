@@ -13,6 +13,7 @@
 
 use std::time::Duration;
 
+use bridge_admin::proto::GrantablePermission;
 use bridge_admin::proto::{
     AbandonRisk, AbandonWhy, ActionState, AppliedPersistence, ApprovalKeyRef, ApprovalKeyStatus,
     ApprovalKeyView, ApprovalStop, AttemptProblem, AuditDevice, AuditEvent, AuthMethod, ConfigDone,
@@ -617,6 +618,7 @@ pub fn ok_result(ok: &OkResult) -> String {
         ),
         // P4e: the AI talk group's schedules.
         OkResult::ScheduleList(_) => "AI 예약 목록을 읽었습니다.".to_owned(),
+        OkResult::BrowserSiteList(_) => "저장된 로그인 목록을 읽었습니다(값은 보이지 않습니다).".to_owned(),
         OkResult::ScheduleRefused(r) => format!(
             "Bridge가 이 작업을 실행하지 않았습니다(바뀐 것 없음): {} ({})",
             schedule_refusal(r.reason),
@@ -821,13 +823,34 @@ pub fn config_saved(s: &ConfigSaved) -> String {
             "예약을 삭제했습니다: {}. 더 이상 실행되지 않습니다",
             safe_name(c.schedule_id.as_str())
         ),
+        ConfigDone::BrowserSiteAdded(c) => format!(
+            "로그인을 저장했습니다: {} (처음 쓸 때 휴대폰 승인이 필요합니다)",
+            safe_name(c.site_id.as_str())
+        ),
+        ConfigDone::BrowserSiteEdited(c) => format!(
+            "로그인을 바꿨습니다: {} (판 {}). 주소나 에이전트가 바뀐 승인은 취소되었습니다",
+            safe_name(c.site_id.as_str()),
+            c.revision
+        ),
+        ConfigDone::BrowserSiteRemoved(r) => format!(
+            "로그인을 삭제했습니다: {} (그 승인도 함께 취소되었습니다)",
+            safe_name(r.site_id.as_str())
+        ),
+        ConfigDone::BrowserApprovalRevoked(r) => format!(
+            "로그인 사용 승인을 취소했습니다: {}",
+            safe_name(r.approval_id.as_str())
+        ),
         ConfigDone::BackupRestored(r) => format!(
             "백업을 복원했습니다: 프로필 {}개와 SSH 키 {}개를 더했고, 이미 같은 내용이 있던 {}개는 그대로 두었습니다. 복원한 프로필의 SSH 호스트 키는 처음 접속할 때 PC에서 다시 승인해야 합니다",
             r.profiles, r.ssh_keys, r.skipped
         ),
         ConfigDone::DevicePermissionSet(p) => format!(
-            "기기 {}의 방 만들기 권한을 {}. 연결 중인 휴대폰에도 다음 요청부터 적용됩니다",
+            "기기 {}의 {} 권한을 {}. 연결 중인 휴대폰에도 다음 요청부터 적용됩니다",
             p.device_id,
+            match p.permission {
+                GrantablePermission::RoomCreate => "방 만들기",
+                GrantablePermission::BrowserCredential => "로그인 승인",
+            },
             if p.granted {
                 "주었습니다"
             } else {
@@ -1688,6 +1711,7 @@ pub fn permission(p: &Label<Permission>) -> &'static str {
         Some(Permission::RoomWrite) => "방 쓰기",
         Some(Permission::RoomApprove) => "방 승인",
         Some(Permission::RoomCreate) => "방 만들기",
+        Some(Permission::BrowserCredential) => "로그인 승인",
         None => "알 수 없는 권한",
     }
 }
@@ -1865,6 +1889,8 @@ pub fn audit_event(e: &Label<AuditEvent>) -> &'static str {
             "scheduleChanged" => "예약 작업 변경(일시정지·재개·삭제)",
             // Phone attachments (design `attachments.md` §5.2): ids, kind, size and digest only.
             "attachPlaced" => "휴대폰 첨부를 방 폴더에 저장",
+            "browserCredentialFill" => "에이전트 브라우저에 저장된 로그인 입력",
+            "browserCredentialApproval" => "저장된 로그인 사용 승인·취소",
             _ => "알 수 없는 사건",
         },
     }
@@ -2020,6 +2046,7 @@ pub fn config_list_name(screen: ConfigScreen) -> &'static str {
         ConfigScreen::McpDetect => "버전 감지 결과",
         ConfigScreen::McpPreview => "설정 미리보기",
         ConfigScreen::Schedules => "AI 예약 목록",
+        ConfigScreen::BrowserSites => "저장된 로그인 목록",
     }
 }
 
@@ -3326,17 +3353,85 @@ pub const ROOM_CREATE_WARNING: [&str; 2] = [
     "휴대폰을 잃어버렸거나 믿을 수 없으면 주지 마세요. 언제든 이 화면에서 뺄 수 있습니다.",
 ];
 pub const PERMISSION_PROMPT: &str = "방 만들기 권한을 주려면 yes를 입력하세요";
+pub const BROWSER_CREDENTIAL_WARNING: [&str; 2] = [
+    "이 기기에서 AI 에이전트의 저장된 로그인 사용을 승인할 수 있게 됩니다(승인은 최대 30일 기억). 연결 중이면 다음 요청부터 바로 적용됩니다.",
+    "휴대폰을 잃어버렸거나 믿을 수 없으면 주지 마세요. 언제든 이 화면에서 뺄 수 있습니다.",
+];
+pub const BROWSER_CREDENTIAL_PROMPT: &str = "로그인 승인 권한을 주려면 yes를 입력하세요";
 
-pub fn permission_lines(id: &DeviceId, name: &str, granted: bool) -> Vec<String> {
-    vec![
-        format!("기기: {name} ({id})"),
-        if granted {
-            "방 만들기(room.create) 권한을 줍니다.".to_owned()
-        } else {
+// Step 5: the saved logins.
+pub const BROWSER_SITE_USERNAME_PROMPT: &str = "사용자 이름(가려서 입력)";
+pub const BROWSER_SITE_PASSWORD_PROMPT: &str = "비밀번호(가려서 입력)";
+pub const BROWSER_SITE_SAVE_PROMPT: &str = "저장하려면 다음 말을 그대로 입력하세요";
+pub const BROWSER_SITE_REMOVE_PROMPT: &str = "삭제하려면 다음 말을 그대로 입력하세요";
+pub const BROWSER_SITE_SAVE_WARNING: &str = "에이전트는 값을 보지 못하지만, 이 주소의 로그인 칸에 입력하게 할 수 있습니다. 믿을 수 있는 에이전트와 사이트만 고르세요.";
+pub const BROWSER_SITES_TITLE: &str = "저장된 로그인";
+pub const BROWSER_SITES_NOTES: [&str; 3] = [
+    "에이전트 브라우저가 대신 입력할 로그인입니다. 값은 PC에서만 입력하고, 다시 보이지 않으며, 백업에 들어가지 않습니다.",
+    "에이전트가 처음 쓸 때 휴대폰에서 승인합니다(이번 실행만·1일·7일·30일 기억). 기억된 승인은 아래에서 취소할 수 있습니다.",
+    "긴급 차단 중에는 저장·수정할 수 없고, 삭제와 승인 취소만 됩니다.",
+];
+pub const BROWSER_SITES_EMPTY: &str = "저장된 로그인이 없습니다.";
+pub const BROWSER_SITES_OFF: &str = "로그인 대신 입력 기능(browser_credentials)이 꺼져 있습니다: 저장은 되지만 입력은 되지 않습니다.";
+pub const BROWSER_APPROVALS_TITLE: &str = "기억된 휴대폰 승인";
+
+/// A grantable permission's name in the dialogs.
+pub fn permission_name(p: GrantablePermission) -> &'static str {
+    match p {
+        GrantablePermission::RoomCreate => "방 만들기(room.create)",
+        GrantablePermission::BrowserCredential => "로그인 승인(browser.credential)",
+    }
+}
+
+pub fn permission_title(p: GrantablePermission, granted: bool) -> &'static str {
+    match (p, granted) {
+        (GrantablePermission::RoomCreate, true) => "방 만들기 권한 주기",
+        (GrantablePermission::RoomCreate, false) => "방 만들기 권한 빼기",
+        (GrantablePermission::BrowserCredential, true) => "로그인 승인 권한 주기",
+        (GrantablePermission::BrowserCredential, false) => "로그인 승인 권한 빼기",
+    }
+}
+
+pub fn permission_warning(p: GrantablePermission) -> &'static [&'static str] {
+    match p {
+        GrantablePermission::RoomCreate => &ROOM_CREATE_WARNING,
+        GrantablePermission::BrowserCredential => &BROWSER_CREDENTIAL_WARNING,
+    }
+}
+
+pub fn permission_prompt(p: GrantablePermission) -> &'static str {
+    match p {
+        GrantablePermission::RoomCreate => PERMISSION_PROMPT,
+        GrantablePermission::BrowserCredential => BROWSER_CREDENTIAL_PROMPT,
+    }
+}
+
+pub fn permission_lines(
+    id: &DeviceId,
+    name: &str,
+    p: GrantablePermission,
+    granted: bool,
+) -> Vec<String> {
+    let what = match (p, granted) {
+        (_, true) => format!("{} 권한을 줍니다.", permission_name(p)),
+        (GrantablePermission::RoomCreate, false) => {
             "방 만들기(room.create) 권한을 뺍니다. 이미 만든 방은 그대로 있고, 새 방은 만들 수 없습니다."
                 .to_owned()
-        },
-    ]
+        }
+        (GrantablePermission::BrowserCredential, false) => {
+            "로그인 승인(browser.credential) 권한을 뺍니다. 이 기기로는 새 로그인 요청을 승인할 수 없습니다(이미 기억된 승인은 저장된 로그인 화면에서 취소하세요)."
+                .to_owned()
+        }
+    };
+    vec![format!("기기: {name} ({id})"), what]
+}
+
+pub fn browser_credential_line(granted: bool) -> &'static str {
+    if granted {
+        "로그인 승인 권한: 있음"
+    } else {
+        "로그인 승인 권한: 없음(기본)"
+    }
 }
 
 pub const NETWORK_INTRO: &str = "Bridge가 어디에서 휴대폰의 연결을 기다릴지 정합니다. 이 PC에서만 바꿀 수 있고, 바꿀 때마다 감사 기록에 남습니다. 기본은 이 PC 안(127.0.0.1)에서만 받는 것입니다.";

@@ -58,6 +58,13 @@ use bridge_admin::proto::{
     McpVerifiedView, McpVersionText,
 };
 use bridge_admin::proto::{ScheduleAdminView, ScheduleListView, ScheduleRef};
+use bridge_admin::proto::{
+    BROWSER_SITE_REMOVE_WORD, BROWSER_SITE_SAVE_WORD, BrowserApprovalRef, BrowserApprovalView,
+    BrowserSiteAdd, BrowserSiteEdit, BrowserSiteListView, BrowserSiteRef, BrowserSiteView,
+    SiteSecret,
+};
+
+use crate::browser_site::SiteDraft;
 use bridge_admin::transport::RequestError;
 pub use zeroize::Zeroizing;
 
@@ -107,10 +114,12 @@ pub enum ConfigScreen {
     McpPreview,
     /// The AI talk group's schedules (P4e): `scheduleList`, read when the screen opens.
     Schedules,
+    /// The agent browser's saved logins (step 5): `browserSiteList`, read when it opens.
+    BrowserSites,
 }
 
 impl ConfigScreen {
-    pub const ALL: [ConfigScreen; 20] = [
+    pub const ALL: [ConfigScreen; 21] = [
         ConfigScreen::Profiles,
         ConfigScreen::SshKeys,
         ConfigScreen::HostKeys,
@@ -131,6 +140,7 @@ impl ConfigScreen {
         ConfigScreen::McpDetect,
         ConfigScreen::McpPreview,
         ConfigScreen::Schedules,
+        ConfigScreen::BrowserSites,
     ];
 
     /// The lists that the screen shows. The profile form picks keys from the key list.
@@ -163,6 +173,8 @@ impl ConfigScreen {
             ConfigScreen::McpDetect => &[ConfigScreen::McpDetect],
             ConfigScreen::McpPreview => &[ConfigScreen::McpPreview],
             ConfigScreen::Schedules => &[ConfigScreen::Schedules],
+            // The form picks agents from the participants.
+            ConfigScreen::BrowserSites => &[ConfigScreen::BrowserSites, ConfigScreen::AiParticipants],
             ConfigScreen::Activity => &[ConfigScreen::Activity, ConfigScreen::Retention],
             ConfigScreen::Retention => &[ConfigScreen::Retention],
             ConfigScreen::ServerKeys => &[ConfigScreen::ServerKeys],
@@ -215,6 +227,8 @@ pub enum ConfigList {
     },
     /// `scheduleList` (P4e).
     Schedules,
+    /// `browserSiteList` (step 5).
+    BrowserSites,
 }
 
 impl ConfigList {
@@ -242,6 +256,7 @@ impl ConfigList {
             ConfigScreen::Network | ConfigScreen::DevicePermissions => ConfigList::Network,
             ConfigScreen::McpDetect | ConfigScreen::McpPreview => ConfigList::McpStatus,
             ConfigScreen::Schedules => ConfigList::Schedules,
+            ConfigScreen::BrowserSites => ConfigList::BrowserSites,
         }
     }
 
@@ -265,6 +280,7 @@ impl ConfigList {
             ConfigList::McpDetect { .. } => ConfigScreen::McpDetect,
             ConfigList::McpPreview { .. } => ConfigScreen::McpPreview,
             ConfigList::Schedules => ConfigScreen::Schedules,
+            ConfigList::BrowserSites => ConfigScreen::BrowserSites,
         }
     }
 
@@ -301,6 +317,7 @@ impl ConfigList {
                 profile_id: profile_id.clone(),
             }),
             ConfigList::Schedules => Command::ScheduleList(Empty {}),
+            ConfigList::BrowserSites => Command::BrowserSiteList(Empty {}),
         })
     }
 }
@@ -425,6 +442,8 @@ pub struct ConfigLists {
     pub mcp_preview: Listed<McpPreviewView>,
     /// `scheduleList` (P4e).
     pub schedules: Listed<ScheduleListView>,
+    /// `browserSiteList` (step 5).
+    pub browser_sites: Listed<BrowserSiteListView>,
 }
 
 impl ConfigLists {
@@ -446,6 +465,7 @@ impl ConfigLists {
             ConfigScreen::AiModels => self.ai_models.wants(current),
             ConfigScreen::Mcp => self.mcp.wants(current),
             ConfigScreen::Schedules => self.schedules.wants(current),
+            ConfigScreen::BrowserSites => self.browser_sites.wants(current),
             // Screens whose lists are read one by one, and the reads that only a click asks for.
             ConfigScreen::AiChat
             | ConfigScreen::DevicePermissions
@@ -474,6 +494,7 @@ impl ConfigLists {
             ConfigScreen::McpDetect => self.mcp_detect.waiting = waiting,
             ConfigScreen::McpPreview => self.mcp_preview.waiting = waiting,
             ConfigScreen::Schedules => self.schedules.waiting = waiting,
+            ConfigScreen::BrowserSites => self.browser_sites.waiting = waiting,
             ConfigScreen::AiChat | ConfigScreen::DevicePermissions => {}
         }
     }
@@ -548,6 +569,7 @@ impl ConfigLists {
                 ConfigScreen::McpDetect => self.mcp_detect.reload(),
                 ConfigScreen::McpPreview => self.mcp_preview.reload(),
                 ConfigScreen::Schedules => self.schedules.reload(),
+                ConfigScreen::BrowserSites => self.browser_sites.reload(),
                 ConfigScreen::AiChat | ConfigScreen::DevicePermissions => {}
             }
         }
@@ -754,6 +776,10 @@ impl ConfigLists {
                 store(&mut self.schedules, instance, view);
                 None
             }
+            (ConfigList::BrowserSites, OkResult::BrowserSiteList(view)) => {
+                store(&mut self.browser_sites, instance, view);
+                None
+            }
             (_, _) => {
                 self.set_problem(screen, text::config_list_unexpected(what));
                 None
@@ -781,6 +807,7 @@ impl ConfigLists {
             ConfigScreen::McpDetect => self.mcp_detect.take_dirty(),
             ConfigScreen::McpPreview => self.mcp_preview.take_dirty(),
             ConfigScreen::Schedules => self.schedules.take_dirty(),
+            ConfigScreen::BrowserSites => self.browser_sites.take_dirty(),
             ConfigScreen::AiChat | ConfigScreen::DevicePermissions => false,
         }
     }
@@ -805,6 +832,7 @@ impl ConfigLists {
             ConfigScreen::McpDetect => &mut self.mcp_detect.problem,
             ConfigScreen::McpPreview => &mut self.mcp_preview.problem,
             ConfigScreen::Schedules => &mut self.schedules.problem,
+            ConfigScreen::BrowserSites => &mut self.browser_sites.problem,
             ConfigScreen::AiChat | ConfigScreen::DevicePermissions => return,
         };
         *slot = Some(problem);
@@ -904,6 +932,12 @@ pub enum ConfigChange {
     McpStaticTokenRevoke(ExecProfileRef),
     /// P4e: an AI talk group schedule (`schedule::request` makes the payload). The PC never
     /// approves one.
+    /// Step 5: the agent browser's saved logins. The values are in the command (wiped on
+    /// drop, never printed).
+    BrowserSiteAdd(BrowserSiteAdd),
+    BrowserSiteEdit(BrowserSiteEdit),
+    BrowserSiteRemove(BrowserSiteRef),
+    BrowserApprovalRevoke(BrowserApprovalRef),
     SchedulePause(ScheduleRef),
     ScheduleResume(ScheduleRef),
     ScheduleDelete(ScheduleRef),
@@ -1037,6 +1071,10 @@ impl ConfigChange {
             ConfigChange::SchedulePause(_)
             | ConfigChange::ScheduleResume(_)
             | ConfigChange::ScheduleDelete(_) => ConfigScreen::Schedules,
+            ConfigChange::BrowserSiteAdd(_)
+            | ConfigChange::BrowserSiteEdit(_)
+            | ConfigChange::BrowserSiteRemove(_)
+            | ConfigChange::BrowserApprovalRevoke(_) => ConfigScreen::BrowserSites,
         }
     }
 
@@ -1088,6 +1126,10 @@ impl ConfigChange {
             ConfigChange::SchedulePause(r) => Command::SchedulePause(r),
             ConfigChange::ScheduleResume(r) => Command::ScheduleResume(r),
             ConfigChange::ScheduleDelete(r) => Command::ScheduleDelete(r),
+            ConfigChange::BrowserSiteAdd(a) => Command::BrowserSiteAdd(a),
+            ConfigChange::BrowserSiteEdit(e) => Command::BrowserSiteEdit(e),
+            ConfigChange::BrowserSiteRemove(r) => Command::BrowserSiteRemove(r),
+            ConfigChange::BrowserApprovalRevoke(r) => Command::BrowserApprovalRevoke(r),
         }
     }
 }
@@ -1202,6 +1244,7 @@ enum Target {
     /// Give or take `room.create`. `name`: the device as listed, for the dialog.
     Permission {
         device_id: DeviceId,
+        permission: GrantablePermission,
         granted: bool,
         name: String,
     },
@@ -1308,6 +1351,21 @@ enum Target {
         view: Box<ScheduleAdminView>,
         action: ScheduleAction,
     },
+    /// Step 5: save a new login. The user name and the password are typed in the dialog.
+    BrowserSiteAdd {
+        draft: Box<SiteDraft>,
+        agent_names: Vec<String>,
+    },
+    /// Step 5: change a listed login; each value is typed only when it changes.
+    BrowserSiteEdit {
+        view: Box<BrowserSiteView>,
+        draft: Box<SiteDraft>,
+        agent_names: Vec<String>,
+        new_username: bool,
+        new_password: bool,
+    },
+    BrowserSiteRemove(Box<BrowserSiteView>),
+    BrowserApprovalRevoke(Box<BrowserApprovalView>),
 }
 
 impl Target {
@@ -1400,6 +1458,9 @@ impl Target {
             | Target::RoomRemove(_) => false,
             // P4e: resuming makes runs happen again; pausing and deleting only narrow.
             Target::Schedule { action, .. } => action.loosens(),
+            // Step 5: saving a login widens what an agent can do; removing only narrows.
+            Target::BrowserSiteAdd { .. } | Target::BrowserSiteEdit { .. } => true,
+            Target::BrowserSiteRemove(_) | Target::BrowserApprovalRevoke(_) => false,
         }
     }
 
@@ -1449,6 +1510,10 @@ impl Target {
             | Target::McpTokenRevoke(_)
             | Target::McpReview { .. } => ConfigScreen::Mcp,
             Target::Schedule { .. } => ConfigScreen::Schedules,
+            Target::BrowserSiteAdd { .. }
+            | Target::BrowserSiteEdit { .. }
+            | Target::BrowserSiteRemove(_)
+            | Target::BrowserApprovalRevoke(_) => ConfigScreen::BrowserSites,
         }
     }
 
@@ -1860,14 +1925,21 @@ impl ConfigTarget {
         self.target.firewall_step()
     }
 
-    /// Give (`granted`) or take `room.create` of a listed device that is not revoked.
-    pub fn permission_set(device: &Device, granted: bool, run: Option<InstanceId>) -> Option<Self> {
+    /// Give (`granted`) or take a grantable permission (`room.create`, `browser.credential`)
+    /// of a listed device that is not revoked.
+    pub fn permission_set(
+        device: &Device,
+        permission: GrantablePermission,
+        granted: bool,
+        run: Option<InstanceId>,
+    ) -> Option<Self> {
         if !matches!(device.revocation, Revocation::NotRevoked(_)) {
             return None;
         }
         Some(ConfigTarget::listed(
             Target::Permission {
                 device_id: device.device_id,
+                permission,
                 granted,
                 name: text::device_name(device.name.as_ref().map(|n| n.as_str())),
             },
@@ -2260,6 +2332,50 @@ impl ConfigTarget {
 
     /// P4e: pause, resume or delete a listed schedule. `Err`: the action doesn't fit its state
     /// (the reason to show, [`crate::schedule::allowed`]). The PC never approves a schedule.
+    /// Step 5: save a new login from a checked form. `agent_names`: shown for each agent.
+    pub fn browser_site_add(
+        draft: SiteDraft,
+        agent_names: Vec<String>,
+        run: Option<InstanceId>,
+    ) -> Self {
+        ConfigTarget::listed(
+            Target::BrowserSiteAdd {
+                draft: Box::new(draft),
+                agent_names,
+            },
+            run,
+        )
+    }
+
+    /// Step 5: change a listed login (bound to its revision and to the run of the list).
+    pub fn browser_site_edit(
+        view: &BrowserSiteView,
+        draft: SiteDraft,
+        agent_names: Vec<String>,
+        new_username: bool,
+        new_password: bool,
+        run: Option<InstanceId>,
+    ) -> Self {
+        ConfigTarget::listed(
+            Target::BrowserSiteEdit {
+                view: Box::new(view.clone()),
+                draft: Box::new(draft),
+                agent_names,
+                new_username,
+                new_password,
+            },
+            run,
+        )
+    }
+
+    pub fn browser_site_remove(view: &BrowserSiteView, run: Option<InstanceId>) -> Self {
+        ConfigTarget::listed(Target::BrowserSiteRemove(Box::new(view.clone())), run)
+    }
+
+    pub fn browser_approval_revoke(view: &BrowserApprovalView, run: Option<InstanceId>) -> Self {
+        ConfigTarget::listed(Target::BrowserApprovalRevoke(Box::new(view.clone())), run)
+    }
+
     pub fn schedule(
         view: &ScheduleAdminView,
         action: ScheduleAction,
@@ -2337,6 +2453,9 @@ pub enum Expect {
     /// A backup's passphrase: 12 to 1024 bytes, no control character. A secret: drawn masked,
     /// kept only in `Zeroizing` buffers, never printed.
     Passphrase,
+    /// A saved login's user name or password: 1 to 1024 bytes, no control character. A secret
+    /// like [`Expect::Passphrase`].
+    SiteSecret,
 }
 
 impl Expect {
@@ -2345,12 +2464,19 @@ impl Expect {
             Expect::Exact(expected) => !expected.is_empty() && typed == expected,
             Expect::SixDigits => typed.len() == 6 && typed.bytes().all(|b| b.is_ascii_digit()),
             Expect::Passphrase => BackupPassphrase::new(typed).is_ok(),
+            Expect::SiteSecret => {
+                !typed.is_empty()
+                    && SiteSecret::new(Zeroizing::new(typed.to_owned())).is_ok()
+            }
         }
     }
 
     /// Drawn masked.
     pub fn secret(&self) -> bool {
-        matches!(self, Expect::SixDigits | Expect::Passphrase)
+        matches!(
+            self,
+            Expect::SixDigits | Expect::Passphrase | Expect::SiteSecret
+        )
     }
 }
 
@@ -2475,8 +2601,12 @@ impl ConfigDialog {
             Target::ApprovalRevoke(_) => "승인 키 폐기",
             Target::RoomRemove(_) => "방 지우기",
             Target::NetworkSet { .. } => "네트워크 설정 저장",
-            Target::Permission { granted: true, .. } => "방 만들기 권한 주기",
-            Target::Permission { .. } => "방 만들기 권한 빼기",
+            Target::Permission {
+                granted: true,
+                permission,
+                ..
+            } => text::permission_title(*permission, true),
+            Target::Permission { permission, .. } => text::permission_title(*permission, false),
             Target::ExecCreate(_) => "AI CLI 프로필 등록",
             Target::ExecUpdate { .. } => "AI CLI 프로필 수정",
             Target::ExecReapprove(_) => "AI CLI 프로필 재승인",
@@ -2501,6 +2631,10 @@ impl ConfigDialog {
             Target::McpTokenRevoke(_) => text::MCP_TOKEN_REVOKE_TITLE,
             Target::McpReview { review, .. } => text::mcp_review_title(review.action),
             Target::Schedule { action, .. } => text::schedule_action_title(*action),
+            Target::BrowserSiteAdd { .. } => "로그인 저장",
+            Target::BrowserSiteEdit { .. } => "로그인 수정",
+            Target::BrowserSiteRemove(_) => "로그인 삭제",
+            Target::BrowserApprovalRevoke(_) => "로그인 승인 취소",
         }
     }
 
@@ -2560,6 +2694,9 @@ impl ConfigDialog {
             Target::McpTokenRevoke(_) => text::MCP_TOKEN_REVOKE_CONFIRM,
             Target::McpReview { review, .. } => text::mcp_review_confirm(review.action),
             Target::Schedule { action, .. } => text::schedule_action_confirm(*action),
+            Target::BrowserSiteAdd { .. } | Target::BrowserSiteEdit { .. } => "저장",
+            Target::BrowserSiteRemove(_) => "삭제",
+            Target::BrowserApprovalRevoke(_) => "승인 취소",
         }
     }
 
@@ -2614,9 +2751,10 @@ impl ConfigDialog {
             }
             Target::Permission {
                 device_id,
+                permission,
                 granted,
                 name,
-            } => text::permission_lines(device_id, name, *granted),
+            } => text::permission_lines(device_id, name, *permission, *granted),
             Target::ExecCreate(spec) => text::exec_create_lines(spec),
             Target::ExecUpdate { id, spec, old } => {
                 text::exec_update_lines(id.as_str(), old.as_deref(), spec)
@@ -2650,6 +2788,26 @@ impl ConfigDialog {
             Target::McpTokenRevoke(agent) => text::mcp_token_revoke_lines(agent),
             Target::McpReview { review, .. } => text::mcp_review_lines(review),
             Target::Schedule { view, action } => text::schedule_dialog_lines(view, *action),
+            Target::BrowserSiteAdd { draft, agent_names } => {
+                crate::browser_site::save_lines(draft, None, agent_names)
+            }
+            Target::BrowserSiteEdit {
+                view,
+                draft,
+                agent_names,
+                new_username,
+                new_password,
+            } => {
+                let mut out = crate::browser_site::save_lines(draft, Some(view), agent_names);
+                out.push(format!(
+                    "사용자 이름: {} · 비밀번호: {}",
+                    if *new_username { "새로 입력" } else { "그대로" },
+                    if *new_password { "새로 입력" } else { "그대로" }
+                ));
+                out
+            }
+            Target::BrowserSiteRemove(view) => crate::browser_site::remove_lines(view),
+            Target::BrowserApprovalRevoke(view) => crate::browser_site::revoke_lines(view),
         }
     }
 
@@ -2695,8 +2853,16 @@ impl ConfigDialog {
                     out.extend(text::LAN_OFF_WARNING.iter().map(|l| (*l).to_owned()));
                 }
             }
-            Target::Permission { granted: true, .. } => {
-                out.extend(text::ROOM_CREATE_WARNING.iter().map(|l| (*l).to_owned()));
+            Target::Permission {
+                granted: true,
+                permission,
+                ..
+            } => {
+                out.extend(
+                    text::permission_warning(*permission)
+                        .iter()
+                        .map(|l| (*l).to_owned()),
+                );
             }
             Target::ExecCreate(spec) | Target::ExecUpdate { spec, .. }
                 if crate::exec_profile::spec_is_shell(spec) =>
@@ -2748,6 +2914,10 @@ impl ConfigDialog {
                 out.extend(text::mcp_review_warnings(review, *again));
             }
             Target::Schedule { action, .. } => out.extend(text::schedule_dialog_warnings(*action)),
+            Target::BrowserSiteAdd { draft, .. } | Target::BrowserSiteEdit { draft, .. } => {
+                out.extend(draft.warnings.iter().cloned());
+                out.push(text::BROWSER_SITE_SAVE_WARNING.to_owned());
+            }
             _ => {}
         }
         if let Some(found) = self.target.update_loosenings() {
@@ -2761,6 +2931,10 @@ impl ConfigDialog {
         let exact = |label, expected: &str| Prompt {
             label,
             expect: Expect::Exact(expected.to_owned()),
+        };
+        let site_secret = |label| Prompt {
+            label,
+            expect: Expect::SiteSecret,
         };
         let passphrase = Prompt {
             label: text::BACKUP_PASSPHRASE_PROMPT,
@@ -2850,7 +3024,11 @@ impl ConfigDialog {
                 }
                 prompts
             }
-            Target::Permission { granted: true, .. } => vec![exact(text::PERMISSION_PROMPT, "yes")],
+            Target::Permission {
+                granted: true,
+                permission,
+                ..
+            } => vec![exact(text::permission_prompt(*permission), "yes")],
             Target::Permission { .. } => Vec::new(),
             Target::ExecCreate(_) | Target::ExecUpdate { .. } => {
                 vec![exact(text::EXEC_YES_PROMPT, "yes")]
@@ -2913,7 +3091,42 @@ impl ConfigDialog {
                     .collect(),
                 Err(_) => Vec::new(),
             },
+            // The values, masked, then the typed word.
+            Target::BrowserSiteAdd { .. } => vec![
+                site_secret(text::BROWSER_SITE_USERNAME_PROMPT),
+                site_secret(text::BROWSER_SITE_PASSWORD_PROMPT),
+                exact(text::BROWSER_SITE_SAVE_PROMPT, BROWSER_SITE_SAVE_WORD),
+            ],
+            Target::BrowserSiteEdit {
+                new_username,
+                new_password,
+                ..
+            } => {
+                let mut out = Vec::new();
+                if *new_username {
+                    out.push(site_secret(text::BROWSER_SITE_USERNAME_PROMPT));
+                }
+                if *new_password {
+                    out.push(site_secret(text::BROWSER_SITE_PASSWORD_PROMPT));
+                }
+                out.push(exact(text::BROWSER_SITE_SAVE_PROMPT, BROWSER_SITE_SAVE_WORD));
+                out
+            }
+            Target::BrowserSiteRemove(_) => vec![exact(
+                text::BROWSER_SITE_REMOVE_PROMPT,
+                BROWSER_SITE_REMOVE_WORD,
+            )],
+            Target::BrowserApprovalRevoke(_) => Vec::new(),
         }
+    }
+
+    /// What was typed in prompt `i`, as a value to send (`None`: it breaks the rule).
+    fn site_secret(&self, i: usize) -> Option<SiteSecret> {
+        let typed = self.typed(i);
+        if !Expect::SiteSecret.met(typed) {
+            return None;
+        }
+        SiteSecret::new(Zeroizing::new(typed.to_owned())).ok()
     }
 
     pub fn typed(&self, i: usize) -> &str {
@@ -3028,10 +3241,13 @@ impl ConfigDialog {
             }),
             Target::NetworkSet { spec, .. } => ConfigChange::NetworkSet(spec.clone()),
             Target::Permission {
-                device_id, granted, ..
+                device_id,
+                permission,
+                granted,
+                ..
             } => ConfigChange::DevicePermissionSet(DevicePermissionSet {
                 device_id: *device_id,
-                permission: GrantablePermission::RoomCreate,
+                permission: *permission,
                 granted: *granted,
             }),
             Target::ExecCreate(spec) => ConfigChange::ExecProfileCreate(ExecProfileCreate {
@@ -3159,6 +3375,55 @@ impl ConfigDialog {
                     ScheduleAction::Resume => ConfigChange::ScheduleResume(r),
                     ScheduleAction::Delete => ConfigChange::ScheduleDelete(r),
                 }
+            }
+            Target::BrowserSiteAdd { draft, .. } => ConfigChange::BrowserSiteAdd(BrowserSiteAdd {
+                label: draft.label.clone(),
+                origins: Bounded::new(draft.origins.clone()).ok()?,
+                username: self.site_secret(0)?,
+                password: self.site_secret(1)?,
+                allowed_agents: Bounded::new(draft.agents.clone()).ok()?,
+                headed: draft.headed,
+                also_allow_origins: Bounded::new(draft.also_allow.clone()).ok()?,
+                tos_checked: true,
+            }),
+            Target::BrowserSiteEdit {
+                view,
+                draft,
+                new_username,
+                new_password,
+                ..
+            } => {
+                let mut i = 0;
+                let mut next = |on: bool| -> Option<Option<SiteSecret>> {
+                    if !on {
+                        return Some(None);
+                    }
+                    let s = self.site_secret(i)?;
+                    i += 1;
+                    Some(Some(s))
+                };
+                let username = next(*new_username)?;
+                let password = next(*new_password)?;
+                ConfigChange::BrowserSiteEdit(BrowserSiteEdit {
+                    site_id: view.site_id.clone(),
+                    expected_revision: view.revision,
+                    label: draft.label.clone(),
+                    origins: Bounded::new(draft.origins.clone()).ok()?,
+                    username,
+                    password,
+                    allowed_agents: Bounded::new(draft.agents.clone()).ok()?,
+                    headed: draft.headed,
+                    also_allow_origins: Bounded::new(draft.also_allow.clone()).ok()?,
+                    tos_checked: true,
+                })
+            }
+            Target::BrowserSiteRemove(view) => ConfigChange::BrowserSiteRemove(BrowserSiteRef {
+                site_id: view.site_id.clone(),
+            }),
+            Target::BrowserApprovalRevoke(view) => {
+                ConfigChange::BrowserApprovalRevoke(BrowserApprovalRef {
+                    approval_id: view.approval_id.clone(),
+                })
             }
         })
     }
