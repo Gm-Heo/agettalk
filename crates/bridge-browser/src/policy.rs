@@ -90,7 +90,9 @@ pub struct FillGuard {
 }
 
 impl FillGuard {
-    fn admits(&self, o: &Origin) -> bool {
+    /// Whether `o` may be reached after the fill (a filled entry matches it, or it is one of the
+    /// `alsoAllowOrigins`).
+    pub fn admits(&self, o: &Origin) -> bool {
         self.sites.iter().any(|s| s.matches(o)) || self.also_allow.iter().any(|a| a == o)
     }
 }

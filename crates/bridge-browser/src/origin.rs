@@ -182,6 +182,13 @@ impl SitePattern {
     /// Parse what the owner typed on the PC. A path is allowed and ignored (a pasted login page
     /// URL); a query or fragment is refused so that what is stored is plainly what was meant.
     pub fn parse(input: &str) -> Result<SitePattern, OriginError> {
+        Self::parse_with(input, false)
+    }
+
+    /// [`SitePattern::parse`], and with `allow_http` an `http://` entry too. Only for a site whose
+    /// `httpAllowed` flag is set **and** whose origins the owner listed (a loopback test page):
+    /// the PC never saves such an entry in this build, the fill refuses one that is not listed.
+    pub fn parse_with(input: &str, allow_http: bool) -> Result<SitePattern, OriginError> {
         let input = input.trim();
         if input.len() > MAX_URL_LEN {
             return Err(OriginError::TooLong);
@@ -191,14 +198,17 @@ impl SitePattern {
             .take(8)
             .collect::<String>()
             .to_ascii_lowercase();
-        if !lower_head.starts_with("https://") {
+        let (scheme, rest) = if lower_head.starts_with("https://") {
+            ("https", &input["https://".len()..])
+        } else if lower_head.starts_with("http://") && allow_http {
+            ("http", &input["http://".len()..])
+        } else {
             return Err(if lower_head.starts_with("http://") {
                 OriginError::NotHttps
             } else {
                 OriginError::Invalid
             });
-        }
-        let rest = &input["https://".len()..];
+        };
         let (wildcard, rest) = match rest.strip_prefix("*.") {
             Some(r) => (true, r),
             None => (false, rest),
@@ -209,12 +219,13 @@ impl SitePattern {
         if rest[..auth_end].contains('*') {
             return Err(OriginError::BadWildcard);
         }
-        let parsed = Url::parse(&format!("https://{rest}")).map_err(|_| OriginError::Invalid)?;
+        let parsed =
+            Url::parse(&format!("{scheme}://{rest}")).map_err(|_| OriginError::Invalid)?;
         if parsed.query().is_some() || parsed.fragment().is_some() {
             return Err(OriginError::QueryOrFragment);
         }
         let origin = from_url(&parsed)?;
-        if origin.scheme != Scheme::Https {
+        if origin.scheme != Scheme::Https && !allow_http {
             return Err(OriginError::NotHttps);
         }
         if wildcard {
@@ -236,13 +247,11 @@ impl SitePattern {
         self.wildcard
     }
 
-    /// Does the page origin get this entry's credential? https only; same port; host equal (exact
-    /// entry) or a strict subdomain (wildcard entry).
+    /// Does the page origin get this entry's credential? The same scheme (an https entry never
+    /// matches an http page; an http entry exists only through [`SitePattern::parse_with`]);
+    /// same port; host equal (exact entry) or a strict subdomain (wildcard entry).
     pub fn matches(&self, page: &Origin) -> bool {
-        if page.scheme != Scheme::Https
-            || self.origin.scheme != Scheme::Https
-            || page.port != self.origin.port
-        {
+        if page.scheme != self.origin.scheme || page.port != self.origin.port {
             return false;
         }
         if !self.wildcard {
@@ -259,13 +268,33 @@ impl SitePattern {
     }
 }
 
+impl SitePattern {
+    /// The entry as the owner reads it: the host's labels in Unicode where they are punycode
+    /// (`https://*.bücher.example`), otherwise exactly [`fmt::Display`]. Shown next to the ASCII
+    /// form, never instead of it (the ASCII form is what is matched).
+    pub fn unicode_display(&self) -> String {
+        let ascii = self.to_string();
+        let OriginHost::Domain(d) = &self.origin.host else {
+            return ascii;
+        };
+        if !d.split('.').any(|l| l.starts_with("xn--")) {
+            return ascii;
+        }
+        let (unicode, result) = idna::domain_to_unicode(d);
+        if result.is_err() {
+            return ascii;
+        }
+        ascii.replacen(d.as_str(), &unicode, 1)
+    }
+}
+
 impl fmt::Display for SitePattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if !self.wildcard {
             return self.origin.fmt(f);
         }
-        write!(f, "https://*.{}", self.origin.host)?;
-        if self.origin.port != 443 {
+        write!(f, "{}://*.{}", self.origin.scheme.as_str(), self.origin.host)?;
+        if self.origin.port != self.origin.scheme.default_port() {
             write!(f, ":{}", self.origin.port)?;
         }
         Ok(())
@@ -705,6 +734,34 @@ mod tests {
         }
         // Exact entries on such names are fine.
         assert!(SitePattern::parse("https://github.io").is_ok());
+    }
+
+    #[test]
+    fn http_entries_only_when_asked_and_never_match_https() {
+        assert_eq!(
+            SitePattern::parse("http://127.0.0.1:8080/"),
+            Err(OriginError::NotHttps)
+        );
+        let p = SitePattern::parse_with("http://127.0.0.1:8080/login", true).unwrap();
+        assert_eq!(p.to_string(), "http://127.0.0.1:8080");
+        assert!(p.matches(&page("http://127.0.0.1:8080/x")));
+        assert!(!p.matches(&page("https://127.0.0.1:8080/x")));
+        assert!(!p.matches(&page("http://127.0.0.1:8081/x")));
+        let s = site("https://bank.example.com");
+        assert!(!s.matches(&page("http://bank.example.com/")));
+        // An https entry parsed with the flag is still an https entry.
+        let s = SitePattern::parse_with("https://bank.example.com", true).unwrap();
+        assert!(!s.matches(&page("http://bank.example.com/")));
+        assert!(s.matches(&page("https://bank.example.com/")));
+    }
+
+    #[test]
+    fn unicode_display_shows_punycode_hosts_in_unicode() {
+        let p = site("https://*.xn--bcher-kva.example");
+        assert_eq!(p.to_string(), "https://*.xn--bcher-kva.example");
+        assert_eq!(p.unicode_display(), "https://*.bücher.example");
+        let p = site("https://bank.example.com:8443");
+        assert_eq!(p.unicode_display(), "https://bank.example.com:8443");
     }
 
     #[test]

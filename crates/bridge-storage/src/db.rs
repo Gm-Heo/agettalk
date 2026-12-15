@@ -29,6 +29,7 @@ use time::format_description::well_known::Rfc3339;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::ai_group::{AgentIconRecord, AiGroupRecords, AiSettings, ParticipantRecord};
+use crate::browser::{BrowserApprovalRecord, BrowserRecords, BrowserSiteRecord};
 use crate::exec_profiles::{ExecProfileRecord, ExecProfiles};
 use crate::history::{HistoryCheckpoint, HistoryCheckpointRow};
 use crate::network::NetworkSettings;
@@ -172,7 +173,23 @@ pub(crate) const V5: Step = &[
     ),
 ];
 
-pub(crate) const SCHEMA: &[Step] = &[V1, V2, V3, V4, V5];
+/// Schema 6: the agent browser's saved logins (`browser.rs`, design `agent-browser.md` step 5):
+/// `browser_site` and `browser_approval`, sealed and covered by the root like every other
+/// table. A real migration (the owner's schema 5 stores keep their data): it creates the two
+/// tables and re-seals every record under schema 6. A schema 5 build refuses a schema 6 store
+/// (`Newer`); this can't be undone, so a downgrade needs the release note.
+pub(crate) const V6: Step = &[
+    (
+        "browser_approval",
+        "CREATE TABLE browser_approval (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+    (
+        "browser_site",
+        "CREATE TABLE browser_site (id TEXT PRIMARY KEY NOT NULL, body BLOB NOT NULL)",
+    ),
+];
+
+pub(crate) const SCHEMA: &[Step] = &[V1, V2, V3, V4, V5, V6];
 
 /// The first schema version whose device records have `device_spki_fingerprint`.
 const DEVICE_FINGERPRINT_SINCE: u32 = 2;
@@ -182,6 +199,8 @@ const ROOMS_SINCE: u32 = 3;
 const NETWORK_SINCE: u32 = 4;
 /// The first schema version with execution profiles and AI rooms.
 pub(crate) const AI_ROOMS_SINCE: u32 = 5;
+/// The first schema version with the agent browser's saved logins.
+pub(crate) const BROWSER_SINCE: u32 = 6;
 /// The optional state row of the `history.db` checkpoint (schema 5).
 const HISTORY_ROW: &str = "history";
 /// Optional state rows of schema 5 (J1, H4): absent until first set, so older stores encode
@@ -355,6 +374,8 @@ pub(crate) struct State {
     /// Schedules, standing approvals, MCP registrations, verified CLI versions, feature switches
     /// and MCP settings (schema 5). Empty until set.
     pub orch: OrchRecords,
+    /// The agent browser's saved logins and remembered approvals (schema 6). Empty until set.
+    pub browser: BrowserRecords,
 }
 
 /// A device record of schema 1, which has no key fingerprint.
@@ -671,6 +692,14 @@ pub enum AuditEvent {
     /// A phone attachment was written to a chat room's folder (design `attachments.md` §5.2).
     /// `detail`: `room=<id> kind=<kind> bytes=<N> sha256=<hex>`. Never a name or a path.
     AttachPlaced,
+    /// The Bridge typed (or refused to type) a saved login into an agent's browser (design
+    /// `agent-browser.md` step 5). `detail`: `site=<id> field=username|password agent=<id>
+    /// scheme=<s> host=<h> port=<n> ok=1` or `... result=<code>`. Never a value.
+    BrowserCredentialFill,
+    /// A saved-login approval was granted on the phone, revoked, or a request refused.
+    /// `detail`: `site=<id> agent=<id> approval=<id> scope=<s> change=granted|revoked|rejected
+    /// by=phone|pc`.
+    BrowserCredentialApproval,
 }
 
 /// Longest audit `detail` (printable ASCII only, see [`check_audit_detail`]).
@@ -731,7 +760,8 @@ pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
         ExecProfileDisabled, ExecProfileUpdated, HistoryCleared, HistoryOrphanCleared,
         LeaseTakeover, McpFeatureChanged, McpRegistrationChanged, McpSettingsChanged,
         McpStaticTokenChanged, RetentionPruned, ScheduleChanged, ServerCertRenewed, AttachPlaced,
-        ServerKeyCancelled, ServerKeyPrepared, ServerKeyReplaced,
+        ServerKeyCancelled, ServerKeyPrepared, ServerKeyReplaced, BrowserCredentialFill,
+        BrowserCredentialApproval,
     };
     match event {
         AiApproval => detail.is_some_and(|d| {
@@ -776,7 +806,9 @@ pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
         | McpRegistrationChanged
         | McpStaticTokenChanged
         | ScheduleChanged
-        | AttachPlaced => detail.is_none_or(|d| {
+        | AttachPlaced
+        | BrowserCredentialFill
+        | BrowserCredentialApproval => detail.is_none_or(|d| {
             !d.is_empty()
                 && d.split(' ').all(|pair| {
                     pair.split_once('=')
@@ -879,10 +911,12 @@ pub(crate) enum Table {
     StandingApproval,
     McpRegistration,
     CliVerifiedVersion,
+    BrowserSite,
+    BrowserApproval,
 }
 
 impl Table {
-    const ALL: [Table; 14] = [
+    const ALL: [Table; 16] = [
         Table::Device,
         Table::State,
         Table::Profile,
@@ -897,6 +931,8 @@ impl Table {
         Table::StandingApproval,
         Table::McpRegistration,
         Table::CliVerifiedVersion,
+        Table::BrowserSite,
+        Table::BrowserApproval,
     ];
 
     fn name(self) -> &'static str {
@@ -915,6 +951,8 @@ impl Table {
             Self::StandingApproval => "standing_approval",
             Self::McpRegistration => "mcp_registration",
             Self::CliVerifiedVersion => "cli_verified_version",
+            Self::BrowserSite => "browser_site",
+            Self::BrowserApproval => "browser_approval",
         }
     }
 
@@ -932,6 +970,7 @@ impl Table {
             | Self::StandingApproval
             | Self::McpRegistration
             | Self::CliVerifiedVersion => AI_ROOMS_SINCE,
+            Self::BrowserSite | Self::BrowserApproval => BROWSER_SINCE,
         }
     }
 
@@ -952,6 +991,8 @@ impl Table {
             Self::StandingApproval => 12,
             Self::McpRegistration => 13,
             Self::CliVerifiedVersion => 14,
+            Self::BrowserSite => 15,
+            Self::BrowserApproval => 16,
         }
     }
 
@@ -973,7 +1014,9 @@ impl Table {
             | Self::Schedule
             | Self::StandingApproval
             | Self::McpRegistration
-            | Self::CliVerifiedVersion => true,
+            | Self::CliVerifiedVersion
+            | Self::BrowserSite
+            | Self::BrowserApproval => true,
         }
     }
 
@@ -1176,6 +1219,19 @@ impl State {
         } else if !o.is_empty() {
             return Err(DbError::Encode("orchestration records need schema 5"));
         }
+        let b = &self.browser;
+        if version >= BROWSER_SINCE {
+            // Writes were checked with the stricter rule (`store/browser.rs`).
+            crate::browser::check(b, true).map_err(DbError::Encode)?;
+            for (id, r) in &b.sites {
+                out.insert((Table::BrowserSite, id.clone()), to_json(r)?);
+            }
+            for (id, r) in &b.approvals {
+                out.insert((Table::BrowserApproval, id.clone()), to_json(r)?);
+            }
+        } else if !b.is_empty() {
+            return Err(DbError::Encode("browser records need schema 6"));
+        }
         Ok(out)
     }
 
@@ -1327,6 +1383,7 @@ impl State {
         let mut cert_grace = BTreeMap::new();
         let mut rooms = RoomsRecords::default();
         let mut exec_profiles = ExecProfiles::new();
+        let mut browser = BrowserRecords::default();
         for ((table, id), body) in rows {
             match table {
                 Table::Device => {}
@@ -1448,6 +1505,18 @@ impl State {
                     orch.verified.insert(id, r);
                     continue;
                 }
+                // `load` reads these tables only from schema 6 on. The rules across them are
+                // checked below; the shape there too (with the loading text rule).
+                Table::BrowserSite => {
+                    let r: BrowserSiteRecord = from_json(&body, "browser site")?;
+                    browser.sites.insert(id, r);
+                    continue;
+                }
+                Table::BrowserApproval => {
+                    let r: BrowserApprovalRecord = from_json(&body, "browser approval")?;
+                    browser.approvals.insert(id, r);
+                    continue;
+                }
             }
             let r = DeviceRow::decode(&body, version)?;
             if r.device_id != id {
@@ -1506,7 +1575,10 @@ impl State {
             key_change,
             ai,
             orch,
+            browser,
         };
+        crate::browser::check(&state.browser, true)
+            .map_err(|e| corrupt(format!("browser records: {e}")))?;
         // The rules across the AI group's records hold in every commit (`ai_group::settle`), so a
         // store where they don't was changed by something else.
         crate::ai_group::check(&state).map_err(|e| corrupt(format!("AI group records: {e}")))?;
@@ -2596,8 +2668,9 @@ mod tests {
             key_change: Default::default(),
             ai: Default::default(),
             orch: Default::default(),
+            browser: Default::default(),
         };
-        for v in [2, 3, 4, 5] {
+        for v in [2, 3, 4, 5, 6] {
             let rows = state(Some(fp)).rows(v).unwrap();
             assert_eq!(State::from_rows(rows, v).unwrap(), state(Some(fp)), "{v}");
         }
@@ -2656,6 +2729,7 @@ mod tests {
             key_change: Default::default(),
             ai: Default::default(),
             orch: Default::default(),
+            browser: Default::default(),
         }
     }
 
@@ -3320,6 +3394,14 @@ mod tests {
             ),
             (AuditEvent::ScheduleChanged, "schedule_changed"),
             (AuditEvent::AttachPlaced, "attach_placed"),
+            (
+                AuditEvent::BrowserCredentialFill,
+                "browser_credential_fill",
+            ),
+            (
+                AuditEvent::BrowserCredentialApproval,
+                "browser_credential_approval",
+            ),
         ];
         for (event, name) in names {
             assert_eq!(

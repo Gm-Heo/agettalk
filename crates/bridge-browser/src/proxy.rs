@@ -12,9 +12,14 @@
 //!   again) and never to itself.
 //! * A refused connection gets `403` and is closed; nothing is logged.
 //!
-//! Residual: the post-fill lock of one context is not applied here (the proxy does not know
-//! which context a connection is for): after a fill, WebSocket traffic can still reach public
-//! hosts.
+//! **One proxy per browser context** ([`EgressProxy::start_for`], given to
+//! `Target.createBrowserContext{proxyServer}`): its port tells which context a connection is for,
+//! so the context's post-fill lock ([`ContextLock`]) applies here too. After a credential fill
+//! every new connection of the context (WebSocket, WebTransport over TCP, preconnects, `fetch`
+//! alike) must go to an origin the lock admits, or it gets `403`; and every connection that was
+//! open before the fill and is not admitted is **cut** at the fill. A `CONNECT host:port` is
+//! taken as `https://host:port` (https and wss), an absolute-form request as `http://host:port`
+//! (http and ws). The browser-level proxy ([`EgressProxy::start`]) carries no context.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,8 +30,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::origin::{Origin, OriginHost};
-use crate::policy::{OwnerListed, is_private_host, is_private_ip};
+use tokio::sync::Notify;
+
+use crate::origin::{Origin, OriginHost, SitePattern};
+use crate::policy::{FillGuard, OwnerListed, is_private_host, is_private_ip};
 
 /// A request head at most.
 const MAX_HEAD: usize = 16 * 1024;
@@ -39,6 +46,106 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The owner-listed origins the proxy lets through to a local address (shared with the
 /// manager; read at each connection).
 pub type SharedOwner = Arc<Mutex<OwnerListed>>;
+
+/// The post-fill lock of one browser context, shared by its request hook (CDP `Fetch`, through
+/// [`ContextLock::guard`]) and its own egress proxy. Set once by [`ContextLock::fill`] and never
+/// undone (the context closes instead).
+#[derive(Debug, Default)]
+pub struct ContextLock {
+    inner: Mutex<LockInner>,
+}
+
+#[derive(Debug, Default)]
+struct LockInner {
+    guard: FillGuard,
+    next: u64,
+    /// Open connections: their origin and the signal that cuts them.
+    conns: Vec<(u64, Origin, Arc<Notify>)>,
+}
+
+/// One registered connection; leaves the lock's list when dropped.
+struct ConnTicket<'a> {
+    lock: &'a ContextLock,
+    id: u64,
+    cut: Arc<Notify>,
+}
+
+impl Drop for ConnTicket<'_> {
+    fn drop(&mut self) {
+        self.lock.lock().conns.retain(|(i, _, _)| *i != self.id);
+    }
+}
+
+impl ContextLock {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LockInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The lock as it is now (for the `Fetch.requestPaused` decision).
+    pub fn guard(&self) -> FillGuard {
+        self.lock().guard.clone()
+    }
+
+    pub fn is_filled(&self) -> bool {
+        self.lock().guard.filled
+    }
+
+    /// A credential is about to be typed: from now on only `sites` and `also_allow` (added to
+    /// what an earlier fill allowed). Every open connection that the lock does not admit is cut
+    /// now. Returns how many were cut.
+    pub fn fill(&self, sites: Vec<SitePattern>, also_allow: Vec<Origin>) -> usize {
+        let mut g = self.lock();
+        g.guard.filled = true;
+        g.guard.sites.extend(sites);
+        g.guard.also_allow.extend(also_allow);
+        let guard = g.guard.clone();
+        let mut cut = 0;
+        g.conns.retain(|(_, o, n)| {
+            if guard.admits(o) {
+                return true;
+            }
+            // A stored permit: a connection between its check and its wait still ends.
+            n.notify_one();
+            cut += 1;
+            false
+        });
+        cut
+    }
+
+    /// Registers a connection to `origin`, or `None` when the lock refuses it now. Checked and
+    /// registered under one lock, so a fill can never miss a connection that was let through.
+    fn register(&self, origin: Origin) -> Option<ConnTicket<'_>> {
+        let mut g = self.lock();
+        if g.guard.filled && !g.guard.admits(&origin) {
+            return None;
+        }
+        g.next += 1;
+        let id = g.next;
+        let cut = Arc::new(Notify::new());
+        g.conns.push((id, origin, cut.clone()));
+        Some(ConnTicket {
+            lock: self,
+            id,
+            cut,
+        })
+    }
+
+    /// Open connections (tests).
+    pub fn open_connections(&self) -> usize {
+        self.lock().conns.len()
+    }
+}
+
+/// The origin a proxied connection is for: `CONNECT` is https/wss, absolute form http/ws.
+fn conn_origin(tls: bool, host: &str, port: u16) -> Option<Origin> {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let scheme = if tls { "https" } else { "http" };
+    Origin::of_page(&format!("{scheme}://{host}:{port}/")).ok()
+}
 
 /// A running proxy; stops when dropped.
 #[derive(Debug)]
@@ -54,7 +161,16 @@ impl Drop for EgressProxy {
 }
 
 impl EgressProxy {
+    /// The browser-level proxy (no context lock).
     pub async fn start(owner: SharedOwner) -> std::io::Result<EgressProxy> {
+        Self::start_for(owner, None).await
+    }
+
+    /// A proxy for one browser context: its connections also obey `lock` (see the module docs).
+    pub async fn start_for(
+        owner: SharedOwner,
+        lock: Option<Arc<ContextLock>>,
+    ) -> std::io::Result<EgressProxy> {
         let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let port = l.local_addr()?.port();
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -73,8 +189,9 @@ impl EgressProxy {
                     return;
                 };
                 let owner = owner.clone();
+                let lock = lock.clone();
                 tokio::spawn(async move {
-                    let _ = serve(c, port, &owner).await;
+                    let _ = serve(c, port, &owner, lock.as_deref()).await;
                     drop(permit);
                 });
             }
@@ -85,6 +202,14 @@ impl EgressProxy {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    /// `proxyServer` of `Target.createBrowserContext` for a context proxy.
+    pub fn server(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// `proxyBypassList` of a context: loopback goes through the proxy too.
+    pub const BYPASS: &'static str = "<-loopback>";
 
     /// The browser switches that send everything through it.
     pub fn browser_args(&self) -> Vec<std::ffi::OsString> {
@@ -104,6 +229,8 @@ pub enum Refused {
     PrivateAddress,
     Itself,
     NoAddress,
+    /// After a credential fill in this context: not an origin of the filled site.
+    LockedAfterFill,
 }
 
 /// `host:port` of a `CONNECT` target (`[v6]:port` too).
@@ -203,7 +330,27 @@ async fn connect(addrs: &[SocketAddr]) -> Option<TcpStream> {
     None
 }
 
-async fn serve(mut c: TcpStream, own_port: u16, owner: &SharedOwner) -> std::io::Result<()> {
+/// Copies both ways until either side ends or the context lock cuts the connection.
+async fn pipe(c: &mut TcpStream, up: &mut TcpStream, ticket: Option<&ConnTicket<'_>>) {
+    match ticket {
+        Some(t) => {
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(c, up) => {}
+                () = t.cut.notified() => {}
+            }
+        }
+        None => {
+            let _ = tokio::io::copy_bidirectional(c, up).await;
+        }
+    }
+}
+
+async fn serve(
+    mut c: TcpStream,
+    own_port: u16,
+    owner: &SharedOwner,
+    lock: Option<&ContextLock>,
+) -> std::io::Result<()> {
     let Ok(Some((head, rest))) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut c)).await else {
         return Ok(());
     };
@@ -233,6 +380,13 @@ async fn serve(mut c: TcpStream, own_port: u16, owner: &SharedOwner) -> std::io:
                 return Ok(());
             }
         };
+        let ticket = match admit(lock, true, &host, port) {
+            Ok(t) => t,
+            Err(why) => {
+                refuse(&mut c, why).await;
+                return Ok(());
+            }
+        };
         let Some(mut up) = connect(&addrs).await else {
             let _ = c
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -244,7 +398,7 @@ async fn serve(mut c: TcpStream, own_port: u16, owner: &SharedOwner) -> std::io:
         if !rest.is_empty() {
             up.write_all(&rest).await?;
         }
-        let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+        pipe(&mut c, &mut up, ticket.as_ref()).await;
         return Ok(());
     }
     // Absolute form: `GET http://host:port/path HTTP/1.1` (http and ws only).
@@ -272,6 +426,13 @@ async fn serve(mut c: TcpStream, own_port: u16, owner: &SharedOwner) -> std::io:
     let port = url.port_or_known_default().unwrap_or(80);
     let addrs = match check_target(&host, port, own_port, &owner).await {
         Ok(a) => a,
+        Err(why) => {
+            refuse(&mut c, why).await;
+            return Ok(());
+        }
+    };
+    let ticket = match admit(lock, false, &host, port) {
+        Ok(t) => t,
         Err(why) => {
             refuse(&mut c, why).await;
             return Ok(());
@@ -329,8 +490,24 @@ async fn serve(mut c: TcpStream, own_port: u16, owner: &SharedOwner) -> std::io:
         c.write_all(&close_response_head(&head)).await?;
         c.write_all(&body).await?;
     }
-    let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+    pipe(&mut c, &mut up, ticket.as_ref()).await;
     Ok(())
+}
+
+/// The context lock's word on a connection (`Ok(None)`: the browser-level proxy, no lock).
+fn admit<'a>(
+    lock: Option<&'a ContextLock>,
+    tls: bool,
+    host: &str,
+    port: u16,
+) -> Result<Option<ConnTicket<'a>>, Refused> {
+    let Some(lock) = lock else {
+        return Ok(None);
+    };
+    let origin = conn_origin(tls, host, port).ok_or(Refused::BadRequest)?;
+    lock.register(origin)
+        .map(Some)
+        .ok_or(Refused::LockedAfterFill)
 }
 
 /// A response head with its connection headers replaced by `Connection: close`.
@@ -417,6 +594,80 @@ mod tests {
             Err(Refused::Itself)
         );
         assert!(check_target("93.184.215.14", 443, 1, &none()).await.is_ok());
+    }
+
+    /// A context proxy: before a fill a listed target goes through; the fill cuts an open
+    /// tunnel to an origin outside the site (a WebSocket opened before the fill) and refuses
+    /// new ones; the filled site's own origin still connects.
+    #[tokio::test]
+    async fn the_context_lock_cuts_and_refuses_after_a_fill() {
+        // An echo server that keeps the connection open.
+        let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sp = srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = srv.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 256];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let local = |p: u16| Origin::of_page(&format!("http://127.0.0.1:{p}/")).unwrap();
+        let owner: SharedOwner = Arc::new(Mutex::new(OwnerListed {
+            origins: vec![local(sp)],
+        }));
+        let lock = Arc::new(ContextLock::default());
+        let proxy = EgressProxy::start_for(owner, Some(lock.clone())).await.unwrap();
+        let open = || async {
+            let mut c = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+            c.write_all(format!("CONNECT 127.0.0.1:{sp} HTTP/1.1\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut head = [0u8; 39];
+            c.read_exact(&mut head).await.unwrap();
+            (c, String::from_utf8_lossy(&head).into_owned())
+        };
+        let (mut before, head) = open().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        before.write_all(b"ping").await.unwrap();
+        let mut b = [0u8; 4];
+        before.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"ping");
+        assert_eq!(lock.open_connections(), 1);
+        // The fill admits another origin only: the open tunnel is cut.
+        let site = SitePattern::parse("https://bank.example.com").unwrap();
+        assert_eq!(lock.fill(vec![site], Vec::new()), 1);
+        let mut rest = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), before.read_to_end(&mut rest))
+            .await
+            .expect("cut")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "nothing more after the cut");
+        // A new one is refused.
+        let (_, head) = open().await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+        // An origin of the lock connects (CONNECT is https://host:port).
+        let me = Origin::of_page(&format!("https://127.0.0.1:{sp}/")).unwrap();
+        lock.fill(Vec::new(), vec![me]);
+        let (_, head) = open().await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(lock.is_filled());
+    }
+
+    #[test]
+    fn connection_origins() {
+        assert_eq!(
+            conn_origin(true, "example.com", 443).unwrap().to_string(),
+            "https://example.com"
+        );
+        assert_eq!(
+            conn_origin(false, "::1", 8080).unwrap().to_string(),
+            "http://[::1]:8080"
+        );
     }
 
     /// A real round trip: an http request to a listed local server goes through; an unlisted

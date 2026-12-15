@@ -475,6 +475,24 @@ impl Connection {
         str_field(&v, "browserContextId")
     }
 
+    /// A context whose connections all go through `proxy_server` (its own egress proxy, so the
+    /// proxy can tell this context's connections apart: the post-fill lock, step 5), but those
+    /// matched by `bypass` (`<-loopback>`: none is direct).
+    pub async fn create_browser_context_proxied(
+        &self,
+        proxy_server: &str,
+        bypass: &str,
+    ) -> Result<String, CdpError> {
+        let v = self
+            .call(
+                "Target.createBrowserContext",
+                json!({ "disposeOnDetach": true, "proxyServer": proxy_server, "proxyBypassList": bypass }),
+                None,
+            )
+            .await?;
+        str_field(&v, "browserContextId")
+    }
+
     pub async fn dispose_browser_context(&self, context: &str) -> Result<(), CdpError> {
         self.call(
             "Target.disposeBrowserContext",

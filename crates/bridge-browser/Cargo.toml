@@ -21,6 +21,8 @@ tokio.workspace = true
 url.workspace = true
 idna.workspace = true
 percent-encoding.workspace = true
+# Screenshot masking (`mask.rs`): decode, paint, encode a PNG. Already in the lock (desktop tray).
+png = "=0.18.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
