@@ -230,6 +230,7 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
         k if crate::messages::GROUP_COMMAND_TYPES.contains(&k)
             || crate::messages::TASK_COMMAND_TYPES.contains(&k)
             || crate::messages::CONFIRM_COMMAND_TYPES.contains(&k)
+            || crate::messages::BROWSER_CREDENTIAL_COMMAND_TYPES.contains(&k)
             || crate::attach::ATTACH_COMMAND_TYPES.contains(&k)
             || crate::schedule_frames::SCHEDULE_COMMAND_TYPES.contains(&k) =>
         {
@@ -728,6 +729,20 @@ mod tests {
         }
         assert!(
             parse_client_frame(&frame(base("confirm.answer", json!({"roomId": "a b"})))).is_err()
+        );
+        // The saved-login answers (PROTOCOL §13.9) take the same path; no value field exists.
+        for k in crate::messages::BROWSER_CREDENTIAL_COMMAND_TYPES {
+            let f = frame(base(k, json!({"roomId": "grp-1", "requestId": "bcr-1"})));
+            match parse_client_frame(&f).unwrap().command {
+                ClientCommand::Group(g) => assert_eq!(g.kind, k),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(
+            serde_json::from_value::<crate::messages::BrowserCredentialApprove>(json!({
+                "roomId": "grp-1", "requestId": "bcr-1", "scope": "7d", "password": "x"
+            }))
+            .is_err()
         );
         let a: crate::messages::ConfirmAnswer = serde_json::from_value(
             json!({"roomId": "grp-1", "cardId": "cfm-1", "answer": "아니요"}),

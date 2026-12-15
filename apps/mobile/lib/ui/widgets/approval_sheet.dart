@@ -208,6 +208,8 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
       ChallengeKind.delegationApprove => '위임 작업 승인',
       ChallengeKind.scheduleApprove => '스케줄 등록 승인',
       ChallengeKind.agentConfirm => '에이전트 확인 요청 답',
+      // 저장된 로그인 사용 승인(§13.9): 게이트가 꺼져 있어 이 시트로 오지 않는다.
+      ChallengeKind.browserCredential => '저장된 로그인 사용 승인',
     };
     final left = _left;
     final urgent = left.inSeconds <= 10;

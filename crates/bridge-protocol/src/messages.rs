@@ -114,6 +114,55 @@ pub const CONFIRM_CARD_EVENT: &str = "confirm.card";
 /// The persisted group event of a card's change (answered, expired, cancelled).
 pub const CONFIRM_CARD_UPDATE_EVENT: &str = "confirm.card.update";
 
+/// The owner's answers about the agent browser's saved logins (design `agent-browser.md` step
+/// 5, PROTOCOL §13.9). Decoded like [`TASK_COMMAND_TYPES`] (group path). Never a user name or a
+/// password: those are entered on the PC only.
+pub const BROWSER_CREDENTIAL_COMMAND_TYPES: [&str; 4] = [
+    "browser.credential.approve",
+    "browser.credential.reject",
+    "browser.credential.list",
+    "browser.credential.revoke",
+];
+/// A run asks to use a saved login (not persisted; sent again after `sync.complete`).
+pub const BROWSER_CREDENTIAL_REQUEST_EVENT: &str = "browser.credential.request";
+/// A request's end (approved, rejected, cancelled), not persisted.
+pub const BROWSER_CREDENTIAL_UPDATE_EVENT: &str = "browser.credential.update";
+/// The answer of `browser.credential.list` and `.revoke`: the remembered approvals.
+pub const BROWSER_CREDENTIAL_APPROVALS_EVENT: &str = "browser.credential.approvals";
+
+/// `browser.credential.approve {roomId, requestId, scope}`: the Bridge answers with a
+/// `browser.credential` approve-v1 challenge for that scope (`session`, `1d`, `7d`, `30d`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BrowserCredentialApprove {
+    pub room_id: String,
+    pub request_id: String,
+    pub scope: String,
+}
+
+/// `browser.credential.reject {roomId, requestId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BrowserCredentialReject {
+    pub room_id: String,
+    pub request_id: String,
+}
+
+/// `browser.credential.list {roomId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BrowserCredentialList {
+    pub room_id: String,
+}
+
+/// `browser.credential.revoke {roomId, approvalId}`: no signature (it only takes away).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BrowserCredentialRevoke {
+    pub room_id: String,
+    pub approval_id: String,
+}
+
 /// `confirm.answer {roomId, cardId, answer}`: the owner picked `answer` (one of the card's
 /// options). The Bridge answers with an `agent.confirm` approve-v1 challenge for that answer;
 /// the card is answered only once that challenge is signed.

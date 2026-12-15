@@ -140,6 +140,25 @@ class ApprovalVectorsTest {
 
     private fun loadVectors(): List<Map<String, Any?>> = loadList("vectors")
 
+    /**
+     * `browserVectors` (browser.credential, §13.9): gated off. The native signer refuses them
+     * (not in [ApprovalSigningInput.KINDS]) until the gate is turned on.
+     */
+    @Test
+    fun browserVectorsAreRefusedWhileGatedOff() {
+        val vs = loadList("browserVectors")
+        assertEquals(ApprovalSigningInput.BROWSER_KINDS, vs.map { it["kind"] }.toSet())
+        for (v in vs) {
+            @Suppress("UNCHECKED_CAST")
+            val e = v["expect"] as Map<String, Any?>
+            assertTrue(v["kind"] !in ApprovalSigningInput.KINDS)
+            val err = assertThrows(BridgeSecurityException::class.java) {
+                ApprovalSigningInput.build(fields(v, e))
+            }
+            assertEquals(ErrorCodes.INVALID_ARGUMENT, err.code)
+        }
+    }
+
     private fun loadGatedVectors(): List<Map<String, Any?>> = loadList("gatedVectors")
 
     private fun loadList(key: String): List<Map<String, Any?>> {

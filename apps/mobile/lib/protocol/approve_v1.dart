@@ -224,6 +224,9 @@ abstract final class ApproveV1Gates {
     ChallengeKind.delegationApprove,
     ChallengeKind.scheduleApprove,
     ChallengeKind.agentConfirm,
+    // §13.9 저장된 로그인(2026-12-15): Rust `browser_credentials` 빌드 게이트와 함께 꺼져 있다.
+    // 벡터는 `browserVectors`.
+    ChallengeKind.browserCredential,
   };
 
   /// 켠 게이트 종류(2026-12-10 소유자 결정: 셋 모두).
@@ -376,6 +379,106 @@ String delegationApproveHeader({
   required int depth,
   required String mode,
 }) => '[from @$fromHandle · depth $depth · mode $mode]\n';
+
+// ---------------------------------------------------------------- browser.credential (§13.9)
+
+/// Rust `browser_cred::RememberScope`: 승인을 얼마나 기억하는지(최대 30일).
+enum BrowserRememberScope {
+  session('session'),
+  day1('1d'),
+  day7('7d'),
+  day30('30d');
+
+  const BrowserRememberScope(this.wire);
+  final String wire;
+}
+
+/// 카드에 보이는 주소 하나: ASCII(punycode) 형식과, 다를 때만 Unicode 형식.
+class BrowserShownOrigin {
+  const BrowserShownOrigin(this.ascii, [this.unicode]);
+  final String ascii;
+  final String? unicode;
+}
+
+/// Rust `browser_cred::is_hiding_char`: 글을 숨기거나 순서를 바꾸는 문자.
+bool isBrowserHidingChar(int r) =>
+    r == 0x00ad ||
+    r == 0x061c ||
+    r == 0x180e ||
+    (r >= 0x200b && r <= 0x200f) ||
+    (r >= 0x202a && r <= 0x202e) ||
+    (r >= 0x2060 && r <= 0x2064) ||
+    (r >= 0x2066 && r <= 0x206f) ||
+    r == 0xfeff;
+
+/// Rust `char::is_whitespace`(Unicode White_Space).
+bool _isWhitespace(int r) =>
+    (r >= 0x09 && r <= 0x0d) ||
+    r == 0x20 ||
+    r == 0x85 ||
+    r == 0xa0 ||
+    r == 0x1680 ||
+    (r >= 0x2000 && r <= 0x200a) ||
+    r == 0x2028 ||
+    r == 0x2029 ||
+    r == 0x202f ||
+    r == 0x205f ||
+    r == 0x3000;
+
+bool _browserDelimiter(int r) =>
+    _isWhitespace(r) || r == 0x5b || r == 0x5d || r == 0x28 || r == 0x29;
+
+final RegExp _browserSiteId = RegExp(r'^site-[0-9a-f]{32}$');
+final RegExp _browserAgentId = RegExp(r'^[A-Za-z0-9._:-]{1,128}$');
+
+bool _browserLabelOk(String s) =>
+    s.isNotEmpty &&
+    _utf8Len(s) <= 128 &&
+    !s.runes.any((r) => _isControl(r) || isBrowserHidingChar(r));
+
+bool _browserOriginOk(BrowserShownOrigin o) {
+  final a = o.ascii;
+  final asciiOk = a.isNotEmpty &&
+      _utf8Len(a) <= 300 &&
+      a.codeUnits.every((c) => c > 0x20 && c < 0x7f) &&
+      !a.runes.any(_browserDelimiter);
+  final u = o.unicode;
+  final unicodeOk = u == null ||
+      (u.isNotEmpty &&
+          _utf8Len(u) <= 300 &&
+          u != a &&
+          !u.runes.any((r) => _isControl(r) || isBrowserHidingChar(r) || _browserDelimiter(r)));
+  return asciiOk && unicodeOk;
+}
+
+/// Rust `browser_cred::browser_credential_text`: 휴대폰이 요청 카드와 소유자가 고른 기억 기간으로
+/// 같은 바이트를 다시 만든다. 형식에 맞지 않으면 null. 사용자 이름·비밀번호는 들어가지 않는다.
+String? browserCredentialText({
+  required String handle,
+  required String siteId,
+  required int revision,
+  required String label,
+  required List<BrowserShownOrigin> origins,
+  required String agentId,
+  required BrowserRememberScope scope,
+}) {
+  if (!_browserSiteId.hasMatch(siteId) ||
+      revision <= 0 ||
+      !_browserLabelOk(label) ||
+      origins.isEmpty ||
+      origins.length > 8 ||
+      !origins.every(_browserOriginOk) ||
+      !_browserAgentId.hasMatch(agentId)) {
+    return null;
+  }
+  final t = StringBuffer('[browser sign-in · @$handle]\n[site $siteId rev $revision] $label\n');
+  for (final o in origins) {
+    final u = o.unicode;
+    t.write(u == null ? '[origin ${o.ascii}]\n' : '[origin ${o.ascii} ($u)]\n');
+  }
+  t.write('[agent $agentId]\n[remember ${scope.wire}]');
+  return t.toString();
+}
 
 /// Rust `tasks::ScheduleSpec`.
 class ScheduleSigningSpec {
