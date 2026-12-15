@@ -7,6 +7,7 @@ library;
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import '../../protocol/ai_talk.dart';
@@ -19,6 +20,8 @@ import 'safe_cli_text.dart';
 const String talkAttachSheetCamera = '사진 찍기';
 const String talkAttachSheetLibrary = '사진·영상';
 const String talkAttachSheetFiles = '파일';
+const String talkAttachSheetPaste = '클립보드에서 붙여넣기';
+const String talkAttachNoClipboardImage = '클립보드에 이미지가 없습니다';
 const String talkAttachPrivacyNote =
     '사진의 위치 정보는 지우고 보냅니다. 영상은 원본 그대로 갑니다(촬영 위치가 들어 있을 수 있음).';
 const String talkAttachDisabledReason = 'PC에서 휴대폰 첨부가 꺼져 있습니다';
@@ -149,6 +152,8 @@ Future<TalkPickFrom?> showTalkAttachSheet(BuildContext context) {
             row(TalkPickFrom.camera, Icons.photo_camera_outlined, talkAttachSheetCamera),
             row(TalkPickFrom.library, Icons.photo_library_outlined, talkAttachSheetLibrary),
             row(TalkPickFrom.files, Icons.folder_outlined, talkAttachSheetFiles),
+            if (defaultTargetPlatform == TargetPlatform.iOS)
+              row(TalkPickFrom.clipboard, Icons.content_paste, talkAttachSheetPaste),
             if (note)
               Padding(
                 padding: const EdgeInsets.fromLTRB(Space.x5, Space.x2, Space.x5, 0),

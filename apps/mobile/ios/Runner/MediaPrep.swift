@@ -2,6 +2,7 @@ import AVFoundation
 import Flutter
 import Foundation
 import ImageIO
+import UIKit
 import UniformTypeIdentifiers
 
 /// Phone-side preparation of AI chat attachments (docs/design/attachments.md §6.3, owner decision §12.4).
@@ -13,6 +14,8 @@ import UniformTypeIdentifiers
 ///   `maxSide` (never enlarged) and written again as JPEG at `quality / 100` with no properties, so no
 ///   EXIF, GPS or other metadata is kept. PNG/GIF/WebP are left as they are.
 ///   Returns `{path, width, height, bytes, thumb}`; `thumb` is a JPEG with a long edge of 512, ≤ 64 KiB.
+/// - `hasImage()`: whether the clipboard holds a picture (does not read it, so iOS does not ask).
+/// - `pasteImage()`: the clipboard's picture written to `attach-prep`, `{path, name, bytes}`, or nil.
 /// - `posterFrame(path)`: the first frame as a 512 px JPEG thumb (track transform applied) and the
 ///   duration in ms.
 ///
@@ -45,6 +48,19 @@ final class MediaPrep {
       result(NSTemporaryDirectory())
       return
     }
+    if call.method == "hasImage" {
+      result(UIPasteboard.general.hasImages)
+      return
+    }
+    if call.method == "pasteImage" {
+      // The pasteboard is read on the main thread; iOS may first ask the user to allow it.
+      do {
+        result(try MediaPrep.pasteImage())
+      } catch {
+        result(FlutterError(code: "media.failed", message: nil, details: nil))
+      }
+      return
+    }
     let args = call.arguments as? [String: Any]
     guard let path = args?["path"] as? String, let url = MediaPrep.allowed(path) else {
       result(FlutterError(code: "media.invalid", message: nil, details: nil))
@@ -58,7 +74,9 @@ final class MediaPrep {
         result(FlutterError(code: "media.invalid", message: nil, details: nil))
         return
       }
-      run(result) { try MediaPrep.prepareImage(url, maxSide: maxSide, quality: quality) }
+      run(result) {
+        try MediaPrep.prepareImage(url, original: path, maxSide: maxSide, quality: quality)
+      }
     case "posterFrame":
       run(result) { try MediaPrep.posterFrame(url) }
     default:
@@ -113,7 +131,32 @@ final class MediaPrep {
     return dir
   }
 
-  private static func prepareImage(_ url: URL, maxSide: Int, quality: Int) throws -> [String: Any] {
+  private static let pasteTypes: [(type: String, ext: String)] = [
+    ("public.png", "png"), ("public.jpeg", "jpg"), ("public.heic", "heic"),
+    ("com.compuserve.gif", "gif"), ("org.webmproject.webp", "webp"),
+  ]
+
+  /// The pasteboard's picture as a file: its own bytes where the type is one that can be sent,
+  /// else as PNG. Nil if there is no picture.
+  private static func pasteImage() throws -> [String: Any]? {
+    let board = UIPasteboard.general
+    var found: (data: Data, ext: String)?
+    for t in pasteTypes {
+      if let d = board.data(forPasteboardType: t.type), !d.isEmpty {
+        found = (d, t.ext)
+        break
+      }
+    }
+    if found == nil, let d = board.image?.pngData() { found = (d, "png") }
+    guard let found else { return nil }
+    let dest = try outDir().appendingPathComponent(UUID().uuidString + "." + found.ext)
+    try found.data.write(to: dest)
+    return ["path": dest.path, "name": "clipboard." + found.ext, "bytes": found.data.count]
+  }
+
+  private static func prepareImage(
+    _ url: URL, original: String, maxSide: Int, quality: Int
+  ) throws -> [String: Any] {
     guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
       let type = CGImageSourceGetType(src) as String?,
       let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
@@ -128,7 +171,8 @@ final class MediaPrep {
     let thumb = scaled(src, side: min(thumbSide, max(w, h))).flatMap(jpegThumb)
     guard reencodeTypes.contains(type) else {
       let size = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int ?? 0
-      var out: [String: Any] = ["path": url.path, "width": w, "height": h, "bytes": size]
+      // The caller's own string: the resolved one (no /private) would look like a new file.
+      var out: [String: Any] = ["path": original, "width": w, "height": h, "bytes": size]
       if let thumb { out["thumb"] = FlutterStandardTypedData(bytes: thumb) }
       return out
     }

@@ -17,6 +17,7 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import '../../protocol/ai_rooms.dart' show AiInteractionState, AiPhase;
@@ -252,9 +253,38 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
       lockReason ?? (talk.attachDisabled ? talkAttachDisabledReason : null);
 
   /// + → 시트 → 고르기 → 칩. 한도(10개·종류별 크기·합)는 올리기 전에 막는다.
+  /// 입력창 메뉴. iPhone 에서 첨부할 수 있으면 기본 "붙여넣기"를 사진도 받는 것으로 바꾼다(기본 항목은
+  /// 클립보드에 글이 있을 때만 나온다).
+  List<ContextMenuButtonItem> _inputMenu(EditableTextState state, {required bool attach}) {
+    final items = state.contextMenuButtonItems;
+    if (!attach || defaultTargetPlatform != TargetPlatform.iOS) return items;
+    final at = items.indexWhere((b) => b.type == ContextMenuButtonType.paste);
+    final paste = ContextMenuButtonItem(
+      type: ContextMenuButtonType.paste,
+      onPressed: () => unawaited(_paste(state)),
+    );
+    if (at >= 0) return [...items]..[at] = paste;
+    return [...items, paste];
+  }
+
+  Future<void> _paste(EditableTextState state) async {
+    final image = await widget.picker.hasClipboardImage();
+    if (!mounted || !state.mounted) return;
+    if (!image) {
+      await state.pasteText(SelectionChangedCause.toolbar);
+      return;
+    }
+    state.hideToolbar();
+    await _pickFrom(TalkPickFrom.clipboard);
+  }
+
   Future<void> _attach() async {
     final from = await showTalkAttachSheet(context);
     if (from == null || !mounted || !_present) return;
+    await _pickFrom(from);
+  }
+
+  Future<void> _pickFrom(TalkPickFrom from) async {
     final ups = talk.uploads;
     final left = TalkAttachLimits.maxPerMessage - ups.items.length;
     if (left <= 0) {
@@ -267,12 +297,17 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
         TalkPickFrom.camera => await widget.picker.camera(),
         TalkPickFrom.library => await widget.picker.library(limit: left),
         TalkPickFrom.files => await widget.picker.files(),
+        TalkPickFrom.clipboard => await widget.picker.paste(),
       };
     } on Object {
       _snack('고르지 못했습니다');
       return;
     }
     if (!mounted || !_present) return;
+    if (from == TalkPickFrom.clipboard && picked.isEmpty) {
+      _snack(talkAttachNoClipboardImage);
+      return;
+    }
     String? refused;
     for (final p in picked) {
       final kind = talkAttachKindOf(p.name);
@@ -1009,6 +1044,12 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                         keyboardType: TextInputType.multiline,
                         enableSuggestions: false,
                         autocorrect: false,
+                        // 입력창의 "붙여넣기": 클립보드가 사진이면 첨부, 아니면 글(iPhone).
+                        contextMenuBuilder: (context, state) =>
+                            AdaptiveTextSelectionToolbar.buttonItems(
+                              anchors: state.contextMenuAnchors,
+                              buttonItems: _inputMenu(state, attach: attachReason == null),
+                            ),
                         decoration: InputDecoration(
                           hintText: '@이름 메시지  (이름 없으면 켜진 에이전트 모두)',
                           isDense: true,
