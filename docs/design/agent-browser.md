@@ -260,7 +260,9 @@ Built behind the `browser_live_view` build gate (off; needs `mcp_browser`). Wire
 - **Hooks for later**: `Driver::Human` and the `human` state exist; nothing sets them.
 - **Residual risks**: text inside iframes, shadow DOM, canvas or images is not scanned (a password field's dots
   are covered because the field is); a secret split across text nodes or transformed by script is not matched;
-  the page can change between the two scans and the capture (scroll is checked, other layout changes are not);
+  the page can change between the two scans and the capture (scroll is checked, other layout changes are not; the
+  fast path relies on the 300 ms window and the change events, so a page that reveals text by its own script
+  without any of them is only covered when the run has secrets or a password field has a value);
   frames are not encrypted beyond the WebSocket's TLS; the screencast follows the current tab only.
 - **Tests**: `browser::live_tests` (state only to viewers that asked, one frame in flight and retry after a full
   queue, size and JPEG checks, rights and switch read per frame, one view per device, screencast stop with the
@@ -268,7 +270,27 @@ Built behind the `browser_live_view` build gate (off; needs `mcp_browser`). Wire
   `Live`: capability, old phone gets nothing, `perm.denied`/`proto.invalid`/`agent.not_invited`, unsequenced
   events, ack without answer, loss of `view` ends the view, close stops the screencast), `bridge-browser` mask
   and jpeg tests (a fully masked frame equals the fill colour, shrink to fit or drop, decoder-checked sample).
-  Not tested: the CDP screencast against a real Edge (no live test yet).
+  Live: `tests/browser_live.rs::live_view_on_the_real_edge` (ignored; the real Edge on loopback: masked frames
+  of a page with a filled password input, sizes match the JPEG, a last `off` and no more frames after the right
+  goes).
+- **Review fixes (2026-12-16)**:
+  - A view the Bridge ends (rights, switch, emergency lock, 30 s without ack) gets a last `browser.state` `off`
+    with no origin or title; the tick reads every open view's rights (a static page sends no frames); an open
+    view gets its state again every 5 s, and the phone shows "연결 끊김" after 15 s of silence.
+  - Fast path only for a fresh frame: < 300 ms in the slot, no navigation, load, tab switch, agent action or fill
+    from 300 ms before it came until after its scan, and its `scrollOffset` equal to the scan's; anything else
+    takes the PNG path. A fill that starts while a frame is looked at drops that frame.
+  - The scan never cuts a text short: a text that does not fit the budget, > 4000 texts or > 64 password inputs
+    set `over` and drop the frame. A filled field that is gone (`No node`) or not rendered (`Could not compute
+    box model`) adds no box, the same as `mask_rects` for screenshots; any other `DOM.getBoxModel` error drops
+    the frame.
+  - Approvals: `browser.credential.list` lists, and `.revoke` accepts, only approvals of the room's agents.
+  - `device_gone` keeps a view whose device is back on a new WebSocket; `last_state` is cleared with the switch
+    off and on `all_closed`; an action from before the open is not drawn on the first frame; `one-time-code`,
+    `current-password`, `new-password` and `cc-*` fields count as secret for the typed overlay.
+  - Phone: frames are decoded through a held image provider that is evicted from the image cache when replaced,
+    on close and on lock; the ack goes after the new frame is decoded and the next frame is drawn; the room's
+    disposal and leaving the chat screen send `browser.view.close`; the JPEG's SOF must match `w`/`h`.
 
 ## 9. Step 7: phone (Flutter)
 

@@ -1105,7 +1105,9 @@ message ever carries a user name or a password; the owner enters them on the PC 
 - **Commands (phone → Bridge, group room)**: `browser.credential.approve{roomId, requestId, scope:
   session|1d|7d|30d}` → an `approval.challenge` of kind `browser.credential`; `browser.credential.reject{roomId,
   requestId}`; `browser.credential.list{roomId}` → `browser.credential.approvals{approvals:[{approvalId,
-  siteId, label, agentId, expiresAtMs, session}]}`; `browser.credential.revoke{roomId, approvalId}`.
+  siteId, label, agentId, expiresAtMs, session}]}`; `browser.credential.revoke{roomId, approvalId}`. Both
+  cover only the approvals of agents that are members of that room (another id answers
+  `browser.cred_unknown_approval`).
 - **approve-v1**: `target` = agent name, `profileId`/`profileDigest` = its execution profile, `cwd` =
   `site:<siteId>`, no keyId/keyFingerprint/hostKey, `text` =
 
@@ -1145,7 +1147,9 @@ the driver state `human` for a later step, never set now).
     agent not in the room, `room.limit` beyond 64 open views. The phone names the agent, never a lane: the view
     shows that agent's newest browser context in the room.
   - `browser.view.close{roomId, agentId}` → `browser.state`. Also ended by the device's last WebSocket closing,
-    the loss of `view`, the feature going off, or 30 s with a frame not acked.
+    the loss of `view` (also read every tick while no frames flow), the feature going off, the emergency lock, or
+    30 s with a frame not acked. When the Bridge ends a view itself, that device gets a last
+    `browser.state{state:"off", tabs:0}` (no origin or title) so the phone drops the picture.
   - `browser.view.ack{roomId, agentId, frameId}`: the phone showed that frame. **No answer**, not remembered for
     duplicates (a repeat only acks again).
 - **`browser.state{v, roomId, agentId, state, origin?, title?, tabs}`** to devices that asked and are viewers
@@ -1153,15 +1157,21 @@ the driver state `human` for a later step, never set now).
   `idle`, `agent` (a tool call is running, or ended < 2 s ago), `human` (not used yet), `loading`. `origin`: the
   current tab's origin only (`scheme://host[:port]`, never a path or query); `title` ≤ 80 characters, one line,
   control and invisible characters removed, the run's secrets redacted; `tabs` (the current one counts).
+  An open view also gets its agent's state again every 5 s (keepalive); the phone shows "연결 끊김" and drops
+  the picture after 15 s with nothing.
 - **`browser.frame{v, roomId, agentId, frameId, w, h, jpeg, masked, action?}`** only to the device that opened
   the view. `jpeg` base64 of a baseline JPEG (≤ 180 KiB, so the frame stays under 256 KiB), `w`/`h` its pixels
-  (≤ 800 wide), `masked` true when something was painted over. `action{kind: click|type|key|scroll|navigate|
-  fill, x?, y?, text?, at}`: the agent's last action, once; `x`/`y` in frame pixels (click); `text` ≤ 80
-  characters (type; `••••` for a password field or a filled login field, never any text for `fill`; key: its
-  name, never a character). Pacing per device: one frame in flight (the next after its ack or 2 s), ≤ 4 fps
+  (≤ 800 wide; the phone checks them against the JPEG's SOF header), `masked` true when something was painted
+  over. `action{kind: click|type|key|scroll|navigate|fill, x?, y?, text?, at}`: the agent's last action since the
+  view opened, once; `x`/`y` in frame pixels (click); `text` ≤ 80 characters (type; `••••` for a password,
+  one-time-code or card field or a filled login field, never any text for `fill`; key: its name, never a
+  character). Pacing per device: one frame in flight (the next after its ack or 2 s), ≤ 4 fps
   (owner setting 2–5), the newest frame wins; dropped, never queued, when the phone's queue is full.
 - **Masking**: before encoding, the Bridge paints over password inputs that have a value, fields it filled from
   saved logins, and text matching the run's secrets (the same scan as `browser_screenshot`); such frames are
-  captured as PNG between two scans and dropped if the page scrolled between them.
+  captured as PNG between two scans and dropped if the page scrolled between them. A screencast frame is sent as
+  the browser encoded it only when nothing needs a mask, it is < 300 ms old, nothing (navigation, load, tab switch,
+  agent action, fill) happened from 300 ms before it until after the scan, and its scroll is the scan's; otherwise
+  it takes the PNG path. A scan that could not look at everything (budget) drops the frame.
 - Both events: **no sequence, not stored, not replayed, not audited**; frames live in memory only (the last one
   per context, for the next open).
