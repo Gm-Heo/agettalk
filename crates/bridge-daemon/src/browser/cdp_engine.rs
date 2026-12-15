@@ -189,6 +189,33 @@ struct SessionInfo {
     kind: String,
     /// Interception is on and the target runs.
     ready: bool,
+    /// The page's last `Security.visibleSecurityStateChanged` (pages only; `None` before it).
+    security: Option<SecurityState>,
+}
+
+/// What the browser shows about the tab's connection security.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SecurityState {
+    /// `secure`, `neutral` or `info` (not `insecure`, `insecure-broken` or `unknown`).
+    ok: bool,
+    /// A certificate error: the interstitial, or a page the user pressed through it to.
+    cert_error: bool,
+}
+
+impl SecurityState {
+    fn of(p: &Value) -> Option<Self> {
+        let v = p.get("visibleSecurityState")?;
+        let state = v.get("securityState")?.as_str()?;
+        let net_error = v
+            .pointer("/certificateSecurityState/certificateNetworkError")
+            .and_then(Value::as_str)
+            .is_some_and(|e| !e.is_empty());
+        let cert_error = net_error || state == "insecure-broken";
+        Some(Self {
+            ok: matches!(state, "secure" | "neutral" | "info") && !cert_error,
+            cert_error,
+        })
+    }
 }
 
 /// What the event loop and the pages share.
@@ -248,6 +275,14 @@ async fn event_loop(mut events: Events, hooks: Arc<Hooks>) {
                     on_attached(&hooks, ev.session_id, &ev.params).await;
                     drop(permit);
                 });
+            }
+            "Security.visibleSecurityStateChanged" => {
+                if let Some(sid) = ev.session_id.as_deref()
+                    && let Some(i) = lock(&hooks.sessions).get_mut(sid)
+                {
+                    i.security = SecurityState::of(&ev.params);
+                    tracing::debug!(security = ?i.security, "agent browser page security");
+                }
             }
             "Target.detachedFromTarget" => {
                 if let Some(s) = ev.params.get("sessionId").and_then(Value::as_str) {
@@ -403,6 +438,7 @@ async fn on_attached(hooks: &Hooks, parent: Option<String>, p: &Value) {
             target: target.clone(),
             kind: kind.clone(),
             ready: false,
+            security: None,
         },
     );
     let conn = &hooks.conn;
@@ -449,6 +485,8 @@ async fn on_attached(hooks: &Hooks, parent: Option<String>, p: &Value) {
             // renderer until the new page runs).
             if kind == "page" {
                 let _ = conn.call("Page.enable", json!({}), s).await;
+                // The connection security the fill and the input checks read (C.3).
+                let _ = conn.call("Security.enable", json!({}), s).await;
                 let _ = conn
                     .call(
                         "Emulation.setDeviceMetricsOverride",
@@ -723,7 +761,7 @@ const PASSWORD_RECTS_JS: &str = "(() => { const out = []; const walk = (root) =>
     for (const el of root.querySelectorAll('input')) { if ((el.type || '').toLowerCase() === 'password') { \
       const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) out.push([r.left, r.top, r.width, r.height]); } } \
     for (const h of root.querySelectorAll('*')) if (h.shadowRoot) walk(h.shadowRoot); }; \
-    walk(document); return out.slice(0, 64); })()";
+    walk(document); return out.length > 64 ? null : out; })()";
 
 /// `JSON.stringify` of a string, for a script.
 fn js_str(s: &str) -> String {
@@ -1004,10 +1042,16 @@ impl CdpPage {
             return Err(FillRefusal::Loading);
         }
         // The document the isolated world sees is the committed one (no navigation between).
-        if v.get("href").and_then(Value::as_str) != Some(url.as_str()) {
+        // The frame tree's URL has no fragment (a `#/login` route), `location.href` has.
+        let href = v.get("href").and_then(Value::as_str).map(without_fragment);
+        if href != Some(url.as_str()) {
             return Err(FillRefusal::Loading);
         }
-        if origin.scheme() == Scheme::Https && v.get("secure") != Some(&Value::Bool(true)) {
+        if origin.scheme() == Scheme::Https
+            && (v.get("secure") != Some(&Value::Bool(true))
+                || !self.security().is_some_and(|s| s.ok))
+        {
+            // Not known yet, or a certificate error the page was pressed through to.
             return Err(FillRefusal::Insecure);
         }
         let (x, y) = (
@@ -1051,19 +1095,28 @@ impl CdpPage {
         if node != t.node {
             return Err(FillRefusal::Changed);
         }
-        // Replace what is in it: select all of it, then insert (the page sees normal input).
-        self.call_on(&obj, "function() { this.select(); }", json!([]))
+        // Masked from now on, before anything goes in (a screenshot or a live frame taken while
+        // it goes in, or after a failed insert, covers it; it stays masked whatever happens).
+        if !self.filled.contains(&node) {
+            self.filled.push(node);
+        }
+        if let Some(v) = &self.view {
+            v.add_filled(node);
+        }
+        // Emptied by a property set: no selection, no event, no page handler runs.
+        self.call_on(&obj, "function() { this.value = ''; }", json!([]))
             .await?;
+        // Still the focused field, right before the insert.
+        let (_, again) = self.focused(world).await.map_err(|_| FillRefusal::Changed)?;
+        if again != node {
+            return Err(FillRefusal::Changed);
+        }
         let sid = self.session().map_err(|_| FillRefusal::Engine)?;
         self.hooks
             .conn
             .insert_secret_text(sid.id(), &value)
             .await
             .map_err(|_| FillRefusal::Engine)?;
-        self.filled.push(node);
-        if let Some(v) = &self.view {
-            v.add_filled(node);
-        }
         let units = value.encode_utf16().count();
         let v = self
             .call_on(&obj, "function() { return this.value.length; }", json!([]))
@@ -1074,62 +1127,74 @@ impl CdpPage {
         Ok(())
     }
 
-    /// The boxes to mask in a screenshot: the filled fields and every password field.
-    async fn mask_rects(&self) -> Vec<MaskRect> {
+    /// The boxes to mask in a screenshot: the filled fields and every password field. Any
+    /// step that fails is an error (no screenshot is given then), apart from a filled field
+    /// that is gone or not rendered and the browser's own error page (nothing of a page).
+    async fn mask_rects(&self) -> Result<Vec<MaskRect>, EngineError> {
+        let fail = || EngineError::Failed("the screenshot could not be masked");
+        let sid = self.session()?;
         let mut out = Vec::new();
         for &n in &self.filled {
-            let Ok(v) = self
-                .call("DOM.getBoxModel", json!({ "backendNodeId": n }))
+            if let Some(r) = filled_box(&self.hooks.conn, sid.id(), n, CALL_TIMEOUT)
                 .await
-            else {
-                continue;
-            };
-            let q: Vec<f64> = v
-                .pointer("/model/border")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_f64).collect())
-                .unwrap_or_default();
-            if q.len() == 8 {
-                let xs = [q[0], q[2], q[4], q[6]];
-                let ys = [q[1], q[3], q[5], q[7]];
-                let (x0, x1) = (xs.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max));
-                let (y0, y1) = (ys.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MIN, f64::max));
-                out.push(MaskRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
-            }
-        }
-        let world = match self.main_frame().await {
-            Ok((f, _)) => self.world(&f).await.ok(),
-            Err(_) => None,
-        };
-        if let Some(w) = world {
-            let v = self
-                .call(
-                    "Runtime.evaluate",
-                    json!({ "expression": PASSWORD_RECTS_JS, "contextId": w, "returnByValue": true }),
-                )
-                .await
-                .ok();
-            for r in v
-                .as_ref()
-                .and_then(|v| v.pointer("/result/value"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
+                .map_err(|()| fail())?
             {
-                let n: Vec<f64> = r
-                    .as_array()
-                    .map(|a| a.iter().filter_map(Value::as_f64).collect())
-                    .unwrap_or_default();
-                if n.len() == 4 {
-                    out.push(MaskRect { x: n[0], y: n[1], w: n[2], h: n[3] });
-                }
+                out.push(r);
             }
         }
-        out
+        let frame = match self.main_frame().await {
+            Ok((f, _)) => f,
+            Err(FillRefusal::Origin) => return Ok(out),
+            Err(_) => return Err(fail()),
+        };
+        let w = self.world(&frame).await.map_err(|_| fail())?;
+        let v = self
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": PASSWORD_RECTS_JS, "contextId": w, "returnByValue": true }),
+            )
+            .await
+            .map_err(|_| fail())?;
+        if v.get("exceptionDetails").is_some() {
+            return Err(fail());
+        }
+        let found = v
+            .pointer("/result/value")
+            .and_then(Value::as_array)
+            .ok_or_else(fail)?;
+        for r in found {
+            out.push(rect_of(r, 0).ok_or_else(fail)?);
+        }
+        Ok(out)
+    }
+
+    /// The connection security of the current tab as the browser shows it (`None`: not known).
+    fn security(&self) -> Option<SecurityState> {
+        let target = self.tabs.get(self.current)?;
+        lock(&self.hooks.sessions)
+            .values()
+            .find(|i| &i.target == target && i.kind == "page" && i.ready)
+            .and_then(|i| i.security)
+    }
+
+    /// Input into the page (click, keys, text, script, focus, select) is refused on a page with
+    /// a certificate error and on the browser's error pages: the agent can not press through a
+    /// certificate warning (`thisisunsafe`, "Proceed").
+    async fn input_allowed(&self) -> Result<(), EngineError> {
+        const NO: EngineError =
+            EngineError::Failed("the page has a certificate or loading error; open another page");
+        if self.security().is_some_and(|s| s.cert_error) {
+            return Err(NO);
+        }
+        match self.main_frame().await {
+            Ok(_) => Ok(()),
+            Err(FillRefusal::Origin) => Err(NO),
+            Err(_) => Err(EngineError::Failed("the browser refused the action")),
+        }
     }
 
     async fn screenshot(&self) -> Result<OpResult, EngineError> {
-        let rects = self.mask_rects().await;
+        let rects = self.mask_rects().await?;
         let s = self.session()?;
         if rects.is_empty() && self.filled.is_empty() {
             return s
@@ -1210,6 +1275,17 @@ impl CdpPage {
     }
 
     async fn run_call(&mut self, call: BrowserCall) -> Result<OpResult, EngineError> {
+        if matches!(
+            call,
+            BrowserCall::Click(_)
+                | BrowserCall::Focus(_)
+                | BrowserCall::Type { .. }
+                | BrowserCall::PressKey(_)
+                | BrowserCall::Select { .. }
+                | BrowserCall::Script { .. }
+        ) {
+            self.input_allowed().await?;
+        }
         match call {
             BrowserCall::Navigate { url } => {
                 self.note(ViewAction::Navigate);
@@ -1521,11 +1597,11 @@ fn view_scan_js(scan: bool) -> String {
         "((scan) => {{ const out = {{sx: scrollX, sy: scrollY, pw: [], tx: []}}; let budget = {VIEW_SCAN_BYTES}; \
          const vis = (r) => r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; \
          const box = (r) => [r.left, r.top, r.width, r.height]; \
-         const text = (s, r) => {{ if (budget <= 0 || out.tx.length >= 4000) return; s = String(s).slice(0, 4096); budget -= s.length; out.tx.push([s].concat(box(r))); }}; \
+         const text = (s, r) => {{ if (budget <= 0 || out.tx.length >= 4000) {{ out.over = true; return; }} s = String(s).slice(0, 4096); budget -= s.length; out.tx.push([s].concat(box(r))); }}; \
          const walk = (root) => {{ \
            for (const el of root.querySelectorAll('input, textarea')) {{ const r = el.getBoundingClientRect(); if (!vis(r)) continue; \
              const t = el.tagName === 'INPUT' ? (el.type || '').toLowerCase() : 'textarea'; \
-             if (t === 'password') {{ if (el.value && out.pw.length < 64) out.pw.push(box(r)); }} \
+             if (t === 'password') {{ if (el.value) {{ if (out.pw.length < 64) out.pw.push(box(r)); else out.over = true; }} }} \
              else if (scan && el.value) text(el.value, r); }} \
            for (const h of root.querySelectorAll('*')) if (h.shadowRoot) walk(h.shadowRoot); }}; \
          walk(document); \
@@ -1535,6 +1611,59 @@ fn view_scan_js(scan: bool) -> String {
              if (budget <= 0) break; }} }} \
          return out; }})({scan})"
     )
+}
+
+/// `url` without its `#fragment`.
+fn without_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(u, _)| u)
+}
+
+/// The border box of a filled field (CSS pixels of the view). `Ok(None)`: it is gone from the
+/// document or not rendered (nothing of it shows); `Err`: not known.
+async fn filled_box(
+    conn: &Connection,
+    sid: &str,
+    node: u64,
+    timeout: Duration,
+) -> Result<Option<MaskRect>, ()> {
+    let v = match conn
+        .call_with_timeout(
+            "DOM.getBoxModel",
+            json!({ "backendNodeId": node }),
+            Some(sid),
+            timeout,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(CdpError::Protocol { message, .. })
+            if message.starts_with("No node with given id")
+                || message.starts_with("Could not compute box model") =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(()),
+    };
+    let q: Vec<f64> = v
+        .pointer("/model/border")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    if q.len() != 8 {
+        return Err(());
+    }
+    let xs = [q[0], q[2], q[4], q[6]];
+    let ys = [q[1], q[3], q[5], q[7]];
+    let x0 = xs.iter().copied().fold(f64::MAX, f64::min);
+    let x1 = xs.iter().copied().fold(f64::MIN, f64::max);
+    let y0 = ys.iter().copied().fold(f64::MAX, f64::min);
+    let y1 = ys.iter().copied().fold(f64::MIN, f64::max);
+    Ok(Some(MaskRect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    }))
 }
 
 fn rect_of(v: &Value, skip: usize) -> Option<MaskRect> {
@@ -1911,6 +2040,10 @@ impl ViewCore {
         }
         let v = v?;
         let out = v.pointer("/result/value").ok_or(())?;
+        // More than it could look at: not known (the frame is dropped).
+        if out.get("over") == Some(&Value::Bool(true)) {
+            return Err(());
+        }
         let num = |k: &str| out.get(k).and_then(Value::as_f64).unwrap_or(0.0).round() as i64;
         let scroll = (num("sx"), num("sy"));
         let mut rects: Vec<MaskRect> = out
@@ -1935,30 +2068,9 @@ impl ViewCore {
         }
         let filled = lock(&self.st).filled.clone();
         for n in filled {
-            let Ok(b) = self
-                .call(sid, "DOM.getBoxModel", json!({ "backendNodeId": n }))
-                .await
-            else {
-                continue;
-            };
-            let q: Vec<f64> = b
-                .pointer("/model/border")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_f64).collect())
-                .unwrap_or_default();
-            if q.len() == 8 {
-                let xs = [q[0], q[2], q[4], q[6]];
-                let ys = [q[1], q[3], q[5], q[7]];
-                let x0 = xs.iter().copied().fold(f64::MAX, f64::min);
-                let x1 = xs.iter().copied().fold(f64::MIN, f64::max);
-                let y0 = ys.iter().copied().fold(f64::MAX, f64::min);
-                let y1 = ys.iter().copied().fold(f64::MIN, f64::max);
-                rects.push(MaskRect {
-                    x: x0,
-                    y: y0,
-                    w: x1 - x0,
-                    h: y1 - y0,
-                });
+            // A box that can not be told drops the frame (never sent unmasked).
+            if let Some(r) = filled_box(&self.conn, sid, n, VIEW_CALL).await? {
+                rects.push(r);
             }
         }
         Ok(ViewScan { rects, scroll })

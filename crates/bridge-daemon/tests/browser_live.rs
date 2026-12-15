@@ -629,12 +629,17 @@ impl bridge_daemon::browser::cred::CredBackend for OneSite {
         Result<bridge_daemon::browser::cred::FillPlan, bridge_daemon::browser::cred::CredRefusal>,
     > {
         use bridge_daemon::mcp::browser_tools::CredField;
-        let pattern = bridge_browser::origin::SitePattern::parse_with(&self.site, true).unwrap();
+        // `site`: one origin entry or several, comma-separated.
+        let patterns: Vec<_> = self
+            .site
+            .split(',')
+            .map(|s| bridge_browser::origin::SitePattern::parse_with(s, true).unwrap())
+            .collect();
         let also = self.also_allow.clone();
         Box::pin(async move {
             Ok(bridge_daemon::browser::cred::FillPlan {
                 site_id: site,
-                sites: vec![pattern],
+                sites: patterns,
                 also_allow: also,
                 http_ok: true,
                 value: zeroize::Zeroizing::new(
@@ -899,5 +904,173 @@ async fn credential_fill_refuses_a_wrong_origin_on_the_real_edge() {
         edge_processes_with(&dir) == 0
     })
     .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tiny HTTPS/1.0 server with a self-signed certificate for 127.0.0.1 (no browser trusts it).
+/// The log has "TLS" per finished handshake and every request path.
+fn serve_tls(route: impl Fn(&str) -> (String, String) + Send + Sync + 'static) -> (u16, Log) {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let tls = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap(),
+    );
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let log: Log = Arc::default();
+    let route = Arc::new(route);
+    let lg = log.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let (route, lg, tls) = (route.clone(), lg.clone(), tls.clone());
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let conn = rustls::ServerConnection::new(tls).unwrap();
+                let mut s = rustls::StreamOwned::new(conn, s);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                lg.lock().unwrap().push("TLS".into());
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                lg.lock().unwrap().push(path.clone());
+                let (headers, body) = route(&path);
+                let resp = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            });
+        }
+    });
+    (port, log)
+}
+
+/// Review fixes A4–A7 on the real Edge: a `#/login` route fills (the frame tree's URL has no
+/// fragment); screenshots stay masked after the filled field is gone (navigated away); a
+/// certificate warning can not be pressed through (`thisisunsafe`, a script, a click) and no
+/// login is filled on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts the real system Edge"]
+async fn credential_fill_hash_routes_and_certificate_errors_on_the_real_edge() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
+    let (pa, _) = serve(|path, _| match path {
+        "/app" => html(r#"<!doctype html><title>App</title><input id="p" type="password" aria-label="Pass">"#),
+        _ => html("<title>Next</title><p>no fields</p>"),
+    });
+    let (pt, log_t) = serve_tls(|_| {
+        html(r#"<!doctype html><title>Secure</title><input id="p" type="password" aria-label="Pass">"#)
+    });
+    let dir: PathBuf = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("agettalk-browser-cred3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m = BrowserManager::new(
+        Arc::new(CdpEngine::default()),
+        dir.clone(),
+        Limits {
+            tick: Duration::from_secs(3600),
+            ..Limits::default()
+        },
+    );
+    m.set_live_probe(Arc::new(|_, _| true));
+    m.set_owner_listed(OwnerListed {
+        origins: vec![
+            Origin::of_page(&format!("http://127.0.0.1:{pa}/")).unwrap(),
+            Origin::of_page(&format!("https://127.0.0.1:{pt}/")).unwrap(),
+        ],
+    });
+    let fill = json!({ "site": "site-00112233445566778899aabbccddeeff", "field": "password" });
+
+    // One site with both origins.
+    m.set_cred_backend(Arc::new(OneSite {
+        site: format!("https://127.0.0.1:{pt},http://127.0.0.1:{pa}"),
+        also_allow: Vec::new(),
+        audits: Mutex::default(),
+    }));
+    // --- The certificate warning first (nothing filled yet, so the context is not locked).
+    let url = format!("https://127.0.0.1:{pt}/login");
+    let mut o = call(&m, Tool::BrowserNavigate, json!({ "url": url })).await;
+    if code(&o).as_deref() == Some("browser.timeout") {
+        o = call(&m, Tool::BrowserNavigate, json!({ "url": url })).await;
+    }
+    println!("navigate to the bad certificate: error={} {}", o.is_error, o.text);
+    let snap = call(&m, Tool::BrowserSnapshot, json!({})).await;
+    println!("interstitial snapshot: {}", snap.text.chars().take(1500).collect::<String>());
+    let refused = |o: &ToolOutcome| o.is_error && o.text.contains("certificate");
+    let o = call(&m, Tool::BrowserScript, json!({ "expression": "location.href" })).await;
+    assert!(refused(&o), "a script ran on the warning: {}", o.text);
+    for k in "thisisunsafe".chars() {
+        let o = call(&m, Tool::BrowserPressKey, json!({ "key": k.to_string() })).await;
+        assert!(refused(&o), "a key went to the warning: {}", o.text);
+    }
+    let o = call(&m, Tool::BrowserType, json!({ "text": "thisisunsafe" })).await;
+    assert!(refused(&o), "text went to the warning: {}", o.text);
+    let o = call(&m, Tool::BrowserClick, json!({ "x": 640, "y": 400 })).await;
+    assert!(refused(&o), "a click went to the warning: {}", o.text);
+    let o = call(&m, Tool::BrowserFillCredential, fill.clone()).await;
+    println!("fill on the warning: {:?}", code(&o));
+    assert!(code(&o).is_some_and(|c| c.starts_with("browser.cred_")), "{o:?}");
+    ok(&m, Tool::BrowserWait, json!({ "ms": 1000 })).await;
+    let served = log_t.lock().unwrap().clone();
+    assert!(!served.iter().any(|p| p == "/login"), "the warning was pressed through: {served:?}");
+    // A screenshot of the warning is given (nothing of a page to mask).
+    let o = call(&m, Tool::BrowserScreenshot, json!({})).await;
+    assert!(!o.is_error, "{}", o.text);
+
+    // --- A `#/login` route on the http site.
+    ok(
+        &m,
+        Tool::BrowserNavigate,
+        json!({ "url": format!("http://127.0.0.1:{pa}/app#/login") }),
+    )
+    .await;
+    let snap = body(&ok(&m, Tool::BrowserSnapshot, json!({})).await);
+    let pass = find_ref(&snap, "textbox", "Pass");
+    ok(&m, Tool::BrowserFocus, json!({ "ref": pass })).await;
+    js(&m, "document.getElementById('p').value='old-text',1").await;
+    let o = ok(&m, Tool::BrowserFillCredential, fill.clone()).await;
+    no_value(&o);
+    // The old text was replaced, not added to.
+    assert_eq!(
+        js(&m, "document.getElementById('p').value.length").await,
+        json!(PASS.len())
+    );
+    let o = ok(&m, Tool::BrowserScreenshot, json!({})).await;
+    assert!(o.image.as_ref().unwrap().base64.starts_with("iVBOR"), "masked PNG");
+    // Away from the page (same site, the lock lets it): the filled field is gone, the
+    // screenshot is still given.
+    ok(
+        &m,
+        Tool::BrowserNavigate,
+        json!({ "url": format!("http://127.0.0.1:{pa}/next") }),
+    )
+    .await;
+    let o = ok(&m, Tool::BrowserScreenshot, json!({})).await;
+    assert!(o.image.is_some());
+    drop(m);
+    until("no msedge after drop", 15, || edge_processes_with(&dir) == 0).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
