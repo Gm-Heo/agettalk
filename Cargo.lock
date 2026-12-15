@@ -724,6 +724,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bridge-admin",
+ "bridge-browser",
  "bridge-daemon",
  "bridge-os",
  "bridge-protocol",

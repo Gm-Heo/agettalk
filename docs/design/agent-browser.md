@@ -1,11 +1,12 @@
 # Agent browser design (summary of the final decisions)
 
-2026-12-15 · Owner-approved design; this file records the final decisions and what is built so far. Rounds 1–3 (this
-change) built only the core: crate `crates/bridge-browser` (origin rule, CDP pipe transport, Edge launch,
-redaction), a Job Object / parent-death helper in `bridge-os`, and four build gates in
-`bridge-rooms/src/features.rs`, all **off**. The daemon's browser manager, the MCP tools, the credential store,
-the navigation lock, the phone approval and the live view come in later rounds. `THREAT_MODEL.md` is not updated
-yet.
+2026-12-15 · Owner-approved design; this file records the final decisions and what is built so far. Steps 1–3
+built the core: crate `crates/bridge-browser` (origin rule, CDP pipe transport, Edge launch, redaction), a Job
+Object / parent-death helper in `bridge-os`, and four build gates in `bridge-rooms/src/features.rs`, all **off**.
+Step 4 added the request policy (`policy.rs`), the process-wide spawn lock, the profile flag `mcp.browser`, the
+daemon's browser manager (`crates/bridge-daemon/src/browser/`) and the MCP `browser_*` tools (§5). The credential
+store and `browser_fill_credential`, the phone approval, the PC registration screen and the live view come in
+later steps. `THREAT_MODEL.md` is not updated yet.
 
 ## 1. What it is
 
@@ -26,8 +27,8 @@ Bridge, never shown to the agent.
 | B5 | No RAM caps (owner, 2026-12-15): no lane/tab/job memory limit and no refusal on low free RAM. **Idle shutdown stays**: a context closes 5 min after its last use, the browser 1 min after its last context. The browser dies with the Bridge (Job Object / parent death / pipe close). |
 | B6 | `fill_credential`: the agent focuses the field; the Bridge checks and types the sealed value (`Input.insertText`, built in a wiped buffer, never logged) and returns only "done". Checks: page origin matches the entry exactly (`origin.rs`), https with a valid certificate, main frame only, a visible `password`/text input under a hit test at its centre, field type. |
 | B7 | Origin rule: exact `(scheme, ASCII host, port)` after WHATWG parsing (IDNA → punycode, lower case, one trailing dot removed); user info refused; https only for entries. **Wildcard per entry allowed**: `https://*.example.com` matches strict subdomains only (never `example.com` itself), same port. A wildcard over a public suffix (`*.com`, `*.co.kr`, `*.github.io`) is refused. Punycode hosts show a warning with the Unicode form; mixed scripts a stronger one. |
-| B8 | After a credential fill the tab gets a **navigation lock** (Fetch interception of `Document` requests): main-frame navigations to other origins fail until the owner allows them. |
-| B9 | **JS evaluation and copy/paste are allowed** (owner, 2026-12-15). So every text returned to an agent (tool results, evaluation results, clipboard, page text, accessibility tree) passes the value scan of `redact.rs`. |
+| B8 | After a credential fill the **context** is locked (owner, 2026-12-15): every http(s) request of every type (page, frame, script, image, `fetch`, XHR, form post, beacon) must go to an origin of the filled site entry or of its `alsoAllowOrigins` list, or it fails (`policy::decide_request`, applied to each `Fetch.requestPaused` on all resource types). `data:`/`blob:` subresources stay allowed. |
+| B9 | **JS evaluation and copy/paste are allowed** (owner, 2026-12-15). So every text returned to an agent (tool results, evaluation results, page text, accessibility tree) passes the value scan of `redact.rs`. Step 4: JavaScript is the tool `browser_script` (no tool name may hold `eval`, SEC-MCP-07). There is no clipboard tool, and `browser_press_key` refuses Ctrl/Meta+C/X/V (`browser.clipboard_refused`): headless Edge uses the PC's own clipboard, so a paste would hand the owner's clipboard to the page. Ctrl+A is allowed. |
 | B10 | Phone approval of a fill, remembered **up to 30 days** per (site entry, agent profile). |
 | B11 | Live view needs only the room's `view` permission (gate `browser_live_view`); remote input is a separate gate (`browser_remote_control`). |
 | B12 | Gates (`features.rs`): `mcp_browser` (needs `mcp_server`), `browser_credentials` (needs `mcp_browser`), `browser_live_view` (needs `mcp_browser`), `browser_remote_control` (needs `browser_live_view`). Build gate `false`, owner switch default off. |
@@ -49,9 +50,10 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
    longer text). It does **not** catch any other transform (XOR, char codes, splitting, compression,
    encryption, one character per call), a case change of non-ASCII letters, or the value rendered as text in a
    **screenshot or the live view**. Worse, page JavaScript run by the agent can read `input.value` and send it to
-   any server with `fetch`/`sendBeacon`/WebSocket: the navigation lock covers only main-frame documents. A later
-   round should consider blocking cross-origin subresource requests in a tab after a fill; until then, a filled
-   credential must be treated as readable by the agent that asked for the fill.
+   a server. After a fill, every http(s) request of the context is held to the filled site (B8), so that path
+   needs the site itself (or an `alsoAllowOrigins` entry) to receive it. **WebSocket and WebRTC traffic is not
+   seen by CDP `Fetch`** and is not blocked; a filled credential must still be treated as readable by the agent
+   that asked for the fill.
 2. **Wildcard subdomain takeover.** `*.example.com` trusts every present and future subdomain: a dangling DNS
    record (an expired cloud app, a deleted bucket) or a user-content subdomain lets a third party receive the
    password. The public suffix check stops only the obvious cases. The PC should warn on every wildcard save.
@@ -60,18 +62,57 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
    challenge the login; this is accepted, no stealth patches are applied.
 4. **Handle inheritance window (Windows).** The two child-side pipe ends are inheritable for the duration of one
    `CreateProcessW` call. Another Bridge thread calling `CreateProcessW` with `bInheritHandles` and no handle list
-   in that window (e.g. `std::process::Command`) would inherit them and could read CDP traffic, including a fill.
-   A process-wide spawn lock shared with the other spawners would close it (later round).
+   in that window would inherit them and could read CDP traffic, including a fill. Step 4: the browser start holds
+   `bridge_os::spawn_lock::hold()` from making them inheritable until the child ends are closed. **Every other
+   spawner that inherits handles without a handle list must take the same lock.** Checked 2026-12-15: the daemon
+   has no such spawner outside tests (`std::process::Command` appears only in tests; `portable-pty` starts the AI
+   CLIs with `bInheritHandles = FALSE`). A new `std::process::Command` in the daemon must take the lock.
 5. **No Authenticode check yet.** `msedge.exe` is trusted by location (`Program Files`, admin-writable), the hold
    without write sharing, and the file ID of the running image. A `WinVerifyTrust` check of the Microsoft signer
    is a TODO in `launch.rs`.
 6. **Linux `PR_SET_PDEATHSIG` follows the spawning thread.** `launch` must be called from a long-lived thread
    (a Tokio worker, not `spawn_blocking`), or the browser dies early (fails closed). macOS relies on the pipe
    closing and the process-group kill on drop.
-7. **Unix code not compiled here.** `launch/unix.rs` and `bridge_os::parent_death` were written without a Unix
+7. **Hostnames are not resolved.** The private-host rule looks at the URL only: a public name that resolves to a
+   loopback or private address (DNS rebinding) is not caught.
+8. **Screenshots are not scanned.** A filled user name (or any value the page shows as text) can be read from a
+   `browser_screenshot`; password fields show dots.
+9. **Popups and frames are policed, not refused.** Every new target is paused at start (`waitForDebuggerOnStart`)
+   until its `Fetch` interception is on; one whose set-up fails is closed (pages) or left paused (frames,
+   workers). Not exercised against a real Edge in step 4 (only the fake engine is tested).
+10. **Unix code not compiled here.** `launch/unix.rs` and `bridge_os::parent_death` were written without a Unix
    target on the development machine; they must be checked on a Mac/Linux host before the gate opens.
 
-## 5. Verification so far
+## 5. Step 4: daemon manager and MCP tools
+
+- **Profile flag** `mcp.browser` (`McpAccess::browser`, stored as `"browser": true` only when set, wire
+  `AiMcpAccess.browser` optional, CLI `--mcp browser`): **inside the digest**, turning it on needs `재승인`
+  (`mcp_level` 2 > 1), turning it off is a tightening. A run token gets the `browser_*` tools only for such a
+  profile and only while `mcp_server` + `mcp_browser` are in effect (`mcp_cred::allowed_tools`). Every browser
+  tool is `run_only`: a static token never gets one.
+- **Tools** (closed schemas, no identity or path field): `browser_navigate`, `browser_history`,
+  `browser_snapshot` (`a11y` with element refs `n<backendNodeId>`, or `text`), `browser_screenshot` (MCP image
+  content, JPEG 1280x720), `browser_click` (ref or x/y), `browser_focus`, `browser_type`, `browser_press_key`,
+  `browser_scroll`, `browser_select`, `browser_wait`, `browser_tabs` (at most 8), `browser_close`,
+  `browser_list_sites` (empty until the credential store exists), `browser_script`. Read-only (not refused by
+  the emergency lock's mutating check, though every tool is refused while locked): snapshot, screenshot, wait,
+  list_sites. The audit stays the one `tool_called` entry.
+- **URL rules** (`policy.rs`): https pages; http and loopback/private/link-local/local names only for origins the
+  owner listed (none yet); `file:`, `data:`, `javascript:`, `blob:`, `chrome:`, `edge:`, `devtools:`,
+  `view-source:` refused as pages; user info refused. Checked before a navigation and for every request the
+  browser makes (redirects, links, subresources). Downloads denied; no permission granted; dialogs dismissed.
+- **Lifetime** (`browser/manager.rs`): one browser started by the first call that needs it (as its own task, so a
+  slow start only times out that call), a fresh `profile-<random>` folder under `<data>/browser` (older ones are
+  removed first); one in-memory context per `(lane room, session)`, calls one at a time in arrival order,
+  `driver` None/Agent/Human (Human unused: `browser.human_driving`). A context closes when its session loses
+  the token (session end, room deletion, profile/agent/device revocation, MCP off: `LaneSessionsEnded`, called
+  by `McpCred` after its lock is released), after 5 min without a call, or on `browser_close`; the browser exits
+  1 min after its last context. Emergency lock and Bridge exit: killed at once, profile folder removed. Every
+  call ends within 8 s (`browser.timeout`). Page text (snapshot, title, URL, script result, tab list) is scanned
+  for values the Bridge typed into that context and framed between random nonce markers.
+- Built only while the `mcp_browser` build gate is on (it is off): in this build no manager exists at all.
+
+## 6. Verification so far
 
 - Unit tests: `cargo test -p bridge-browser --lib` (origin, redaction, CDP framing and a fake browser on in-memory
   pipes, launch flags, quoting), `cargo test -p bridge-os --lib` (Job Object kills its child on drop and on
@@ -79,3 +120,13 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
 - Manual, opt-in: `cargo test -p bridge-browser --test edge_live -- --ignored` starts the real system Edge,
   navigates to a `data:` page, takes a JPEG and a PNG screenshot, checks the page UA has no `Headless`, and checks
   that dropping the handle kills the process.
+- Step 4 unit tests: `bridge-browser` `policy` (scheme, host, after-fill decisions), `bridge-os` `spawn_lock`,
+  `bridge-rooms` `exec_profile` (the flag is inside the digest only when set), `bridge-storage`
+  `exec_profiles`, `bridge-admin` (`AiMcpAccess` optional key), `bridge-daemon` `browser::tests` (fake engine:
+  lazy start, URL refusals before any start, clipboard keys, idle eviction and browser exit, busy contexts kept,
+  emergency kill and profile wipe, lane-end cleanup, human driver, timeout, stop, nonce framing and masking of
+  snapshot/script/title), `mcp::` (tools/list with the switch, naming test, closed schemas, image content),
+  `mcp_cred` (browser tools only for browser profiles; every revocation path tells the manager), `rooms::exec`
+  (turning the browser on needs the word). **The CDP engine (`cdp_engine.rs`) has not been run against a real
+  Edge**: target auto-attach, `Fetch` on all resource types, a11y snapshot, tabs and key events need a live check
+  before the gate opens.

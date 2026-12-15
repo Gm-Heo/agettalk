@@ -6,10 +6,11 @@
 //!
 //! Handle inheritance: only the two child-side pipe ends are inheritable, and only between the
 //! moment they are marked so and the return of `CreateProcessW` (they are closed right after).
-//! The child gets exactly those two (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). **Residual:** another
-//! thread of the Bridge that calls `CreateProcessW` with `bInheritHandles` and no handle list in
-//! that short window (for example `std::process::Command`) would inherit them too
-//! (docs/design/agent-browser.md "Residual risks").
+//! The child gets exactly those two (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). The window is held
+//! under `bridge_os::spawn_lock`, which every other spawner of the Bridge that inherits handles
+//! without a handle list must take too (`std::process::Command` does; portable-pty does not
+//! inherit). A spawner that ignores the rule could still inherit them (docs/design/
+//! agent-browser.md "Residual risks").
 #![allow(unsafe_code)]
 
 use std::ffi::{OsStr, OsString};
@@ -253,6 +254,8 @@ pub(crate) fn spawn(
     si.lpAttributeList = attrs.ptr();
     let mut pi = PROCESS_INFORMATION::default();
 
+    // The inheritable window, under the process-wide spawn lock (see the module docs).
+    let spawn_guard = bridge_os::spawn_lock::hold();
     set_inheritable(&child_in)?;
     set_inheritable(&child_out)?;
     // SAFETY: `app`, `dir` are NUL-terminated UTF-16; `cmd` is a writable NUL-terminated
@@ -276,6 +279,7 @@ pub(crate) fn spawn(
     // The child has its own copies now (or there is no child): close ours at once.
     drop(child_in);
     drop(child_out);
+    drop(spawn_guard);
     drop(attrs);
     if ok == 0 {
         return Err(create_error.into());

@@ -288,6 +288,19 @@ fn valid_args(t: Tool) -> Value {
         Tool::GetApprovalResult => json!({"cardId":"cfm-1"}),
         Tool::SayTo => json!({"to":"@b","text":"what do you think?"}),
         Tool::SendImage => json!({"path":"out/chart.png","caption":"chart"}),
+        Tool::BrowserNavigate => json!({"url":"https://example.com/"}),
+        Tool::BrowserHistory => json!({"action":"back"}),
+        Tool::BrowserSnapshot => json!({"mode":"text"}),
+        Tool::BrowserClick => json!({"ref":"n1"}),
+        Tool::BrowserFocus => json!({"ref":"n1"}),
+        Tool::BrowserType => json!({"text":"hello"}),
+        Tool::BrowserPressKey => json!({"key":"Enter"}),
+        Tool::BrowserScroll => json!({"dy":200}),
+        Tool::BrowserSelect => json!({"ref":"n1","value":"a"}),
+        Tool::BrowserWait => json!({"ms":10}),
+        Tool::BrowserTabs => json!({"action":"list"}),
+        Tool::BrowserScript => json!({"expression":"1+1"}),
+        Tool::BrowserScreenshot | Tool::BrowserClose | Tool::BrowserListSites => json!({}),
     }
 }
 
@@ -991,6 +1004,18 @@ async fn sec_mcp_07_tools_list_follows_flags() {
     fx.flags.set(feature::MCP_SERVER, false);
     assert!(tool_names(&rpc(&fx, t.expose(), list.clone()).await).is_empty());
     fx.flags.set(feature::MCP_SERVER, true);
+
+    // The browser off: its tools go, nothing else (and it stays off below).
+    fx.flags.set(feature::MCP_BROWSER, false);
+    let no_browser: Vec<String> = Tool::ALL
+        .iter()
+        .filter(|t| !t.is_browser())
+        .map(|t| t.name().to_owned())
+        .collect();
+    assert_eq!(
+        tool_names(&rpc(&fx, t.expose(), list.clone()).await),
+        no_browser
+    );
 
     // Reading off: the read tools and everything that needs them go.
     fx.flags.set(feature::MCP_READ, false);

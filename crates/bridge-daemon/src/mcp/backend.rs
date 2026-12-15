@@ -322,6 +322,9 @@ impl RateClass {
             Tool::ScheduleTask => RateClass::Draft,
             Tool::RequestApproval => RateClass::Confirm,
             Tool::SendImage => RateClass::Image,
+            // The browser tools never come here (`crate::browser`); the per-token request
+            // limit of the MCP layer bounds them.
+            _ => RateClass::Read,
         }
     }
 }

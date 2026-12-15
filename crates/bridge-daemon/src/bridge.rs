@@ -3176,6 +3176,8 @@ impl PreparedBridge {
             profiles: Some(Arc::new(
                 crate::rooms::ai::mcp_profiles::ExecMcpProfiles::new(&handle.ops.rooms),
             )),
+            // The agent browser's folder (temporary profiles only; made on its first start).
+            browser_dir: config.data_dir.as_ref().map(|d| d.join("browser")),
             ..Default::default()
         };
         // The orchestrator's tasks in `history.db` plus the store's standing approvals and

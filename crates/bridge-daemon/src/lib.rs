@@ -28,6 +28,7 @@ compile_error!(
 );
 
 pub mod admin;
+pub mod browser;
 pub mod config;
 pub mod conns;
 pub mod ending;

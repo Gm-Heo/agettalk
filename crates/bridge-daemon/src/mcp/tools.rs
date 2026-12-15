@@ -67,6 +67,8 @@ pub mod feature {
     pub const DELEGATION: &str = "delegation_read";
     pub const MCP_SCHEDULE_DRAFT: &str = "mcp_schedule_draft";
     pub const MCP_APPROVAL_REQUEST: &str = "mcp_approval_request";
+    /// The agent browser (design `agent-browser.md`).
+    pub const MCP_BROWSER: &str = "mcp_browser";
 }
 
 /// Whether a feature is in effect. Local stand-in until `bridge_rooms::features` is wired in.
@@ -105,10 +107,27 @@ pub enum Tool {
     /// Post an image file of the caller's room folder to the room (design `ai-talk-group.md`
     /// §6.3, SEC-TALK-18). The only tool with a path: confined to that folder, images only.
     SendImage,
+    // The agent browser (design `agent-browser.md`, `super::browser_tools`): run tokens of
+    // profiles with `mcp.browser` only.
+    BrowserNavigate,
+    BrowserHistory,
+    BrowserSnapshot,
+    BrowserScreenshot,
+    BrowserClick,
+    BrowserFocus,
+    BrowserType,
+    BrowserPressKey,
+    BrowserScroll,
+    BrowserSelect,
+    BrowserWait,
+    BrowserTabs,
+    BrowserClose,
+    BrowserListSites,
+    BrowserScript,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 14] = [
+    pub const ALL: [Tool; 29] = [
         Tool::ListAgents,
         Tool::ListProjects,
         Tool::SendMessage,
@@ -123,6 +142,21 @@ impl Tool {
         Tool::GetApprovalResult,
         Tool::SayTo,
         Tool::SendImage,
+        Tool::BrowserNavigate,
+        Tool::BrowserHistory,
+        Tool::BrowserSnapshot,
+        Tool::BrowserScreenshot,
+        Tool::BrowserClick,
+        Tool::BrowserFocus,
+        Tool::BrowserType,
+        Tool::BrowserPressKey,
+        Tool::BrowserScroll,
+        Tool::BrowserSelect,
+        Tool::BrowserWait,
+        Tool::BrowserTabs,
+        Tool::BrowserClose,
+        Tool::BrowserListSites,
+        Tool::BrowserScript,
     ];
 
     pub fn name(self) -> &'static str {
@@ -141,6 +175,21 @@ impl Tool {
             Tool::GetApprovalResult => "get_approval_result",
             Tool::SayTo => "say_to",
             Tool::SendImage => "send_image",
+            Tool::BrowserNavigate => "browser_navigate",
+            Tool::BrowserHistory => "browser_history",
+            Tool::BrowserSnapshot => "browser_snapshot",
+            Tool::BrowserScreenshot => "browser_screenshot",
+            Tool::BrowserClick => "browser_click",
+            Tool::BrowserFocus => "browser_focus",
+            Tool::BrowserType => "browser_type",
+            Tool::BrowserPressKey => "browser_press_key",
+            Tool::BrowserScroll => "browser_scroll",
+            Tool::BrowserSelect => "browser_select",
+            Tool::BrowserWait => "browser_wait",
+            Tool::BrowserTabs => "browser_tabs",
+            Tool::BrowserClose => "browser_close",
+            Tool::BrowserListSites => "browser_list_sites",
+            Tool::BrowserScript => "browser_script",
         }
     }
 
@@ -162,6 +211,8 @@ impl Tool {
             | Tool::GetTaskResult => &[MCP_SERVER, MCP_READ, DELEGATION],
             Tool::ScheduleTask => &[MCP_SERVER, MCP_SCHEDULE_DRAFT],
             Tool::RequestApproval | Tool::GetApprovalResult => &[MCP_SERVER, MCP_APPROVAL_REQUEST],
+            // The browser tools (`is_browser`).
+            _ => &[MCP_SERVER, MCP_BROWSER],
         }
     }
 
@@ -176,6 +227,22 @@ impl Tool {
             | Tool::RequestApproval
             | Tool::SayTo
             | Tool::SendImage => true,
+            // Change the page or the tabs.
+            Tool::BrowserNavigate
+            | Tool::BrowserHistory
+            | Tool::BrowserClick
+            | Tool::BrowserFocus
+            | Tool::BrowserType
+            | Tool::BrowserPressKey
+            | Tool::BrowserScroll
+            | Tool::BrowserSelect
+            | Tool::BrowserTabs
+            | Tool::BrowserClose
+            | Tool::BrowserScript => true,
+            Tool::BrowserSnapshot
+            | Tool::BrowserScreenshot
+            | Tool::BrowserWait
+            | Tool::BrowserListSites => false,
             Tool::ListAgents
             | Tool::ListProjects
             | Tool::GetMessages
@@ -188,10 +255,19 @@ impl Tool {
     /// Only a lane run's own token may have it (a static token belongs to no run, so it never
     /// gets it even though it only reads).
     pub fn run_only(self) -> bool {
-        matches!(self, Tool::GetApprovalResult)
+        // A browser context belongs to one lane session.
+        matches!(self, Tool::GetApprovalResult) || self.is_browser()
+    }
+
+    /// One of the agent browser's tools (`super::browser_tools`).
+    pub fn is_browser(self) -> bool {
+        self.name().starts_with("browser_")
     }
 
     fn description(self) -> &'static str {
+        if self.is_browser() {
+            return super::browser_tools::description(self);
+        }
         match self {
             Tool::ListAgents => "List the agents of this group (handle, name, state).",
             Tool::ListProjects => "List the project names of this group (names only, no paths).",
@@ -246,6 +322,7 @@ impl Tool {
                  message, at most 10 per message. Other agents see only the caption. Returns \
                  {accepted, imageId}."
             }
+            _ => "",
         }
     }
 
@@ -258,6 +335,9 @@ impl Tool {
         // Optional; every task may write its project (no read-only mode since 2026-12-10).
         let mode = json!({"type":"string","enum":["rw"],"description":"Always rw: the task may write its project"});
         let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+        if self.is_browser() {
+            return super::browser_tools::schema(self);
+        }
         match self {
             Tool::ListAgents | Tool::ListProjects => empty,
             Tool::SendMessage => json!({
@@ -390,6 +470,7 @@ impl Tool {
                 "required":["path"],
                 "additionalProperties":false
             }),
+            _ => empty,
         }
     }
 }
@@ -790,12 +871,22 @@ impl Validate for SayToArgs {
 // ---- Results and the backend ------------------------------------------------------------------
 
 /// What a tool answers. Becomes an MCP `CallToolResult`
-/// (`{content:[{type:"text",text}], isError, structuredContent?}`).
+/// (`{content:[{type:"text",text}, {type:"image",data,mimeType}?], isError, structuredContent?}`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolOutcome {
     pub is_error: bool,
     pub text: String,
     pub structured: Option<Value>,
+    /// An image content item after the text (`browser_screenshot`).
+    pub image: Option<ToolImage>,
+}
+
+/// An MCP image content item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolImage {
+    pub mime: &'static str,
+    /// Standard base64.
+    pub base64: String,
 }
 
 impl ToolOutcome {
@@ -804,6 +895,7 @@ impl ToolOutcome {
             is_error: false,
             text: text.into(),
             structured,
+            image: None,
         }
     }
 
@@ -813,6 +905,7 @@ impl ToolOutcome {
             is_error: true,
             text: text.into(),
             structured: Some(json!({ "error": code })),
+            image: None,
         }
     }
 
@@ -832,6 +925,9 @@ impl ToolOutcome {
             "content": [{ "type": "text", "text": self.text }],
             "isError": self.is_error,
         });
+        if let (Some(img), Some(c)) = (&self.image, v["content"].as_array_mut()) {
+            c.push(json!({ "type": "image", "data": img.base64, "mimeType": img.mime }));
+        }
         if let (Some(s), Value::Object(m)) = (&self.structured, &mut v) {
             m.insert("structuredContent".into(), s.clone());
         }
@@ -939,7 +1035,7 @@ pub(crate) fn instructions(state: &McpState, caller: &Binding) -> Option<&'stati
     visible(state.features.as_ref(), caller, Tool::SendMessage).then_some(INSTRUCTIONS)
 }
 
-/// The `tools/list` result. No pagination (twelve tools at most).
+/// The `tools/list` result. No pagination (29 tools at most).
 pub(crate) fn list(state: &McpState, caller: &Binding) -> Value {
     let tools: Vec<Value> = Tool::ALL
         .into_iter()
@@ -1001,6 +1097,13 @@ async fn run(
         Some(v @ Value::Object(_)) => v,
         Some(_) => return Err(RpcError::invalid_params()),
     };
+    if tool.is_browser() {
+        let call = super::browser_tools::parse(tool, v).map_err(|()| RpcError::invalid_params())?;
+        return Ok(match &state.browser {
+            Some(b) => b.call(caller.clone(), tool, call).await,
+            None => ToolOutcome::feature_disabled(),
+        });
+    }
     let b = state.backend.as_ref();
     let c = caller.clone();
     Ok(match tool {
@@ -1018,6 +1121,8 @@ async fn run(
         Tool::GetApprovalResult => b.get_approval_result(c, args(v)?).await,
         Tool::SayTo => b.say_to(c, args(v)?).await,
         Tool::SendImage => b.send_image(c, args(v)?).await,
+        // Answered above.
+        _ => ToolOutcome::feature_disabled(),
     })
 }
 
@@ -1086,9 +1191,51 @@ mod tests {
                 "schedule_task",
                 "request_approval",
                 "say_to",
-                "send_image"
+                "send_image",
+                "browser_navigate",
+                "browser_history",
+                "browser_click",
+                "browser_focus",
+                "browser_type",
+                "browser_press_key",
+                "browser_scroll",
+                "browser_select",
+                "browser_tabs",
+                "browser_close",
+                "browser_script",
             ]
         );
+    }
+
+    /// The browser tools: `mcp_server` + `mcp_browser`, run tokens only (a static token never
+    /// gets one), names that pass SEC-MCP-07 (`browser_script`, not `eval`).
+    #[test]
+    fn browser_tools_contract() {
+        let b: Vec<_> = Tool::ALL.into_iter().filter(|t| t.is_browser()).collect();
+        assert_eq!(b.len(), 15);
+        for t in b {
+            let n = t.name();
+            assert_eq!(t.features(), [feature::MCP_SERVER, feature::MCP_BROWSER], "{n}");
+            assert!(t.run_only(), "{n}");
+            assert!(!t.description().is_empty());
+        }
+        for t in Tool::ALL.into_iter().filter(|t| !t.is_browser()) {
+            let n = t.name();
+            assert!(!t.features().contains(&feature::MCP_BROWSER), "{n}");
+        }
+        let o = ToolOutcome {
+            image: Some(ToolImage {
+                mime: "image/jpeg",
+                base64: "AAAA".into(),
+            }),
+            ..ToolOutcome::ok("shot", None)
+        };
+        let r = o.to_result();
+        assert_eq!(r["content"][1]["type"], "image");
+        assert_eq!(r["content"][1]["mimeType"], "image/jpeg");
+        assert_eq!(r["content"][1]["data"], "AAAA");
+        let plain = ToolOutcome::ok("x", None).to_result();
+        assert_eq!(plain["content"].as_array().map(Vec::len), Some(1));
     }
 
     /// `send_image`: posts (the `mcp_post` switch), mutating (refused under the emergency lock
@@ -1222,7 +1369,13 @@ mod tests {
         let t = Tool::GetApprovalResult;
         assert!(!t.mutating() && t.run_only());
         assert_eq!(t.features(), Tool::RequestApproval.features());
-        assert!(Tool::ALL.into_iter().filter(|t| t.run_only()).eq([t]));
+        // The other run-only tools are the browser's.
+        assert!(
+            Tool::ALL
+                .into_iter()
+                .filter(|t| t.run_only() && !t.is_browser())
+                .eq([t])
+        );
     }
 
     #[test]

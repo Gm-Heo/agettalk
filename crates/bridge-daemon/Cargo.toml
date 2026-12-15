@@ -29,6 +29,9 @@ bridge-remote = { path = "../bridge-remote" }
 # The PTY of AI CLI rooms (`rooms/ai`, design ai-cli-rooms.md S6). Workspace crate; its
 # portable-pty and vt100 are already in the lock file.
 bridge-pty = { path = "../bridge-pty" }
+# The agent browser (design agent-browser.md): system Edge over a CDP pipe, its URL policy and
+# value scan. Workspace crate; inert unless `mcp_browser` and an execution profile allow it.
+bridge-browser = { path = "../bridge-browser" }
 tokio.workspace = true
 tokio-util.workspace = true
 tokio-rustls.workspace = true

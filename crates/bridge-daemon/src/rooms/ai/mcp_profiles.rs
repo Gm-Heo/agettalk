@@ -55,6 +55,10 @@ impl McpProfileFlags for ExecMcpProfiles {
     fn mcp_on(&self, profile_id: &str) -> bool {
         self.access(profile_id).is_some()
     }
+
+    fn browser_on(&self, profile_id: &str) -> bool {
+        self.access(profile_id).is_some_and(|m| m.browser)
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +130,7 @@ mod tests {
             Some(McpAccess {
                 on: true,
                 rw: false,
+                browser: false,
             }),
             Some(McpAccess::RW),
             Some(McpAccess::RW),
@@ -141,7 +146,11 @@ mod tests {
                     mcp,
                     ..ExecAgentContent::default()
                 };
-                r.mcp = mcp.map(|m| McpAccessRecord { on: m.on, rw: m.rw });
+                r.mcp = mcp.map(|m| McpAccessRecord {
+                    on: m.on,
+                    rw: m.rw,
+                    browser: m.browser,
+                });
                 r.digest = exec_profile_digest_ext(id, p.spec(), &content).unwrap();
                 (id.clone(), r)
             })

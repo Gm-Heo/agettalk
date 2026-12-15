@@ -3,6 +3,8 @@
 //!
 //! Module map:
 //! - [`origin`] which page origin may receive which stored site credential (pure)
+//! - [`policy`] which URLs and requests a context may load (scheme, private hosts, the
+//!   cross-origin block after a credential fill) (pure)
 //! - [`redact`] value scan that masks filled credentials in everything handed back to an agent
 //!   (pure)
 //! - [`cdp`]    CDP framing, request ids, events, thin typed commands; secret payloads in wiped
@@ -20,4 +22,5 @@
 pub mod cdp;
 pub mod launch;
 pub mod origin;
+pub mod policy;
 pub mod redact;

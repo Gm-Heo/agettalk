@@ -1009,6 +1009,7 @@ pub const MAX_MODEL_ARG_BYTES: usize = 64;
 pub const MODEL_PLACEHOLDER: &str = "{model}";
 const AGENT_CONTENT_DOMAIN: &[u8] = b"agettalk-exec-agent-v1";
 const MCP_CONTENT_DOMAIN: &[u8] = b"agettalk-exec-mcp-v1";
+const BROWSER_CONTENT_DOMAIN: &[u8] = b"agettalk-exec-browser-v1";
 
 /// A model name (the rule shared with bridge-storage, bridge-admin and admin-view): 1 to
 /// [`MAX_MODEL_BYTES`] bytes, the first an ASCII letter or digit, the rest
@@ -1090,18 +1091,34 @@ pub fn check_model_args(template: &[String]) -> Result<(), RoomError> {
 pub struct McpAccess {
     pub on: bool,
     pub rw: bool,
+    /// `mcp.browser` (design `agent-browser.md`, owner approval 2026-12-15): the agent's lane
+    /// tokens may also get the browser tools (while the `mcp_browser` feature is in effect).
+    /// Needs `on`. Inside the digest only when set, so every profile without it keeps its digest.
+    pub browser: bool,
 }
 
 impl McpAccess {
     /// On: the form the Bridge writes.
-    pub const RW: McpAccess = McpAccess { on: true, rw: true };
+    pub const RW: McpAccess = McpAccess {
+        on: true,
+        rw: true,
+        browser: false,
+    };
+    /// On, with the browser tools.
+    pub const RW_BROWSER: McpAccess = McpAccess {
+        on: true,
+        rw: true,
+        browser: true,
+    };
 }
 
-/// How much an MCP permission allows: off 0, on 1 (a change to a higher level loosens). `rw`
-/// does not count (see [`McpAccess`]).
+/// How much an MCP permission allows: off 0, on 1, on with the browser 2 (a change to a higher
+/// level loosens, so switching the browser on is reviewed with `재승인`). `rw` does not count (see
+/// [`McpAccess`]).
 pub fn mcp_level(mcp: Option<McpAccess>) -> u8 {
     match mcp {
         None => 0,
+        Some(m) if m.on && m.browser => 2,
         Some(m) if m.on => 1,
         // Not a valid form ([`check_agent_content`]); counted as off.
         Some(_) => 0,
@@ -1132,6 +1149,11 @@ impl ExecAgentContent {
     pub fn mcp_on(&self) -> bool {
         mcp_level(self.mcp) >= 1
     }
+
+    /// `mcp:on` with `browser` (the browser tools may be given to its lane tokens).
+    pub fn browser_on(&self) -> bool {
+        mcp_level(self.mcp) >= 2
+    }
 }
 
 /// [`validate_model`], [`check_model_args`], a template whenever a model is set, and an `mcp`
@@ -1157,8 +1179,9 @@ pub fn check_agent_content(c: &ExecAgentContent) -> Result<(), RoomError> {
 /// profile made before keeps its digest. Otherwise the input goes on with
 /// `LP("agettalk-exec-agent-v1") ‖ LP(cwdPolicy) ‖ model: LP(0x00), or LP(0x01) ‖ LP(model) ‖
 /// modelArgs: LP(0x00), or LP(0x01) ‖ LP(u32be(count)) ‖ LP(arg)…`, and, **only when `mcp` is
-/// set**, `‖ LP("agettalk-exec-mcp-v1") ‖ LP(on? 1 : 0) ‖ LP(rw? 1 : 0)`. So content without
-/// `mcp` keeps the digest it had before `mcp` existed.
+/// set**, `‖ LP("agettalk-exec-mcp-v1") ‖ LP(on? 1 : 0) ‖ LP(rw? 1 : 0)`, then, **only when
+/// `browser` is set**, `‖ LP("agettalk-exec-browser-v1") ‖ LP(1)`. So content without `mcp` keeps
+/// the digest it had before `mcp` existed, and `mcp` without `browser` the one before `browser`.
 pub fn exec_profile_digest_ext(
     id: &str,
     spec: &ExecProfileSpec,
@@ -1190,6 +1213,11 @@ pub fn exec_profile_digest_ext(
         push_lp(&mut out, MCP_CONTENT_DOMAIN)?;
         push_lp(&mut out, &[u8::from(m.on)])?;
         push_lp(&mut out, &[u8::from(m.rw)])?;
+        // Only when on: a profile without the browser keeps its digest.
+        if m.browser {
+            push_lp(&mut out, BROWSER_CONTENT_DOMAIN)?;
+            push_lp(&mut out, &[1])?;
+        }
     }
     Ok(sha256(&out))
 }
@@ -2900,6 +2928,7 @@ pub(crate) mod tests {
             mcp: Some(McpAccess {
                 on: true,
                 rw: false,
+                browser: false,
             }),
             ..ExecAgentContent::default()
         };
@@ -2957,10 +2986,12 @@ pub(crate) mod tests {
             McpAccess {
                 on: false,
                 rw: true,
+                browser: false,
             },
             McpAccess {
                 on: false,
                 rw: false,
+                browser: false,
             },
         ] {
             let c = ExecAgentContent {
@@ -2977,10 +3008,54 @@ pub(crate) mod tests {
         assert_eq!(
             mcp_level(Some(McpAccess {
                 on: false,
-                rw: true
+                rw: true,
+                browser: false,
             })),
             0
         );
+    }
+
+    /// `mcp.browser`: inside the digest only when set (a profile with MCP but no browser keeps
+    /// its digest), level 2 (switching it on loosens: reapproval), needs `on`.
+    #[test]
+    fn mcp_browser_is_inside_the_digest_only_when_set() {
+        let spec = win_spec();
+        let ext = |c: &ExecAgentContent| exec_profile_digest_ext("exec-1", &spec, c).unwrap();
+        let rw = ExecAgentContent {
+            mcp: Some(McpAccess::RW),
+            ..ExecAgentContent::default()
+        };
+        let br = ExecAgentContent {
+            mcp: Some(McpAccess::RW_BROWSER),
+            ..ExecAgentContent::default()
+        };
+        // Without the browser: exactly the bytes from before it existed.
+        let mut m = digest_input("exec-1", &spec).unwrap();
+        lp(&mut m, b"agettalk-exec-agent-v1");
+        lp(&mut m, b"choices");
+        lp(&mut m, &[0]);
+        lp(&mut m, &[0]);
+        lp(&mut m, b"agettalk-exec-mcp-v1");
+        lp(&mut m, &[1]);
+        lp(&mut m, &[1]);
+        assert_eq!(ext(&rw), sha256(&m));
+        lp(&mut m, b"agettalk-exec-browser-v1");
+        lp(&mut m, &[1]);
+        assert_eq!(ext(&br), sha256(&m));
+        assert!(br.browser_on() && br.mcp_on());
+        assert!(!rw.browser_on());
+        assert_eq!(mcp_level(br.mcp), 2);
+        assert!(mcp_level(br.mcp) > mcp_level(rw.mcp));
+        let bad = ExecAgentContent {
+            mcp: Some(McpAccess {
+                on: false,
+                rw: false,
+                browser: true,
+            }),
+            ..ExecAgentContent::default()
+        };
+        assert_eq!(check_agent_content(&bad), Err(RoomError::Invalid));
+        assert_eq!(mcp_level(bad.mcp), 0);
     }
 
     #[test]

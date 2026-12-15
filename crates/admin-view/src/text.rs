@@ -4693,9 +4693,14 @@ pub fn ai_participant_lines(p: &AiParticipantView) -> Vec<String> {
     ]
 }
 
-/// An agent's MCP permission: off or on (`rw` has no effect: there is no read-only mode).
+/// An agent's MCP permission: off, on, or on with the agent browser (`rw` has no effect: there
+/// is no read-only mode).
 pub fn ai_mcp_text(m: bridge_admin::proto::AiMcpAccess) -> &'static str {
-    if m.on { "켜짐" } else { "꺼짐" }
+    match (m.on, m.browser) {
+        (false, _) => "꺼짐",
+        (true, false) => "켜짐",
+        (true, true) => "켜짐(브라우저 포함)",
+    }
 }
 
 pub const AI_MCP_ON_LABEL: &str = "MCP 사용";

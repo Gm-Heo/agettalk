@@ -3525,31 +3525,95 @@ strict_struct! {
     }
 }
 
-strict_struct! {
-    /// An agent's MCP permission (`bridge_rooms::exec_profile::McpAccess`; inside the digest).
-    /// `{on:false, rw:false}`: off (no MCP token, no delegation; the default). `on`: its lane
-    /// sessions may get an MCP token and it may delegate and be delegated to; its tasks may write
-    /// (there is no read-only mode since 2026-12-10). `rw` has no effect: the PC sends and the
-    /// daemon lists `rw = on`; **needs `on`** (`{on:false, rw:true}` is a decoding error).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub struct AiMcpAccess {
-        pub on: bool = "on",
-        pub rw: bool = "rw",
+/// An agent's MCP permission (`bridge_rooms::exec_profile::McpAccess`; inside the digest).
+/// `{on:false, rw:false}`: off (no MCP token, no delegation; the default). `on`: its lane
+/// sessions may get an MCP token and it may delegate and be delegated to; its tasks may write
+/// (there is no read-only mode since 2026-12-10). `rw` has no effect: the PC sends and the
+/// daemon lists `rw = on`; **needs `on`** (`{on:false, rw:true}` is a decoding error).
+///
+/// `browser` (2026-12-15, design `agent-browser.md`): its lane tokens may also get the browser
+/// tools; **needs `on`**. The one optional key of this object: left out it means `false`, and it
+/// is written only when `true`, so every message without it keeps its exact form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AiMcpAccess {
+    pub on: bool,
+    pub rw: bool,
+    pub browser: bool,
+}
+
+impl<'de> Deserialize<'de> for AiMcpAccess {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = AiMcpAccess;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a json object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<AiMcpAccess, A::Error> {
+                const KEYS: &[&str] = &["on", "rw", "browser"];
+                let (mut on, mut rw, mut browser) = (None, None, None);
+                while let Some(k) = map.next_key_seed(KeySeed(KEYS))? {
+                    let slot = match k {
+                        Some("on") => &mut on,
+                        Some("rw") => &mut rw,
+                        Some("browser") => &mut browser,
+                        _ => return Err(<A::Error as de::Error>::custom("unknown key")),
+                    };
+                    if slot.is_some() {
+                        return Err(<A::Error as de::Error>::custom("duplicate key"));
+                    }
+                    *slot = Some(map.next_value::<bool>()?);
+                }
+                let missing = || <A::Error as de::Error>::custom("missing key");
+                let value = AiMcpAccess {
+                    on: on.ok_or_else(missing)?,
+                    rw: rw.ok_or_else(missing)?,
+                    browser: browser.unwrap_or(false),
+                };
+                value.check().map_err(<A::Error as de::Error>::custom)?;
+                Ok(value)
+            }
+        }
+        deserializer.deserialize_map(V)
     }
-    check = AiMcpAccess::check;
+}
+
+impl Serialize for AiMcpAccess {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut m = serializer.serialize_map(Some(2 + usize::from(self.browser)))?;
+        m.serialize_entry("on", &self.on)?;
+        m.serialize_entry("rw", &self.rw)?;
+        if self.browser {
+            m.serialize_entry("browser", &true)?;
+        }
+        m.end()
+    }
 }
 
 impl AiMcpAccess {
     pub const OFF: AiMcpAccess = AiMcpAccess {
         on: false,
         rw: false,
+        browser: false,
     };
-    pub const RW: AiMcpAccess = AiMcpAccess { on: true, rw: true };
+    pub const RW: AiMcpAccess = AiMcpAccess {
+        on: true,
+        rw: true,
+        browser: false,
+    };
+    /// On, with the browser tools.
+    pub const RW_BROWSER: AiMcpAccess = AiMcpAccess {
+        on: true,
+        rw: true,
+        browser: true,
+    };
 
-    /// `rw` needs `on`.
+    /// `rw` and `browser` need `on`.
     fn check(&self) -> Result<(), &'static str> {
         if self.rw && !self.on {
             Err("mcp: rw needs on")
+        } else if self.browser && !self.on {
+            Err("mcp: browser needs on")
         } else {
             Ok(())
         }
@@ -12978,5 +13042,47 @@ strict_struct! {
     pub struct ScheduleRefusedView {
         pub schedule_id: ScheduleId = "scheduleId",
         pub reason: ScheduleRefusal = "reason",
+    }
+}
+
+#[cfg(test)]
+mod ai_mcp_access_tests {
+    use super::AiMcpAccess;
+
+    /// `browser` is the one optional key: left out means `false`, written only when `true`, and
+    /// it needs `on` like `rw`.
+    #[test]
+    fn browser_key_is_optional_and_needs_on() {
+        let parse = |s: &str| serde_json::from_str::<AiMcpAccess>(s);
+        assert_eq!(parse(r#"{"on":true,"rw":true}"#).unwrap(), AiMcpAccess::RW);
+        assert_eq!(
+            parse(r#"{"on":true,"rw":true,"browser":true}"#).unwrap(),
+            AiMcpAccess::RW_BROWSER
+        );
+        assert_eq!(
+            parse(r#"{"on":true,"rw":true,"browser":false}"#).unwrap(),
+            AiMcpAccess::RW
+        );
+        for bad in [
+            r#"{"on":false,"rw":false,"browser":true}"#,
+            r#"{"on":true}"#,
+            r#"{"on":true,"rw":true,"x":1}"#,
+            r#"{"on":true,"rw":true,"browser":true,"browser":true}"#,
+            r#"{"on":true,"rw":true,"browser":1}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            serde_json::to_string(&AiMcpAccess::RW).unwrap(),
+            r#"{"on":true,"rw":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&AiMcpAccess::RW_BROWSER).unwrap(),
+            r#"{"on":true,"rw":true,"browser":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&AiMcpAccess::OFF).unwrap(),
+            r#"{"on":false,"rw":false}"#
+        );
     }
 }

@@ -89,7 +89,11 @@ fn policy_of(p: AiCwdPolicy) -> CwdPolicy {
 /// keeps its digest).
 fn wire_mcp(m: Option<McpAccess>) -> AiMcpAccess {
     match m {
-        Some(m) if m.on => AiMcpAccess { on: true, rw: m.rw },
+        Some(m) if m.on => AiMcpAccess {
+            on: true,
+            rw: m.rw,
+            browser: m.browser,
+        },
         _ => AiMcpAccess::OFF,
     }
 }
@@ -97,7 +101,11 @@ fn wire_mcp(m: Option<McpAccess>) -> AiMcpAccess {
 /// The asked MCP permission: off (`on:false`) is `None`, the one stored form. `rw` without `on`
 /// never decodes (`AiMcpAccess::check`).
 fn mcp_of(m: AiMcpAccess) -> Option<McpAccess> {
-    m.on.then_some(McpAccess { on: true, rw: m.rw })
+    m.on.then_some(McpAccess {
+        on: true,
+        rw: m.rw,
+        browser: m.browser,
+    })
 }
 
 fn wire_args(a: &Option<Vec<String>>) -> Option<Option<Bounded<ModelArg, AI_MODEL_ARGS_MAX>>> {
@@ -697,13 +705,16 @@ mod tests {
                 AiMcpAccess {
                     on: true,
                     rw: false,
+                    browser: false,
                 },
                 Some(McpAccess {
                     on: true,
                     rw: false,
+                    browser: false,
                 }),
             ),
             (AiMcpAccess::RW, Some(McpAccess::RW)),
+            (AiMcpAccess::RW_BROWSER, Some(McpAccess::RW_BROWSER)),
         ] {
             let m = ExecProfileModelSet {
                 mcp: wire,
@@ -718,7 +729,8 @@ mod tests {
         assert_eq!(
             wire_mcp(Some(McpAccess {
                 on: false,
-                rw: true
+                rw: true,
+                browser: true,
             })),
             AiMcpAccess::OFF
         );
