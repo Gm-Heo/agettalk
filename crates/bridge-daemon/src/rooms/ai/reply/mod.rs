@@ -168,7 +168,23 @@ pub struct Line {
     pub tools: Vec<tools::Note>,
     /// The line's own time (Unix ms), read only for a line with tool calls or a turn end.
     pub at_ms: Option<u64>,
+    /// A sub-agent the CLI runs in the background starts or finishes (Claude Code).
+    pub background: Option<Background>,
 }
+
+/// A background sub-agent's start or end, by its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Background {
+    Launched(String),
+    Finished(String),
+}
+
+/// A sub-agent's call stays running in the activity list until it reports ([`Note::End`] is
+/// held back at the launch and sent at the end).
+
+/// A background sub-agent whose own log has not been written for this long, and that never said
+/// it finished, no longer holds its lane's turn (a crashed one: nothing would ever end it).
+pub const AGENT_STALE: Duration = Duration::from_secs(30 * 60);
 
 /// One CLI's session log: the common interface of the reply sources.
 pub trait LogFormat: Send {
@@ -714,6 +730,8 @@ pub struct ReplySource {
     changed: Option<Remembered>,
     /// The last usage windows read from a tied file ([`Line::limits`]).
     limits: Option<codex::Limits>,
+    /// Background sub-agents started and not finished, with when each started.
+    agents: HashMap<String, Instant>,
     /// Turn ends read from the tied file since the last [`Self::take_turn_ends`].
     turn_ends: u32,
     /// The current turn's tool calls in the tied file ([`Self::take_tools`]).
@@ -779,6 +797,27 @@ impl ReplySource {
         self.resumed
     }
 
+    /// Whether a background sub-agent started in the tied log has not finished (and was written
+    /// within [`AGENT_STALE`]): the lane is still working, whatever its last turn said.
+    pub fn agents_running(&mut self) -> bool {
+        if self.agents.is_empty() {
+            return false;
+        }
+        let log = self.files.iter().find(|f| f.bound).map(|f| f.path.clone());
+        self.agents.retain(|id, since| {
+            // The sub-agent's own log, next to the session's: `<session>/subagents/agent-<id>.jsonl`.
+            let written = log
+                .as_ref()
+                .map(|p| p.with_extension("").join("subagents").join(format!("agent-{id}.jsonl")))
+                .and_then(|p| std::fs::metadata(p).ok())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok());
+            let age = written.map_or(since.elapsed(), |w| w.min(since.elapsed()));
+            age < AGENT_STALE
+        });
+        !self.agents.is_empty()
+    }
+
     /// The conversation it follows now, once after each change (a file tied: the first, or the
     /// CLI's next after `/clear`, `/new`, `/resume`).
     pub fn take_changed(&mut self) -> Option<Remembered> {
@@ -828,6 +867,7 @@ impl ReplySource {
             resumed: false,
             changed: None,
             limits: None,
+            agents: HashMap::new(),
             turn_ends: 0,
             tools: tools::ToolLog::default(),
         }
@@ -1282,6 +1322,21 @@ impl ReplySource {
                 // What a continued CLI logs at its start belongs to the old conversation.
                 continue;
             }
+            // Background sub-agents: the turn a CLI ends while one still runs is not the work's end
+            // (it goes on when the sub-agent reports, in a turn of its own).
+            match line.background {
+                Some(Background::Launched(id)) => {
+                    self.agents.insert(id, Instant::now());
+                }
+                Some(Background::Finished(id)) => {
+                    self.agents.remove(&id);
+                }
+                None => {}
+            }
+            if line.interrupted {
+                self.agents.clear();
+            }
+            let held = line.turn_end && !line.interrupted && self.agents_running();
             // The activity list ([`tools`]): a new turn's first user text starts it again; the
             // turn end closes what is still open. After a secret, no summaries.
             let at = line.at_ms.unwrap_or_else(tools::now_ms);
@@ -1291,7 +1346,7 @@ impl ReplySource {
             for note in line.tools {
                 self.tools.note(note, at, self.secret);
             }
-            if line.turn_end {
+            if line.turn_end && !held {
                 self.tools.turn_end(line.interrupted, at);
             }
             if line.limits.is_some() {
@@ -1315,7 +1370,7 @@ impl ReplySource {
                     Reply::Text(text.to_owned())
                 });
             }
-            if line.turn_end {
+            if line.turn_end && !held {
                 self.turn_ends = self.turn_ends.saturating_add(1);
             }
         }

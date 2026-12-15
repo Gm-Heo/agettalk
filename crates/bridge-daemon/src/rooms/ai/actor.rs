@@ -3427,6 +3427,9 @@ impl Actor {
             self.tools_unsent = Some(t);
         }
         let bound = r.bound();
+        // A background sub-agent still runs: its lane works on, the way output would say it (the
+        // fallbacks that let go of a quiet lane wait).
+        let agents = r.agents_running();
         // The conversation the lane follows now (a file tied): remembered for its next start.
         let changed = r.take_changed();
         if let (Some(c), Some(l)) = (changed, &self.lane) {
@@ -3462,6 +3465,19 @@ impl Actor {
         let held = self.gate(Vec::new(), false);
         self.emit_pieces(held, now);
         self.emit_pieces(pieces, now);
+        if agents
+            && self.lane.is_some()
+            && self
+                .activity_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= ACTIVITY_REPEAT)
+        {
+            self.activity_at = Some(now);
+            self.core.emit_droppable(AiEvent::RoomActivity {
+                room_id: self.core.room_id.clone(),
+                state: ActivityState::Output,
+                since_ms: 0,
+            });
+        }
         // The marks go after this poll's replies (internal: never stored or sent).
         let mut marks = Vec::new();
         if bound != self.reply_bound {
