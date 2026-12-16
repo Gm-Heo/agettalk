@@ -61,57 +61,54 @@ pub fn draw(
         if risky::escape(ui) {
             frame.act(UiAction::CancelDialog);
         }
-        // The warnings (a loosening, trusted keys that go too, same-network access) are never
-        // scrolled out of sight: they come first, outside the scroll area.
-        let top = ui.cursor().min.y;
-        for line in dialog.warnings() {
-            ui.label(theme::attention(ui, line).strong());
-        }
-        let warnings_height = ui.cursor().min.y - top;
-        // Long change lists scroll inside the dialog, so that the fields and buttons stay in
-        // the window even at its smallest size.
+        let locked = dialog.loosens() && vm.config_locked();
+        // The whole body scrolls inside the dialog; only the buttons stay below it, so that
+        // they are in the window even when the warnings and fields are long (a saved login's
+        // dialog has two long warnings and three fields) and the window is at its smallest.
         ScrollArea::vertical()
-            .max_height((content.height() - 240.0 - warnings_height).max(60.0))
+            .max_height((content.height() - 170.0).max(120.0))
             .show(ui, |ui| {
+                for line in dialog.warnings() {
+                    ui.label(theme::attention(ui, line).strong());
+                }
                 for line in dialog.lines() {
                     ui.label(line);
                 }
+                for (i, prompt) in dialog.prompts().iter().enumerate() {
+                    ui.label(prompt.label);
+                    // The exact words to type, set apart from the prose, right above the field.
+                    if let Expect::Exact(word) = &prompt.expect
+                        && !word.is_empty()
+                    {
+                        ui.horizontal(|ui| {
+                            ui.label(text::CONFIG_TYPE_EXACT_LABEL);
+                            ui.label(RichText::new(word.as_str()).monospace().strong());
+                        });
+                    }
+                    let before = dialog.typed(i);
+                    let mut typed = Zeroizing::new(before.to_owned());
+                    let width = match prompt.expect {
+                        Expect::SixDigits => 80.0,
+                        Expect::Exact(_) | Expect::Passphrase | Expect::SiteSecret => 360.0,
+                    };
+                    let r = ui.add(
+                        TextEdit::singleline(&mut *typed)
+                            .id(field_id(dialog.serial(), i))
+                            .password(prompt.expect.secret())
+                            .hint_text(text::CONFIG_TYPE_HINT)
+                            .desired_width(width),
+                    );
+                    if i == 0 {
+                        frame.probe(Probe::ConfigInput, &r);
+                    }
+                    if typed.as_str() != before {
+                        frame.act(UiAction::SetConfigTyped(i, typed));
+                    }
+                }
+                if locked {
+                    ui.label(theme::attention(ui, text::CONFIG_LOCKED_NOTE).strong());
+                }
             });
-        for (i, prompt) in dialog.prompts().iter().enumerate() {
-            ui.label(prompt.label);
-            // The exact words to type, set apart from the prose, right above the field.
-            if let Expect::Exact(word) = &prompt.expect
-                && !word.is_empty()
-            {
-                ui.horizontal(|ui| {
-                    ui.label(text::CONFIG_TYPE_EXACT_LABEL);
-                    ui.label(RichText::new(word.as_str()).monospace().strong());
-                });
-            }
-            let before = dialog.typed(i);
-            let mut typed = Zeroizing::new(before.to_owned());
-            let width = match prompt.expect {
-                Expect::SixDigits => 80.0,
-                Expect::Exact(_) | Expect::Passphrase | Expect::SiteSecret => 360.0,
-            };
-            let r = ui.add(
-                TextEdit::singleline(&mut *typed)
-                    .id(field_id(dialog.serial(), i))
-                    .password(prompt.expect.secret())
-                    .hint_text(text::CONFIG_TYPE_HINT)
-                    .desired_width(width),
-            );
-            if i == 0 {
-                frame.probe(Probe::ConfigInput, &r);
-            }
-            if typed.as_str() != before {
-                frame.act(UiAction::SetConfigTyped(i, typed));
-            }
-        }
-        let locked = dialog.loosens() && vm.config_locked();
-        if locked {
-            ui.label(theme::attention(ui, text::CONFIG_LOCKED_NOTE).strong());
-        }
         theme::caption(ui, text::DIALOG_KEYS);
         ui.horizontal(|ui| {
             let cancel = ui.add(theme::button(text::CANCEL));
