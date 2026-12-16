@@ -116,7 +116,7 @@ pub fn phone_attach_on(toggles: &BTreeMap<String, bool>) -> bool {
 /// `delegation_write` is kept only so a row stored before 2026-12-10 stays well formed: the
 /// delegation switches were merged into `delegation_read` (the read-only mode is gone) and the
 /// Bridge ignores `delegation_write`.
-pub const FEATURE_NAMES: [&str; 12] = [
+pub const FEATURE_NAMES: [&str; 16] = [
     "mcp_server",
     "mcp_read",
     "mcp_post",
@@ -128,6 +128,11 @@ pub const FEATURE_NAMES: [&str; 12] = [
     "mcp_approval_request",
     "standing_approvals",
     "cli_reg_auto_apply",
+    // The agent browser's switches (`docs/design/agent-browser.md`).
+    "mcp_browser",
+    "browser_credentials",
+    "browser_live_view",
+    "browser_remote_control",
     // Inverted: the phone attachments (design `attachments.md` §12 item 1) are on unless the
     // owner turned them off, and only `true` is ever stored.
     PHONE_ATTACH_OFF,
