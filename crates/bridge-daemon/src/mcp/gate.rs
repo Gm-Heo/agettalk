@@ -90,6 +90,19 @@ mod tests {
         assert!(feature_named("shell").is_none());
     }
 
+    /// Every feature's name can be stored as an owner switch (a missing name made the PC's
+    /// "turn on" refused silently once: the agent browser's four).
+    #[test]
+    fn every_feature_name_can_be_stored() {
+        for f in bridge_rooms::features::Feature::ALL {
+            assert!(
+                bridge_storage::orchestration::FEATURE_NAMES.contains(&f.as_str()),
+                "{}",
+                f.as_str()
+            );
+        }
+    }
+
     /// This build: every build gate is on (owner decision 2026-12-10), so the owner's switches
     /// decide: default off ⇒ nothing in effect; every switch on ⇒ everything.
     #[test]
