@@ -149,12 +149,19 @@ class AiTalkController {
   /// 연결된 Bridge 가 `ai.activity.v1`(lane 의 도구 목록)을 알린다. 그때만 `activity.watch` 를 보낸다.
   bool supportsActivity = false;
 
+  /// 연결된 Bridge 가 `ai.sendnow.v1`(기다리는 메시지 하나를 바로 전달)을 알린다. 그때만 그 버튼을 보인다.
+  bool supportsSendNow = false;
+
   /// 연결된 Bridge 가 `browser.view.v1`(에이전트 브라우저 실시간 보기, §13.10)을 알린다. 그때만
   /// `activity.watch{browser:true}`·`browser.view.*` 를 보낸다.
   bool supportsBrowserView = false;
 
   /// 연결된 Bridge 가 `browser.credential.v1`(저장된 로그인 승인, §13.9)을 알린다. 그때만 그 서명을 켠다.
   bool supportsBrowserCredential = false;
+
+  /// 연결된 Bridge 가 `browser.control.v1`(보는 브라우저 직접 조작, §13.10)을 알린다. 그때만 "조작하기" 버튼을
+  /// 보이고 `browser.control.*` 를 보낸다.
+  bool supportsBrowserControl = false;
 
   // ---- 에이전트 브라우저 (§13.9·§13.10, ai_talk_browser.dart)
 
@@ -177,6 +184,9 @@ class AiTalkController {
 
   /// 기다리는 `browser.view.ack` 의 요청 id(답이 없어 오류 답만 맡는다, 몇 개만).
   final List<String> _browserAckCrids = [];
+
+  /// 기다리는 `browser.control.input` 의 요청 id(답이 없어 오류 답만 맡는다, 몇 개만).
+  final List<String> _browserInputCrids = [];
 
   /// 열린 보기의 감시(아무것도 오지 않음, [BrowserLimits.viewSilence]).
   Timer? _browserWatch;
@@ -831,8 +841,10 @@ class AiTalkController {
     bool supportsOrch = false,
     bool supportsSched = false,
     bool supportsActivity = false,
+    bool supportsSendNow = false,
     bool supportsBrowserView = false,
     bool supportsBrowserCredential = false,
+    bool supportsBrowserControl = false,
     String? bridgeId,
   }) {
     _link = link;
@@ -842,8 +854,10 @@ class AiTalkController {
     this.supportsOrch = supportsGroup && supportsOrch;
     this.supportsSched = supportsGroup && supportsSched;
     this.supportsActivity = supportsGroup && supportsActivity;
+    this.supportsSendNow = supportsGroup && supportsSendNow;
     this.supportsBrowserView = this.supportsActivity && supportsBrowserView;
     this.supportsBrowserCredential = supportsGroup && supportsBrowserCredential;
+    this.supportsBrowserControl = this.supportsBrowserView && supportsBrowserControl;
     // `feature.disabled` 는 그 연결의 것이다(PC 에서 다시 켰을 수 있다).
     orchDisabled = false;
     schedDisabled = false;
@@ -2406,6 +2420,48 @@ class AiTalkController {
     if (p == null || !p.waiting) throw StateError('agent is not waiting');
     _send(
       TalkCommands.next(_requireGroup(), agentId),
+      _TalkPending(MessageTypes.participantNext, agentId),
+    );
+  }
+
+  /// 내 메시지 [m] 이 아직 전달되지 않았고 받을 에이전트가 작업 중이거나 다른 에이전트를 기다리는
+  /// 곳("바로 전달" 버튼을 보일 대상). Bridge 가 `ai.sendnow.v1` 을 알릴 때만. 그 에이전트에게 전달
+  /// 상태가 아직 없고(쓰기 전), 받을 줄이 `running`(자기 앞 작업 뒤에서 기다림: Bridge 는 이때
+  /// `waiting_for` 를 보내지 않는다) 또는 `waiting_for` 이며, 이어 답하기 여러 대상이면 지금 차례인
+  /// 첫 단계만. 실제로 기다리지 않으면 Bridge 가 `ai.not_waiting` 으로 답한다.
+  List<String> deliverNowAgents(TalkMessage m) {
+    if (!supportsSendNow || _locked) return const [];
+    if (m.sender != TalkSender.user || !m.mine || m.messageId == null) return const [];
+    final s = m.shownState;
+    if (s == AiDelivery.sending || s == AiDelivery.failed || s == AiDelivery.deliveryUnknown) {
+      return const [];
+    }
+    final relayFirst = m.relay && m.targets.length > 1 ? m.relayCurrent : null;
+    return [
+      for (final t in m.targets)
+        if (m.perAgent[t] == null &&
+            m.relayStateOf(t) == TalkRelayState.pending &&
+            (relayFirst == null || relayFirst == t) &&
+            _busyOrWaiting(entry(t, m.routedProject)))
+          t,
+    ];
+  }
+
+  static bool _busyOrWaiting(TalkParticipant? p) =>
+      p != null && (p.waiting || p.state == TalkAgentState.running);
+
+  /// "바로 전달": 기다리는 내 메시지 [m] 을 [agentId] 에게 지금 쓴다(작업 중이어도, §12.2
+  /// `participant.next{groupMessageId}`). 그 에이전트가 질문을 보이는 중이면 Bridge 가 거절하고
+  /// 메시지는 그대로 기다린다.
+  void deliverNow(TalkMessage m, String agentId) {
+    _requireUnlocked();
+    lastError = null;
+    final id = m.messageId;
+    if (!supportsSendNow || id == null) throw StateError('deliver now is not available');
+    final p = entry(agentId, m.routedProject);
+    if (!_busyOrWaiting(p)) throw StateError('agent is not busy or waiting');
+    _send(
+      TalkCommands.next(_requireGroup(), agentId, project: p!.project, groupMessageId: id),
       _TalkPending(MessageTypes.participantNext, agentId),
     );
   }

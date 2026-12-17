@@ -117,11 +117,14 @@ String talkRouteErrorLabel(TalkRouteErrorKind k) => switch (k) {
 
 /// 같은 폴더 순서 대기 문구: 누구의 작업이 끝나면 [name] 에게 전달되는지. [ahead] 는 앞 에이전트의
 /// 표시 이름(모르면 null). 두 이름은 이미 다듬은 글자다.
-String talkWaitingLabel(String? ahead, String name) =>
-    '${ahead ?? '앞 에이전트'} 작업이 끝나면 $name에게 전달해요';
+String talkWaitingLabel(String? ahead, String name) => '${ahead ?? '앞 에이전트'} 작업이 끝나면 $name에게 전달해요';
 
 /// 그 대기를 끝내고 바로 보내는 버튼.
 const String talkSendNow = '지금 전달';
+
+/// 내 메시지 아래: 앞 작업이 끝나기를 기다리는 그 메시지를 작업 중인 에이전트에게 바로 넣는 버튼
+/// (`participant.next{groupMessageId}`). [name] 은 다듬은 이름이며 대상이 여럿일 때만 붙인다.
+String talkDeliverNow([String? name]) => name == null ? '바로 전달' : '바로 전달 · $name';
 
 /// 단체방 기록이 잠겨 보내기를 멈춤(`history.unavailable`).
 const String talkHistoryLocked = '기록이 잠겨 보내기를 멈췄습니다 (PC에서 기록이 다시 되면 풀림)';
@@ -195,9 +198,8 @@ String talkParticleSubject(String name) {
 
 /// 에이전트끼리 대화(설계 §6.2)의 지금 단계 한 줄: "Codex가 Claude에게 물음", 되돌림이면
 /// "Claude의 답을 Codex에게 전함". 이름은 이미 다듬은 글자.
-String talkAgentStepNote(String by, String agent, {required bool answer}) => answer
-    ? '$by의 답을 $agent에게 전함'
-    : '$by${talkParticleSubject(by)} $agent에게 물음';
+String talkAgentStepNote(String by, String agent, {required bool answer}) =>
+    answer ? '$by의 답을 $agent에게 전함' : '$by${talkParticleSubject(by)} $agent에게 물음';
 
 /// 이어 답하기에서 차례를 기다리는 줄.
 String talkRelayWaitLabel(int step) => '$step번째 대기';
@@ -249,6 +251,9 @@ String talkErrorLabel(String code) => switch (code) {
   'participant.disabled' => '이 에이전트는 꺼져 있어 시작할 수 없습니다. PC에서 프로필을 켜세요',
   'store.unavailable' => 'PC의 저장소를 쓸 수 없어 처리하지 못했습니다',
   'ai.too_large' => '글이 너무 깁니다 (첨부가 있으면 12 KB, 없으면 16 KB까지)',
+  'ai.not_waiting' => '이 메시지는 이미 전달됐거나 더 이상 기다리지 않습니다',
+  'ai.interaction_pending' => 'CLI가 질문에 답을 기다리는 중이라 지금은 전달하지 않았습니다 (메시지는 그대로 대기)',
+  'ai.agent_answering' => '다른 에이전트의 질문에 답하는 중이라 지금은 전달하지 않았습니다 (메시지는 그대로 대기)',
   _ when code.startsWith('attach.') => talkAttachErrorLabel(code),
   _ => talkOrchErrorLabel(code) ?? aiErrorLabel(code),
 };
@@ -315,6 +320,17 @@ String? talkOrchErrorLabel(String code) => switch (code) {
   'browser.cred_unknown_approval' => '이미 지워진 승인입니다',
   'browser.cred_unavailable' => 'Bridge의 저장된 로그인을 지금 읽지 못했습니다',
   'approval.stale' => '이 요청은 더 이상 승인할 수 없습니다',
+  // 직접 조작(§13.10 `browser.control.*`).
+  'browser.not_viewing' => '화면을 다시 연 뒤 조작하세요',
+  'browser.no_page' => '아직 열린 페이지가 없습니다',
+  'browser.control_busy' => '다른 기기가 조작하고 있습니다',
+  'browser.agent_busy' => '에이전트가 작업 중이라 입력하지 못했습니다. 잠시 후 다시 보내세요',
+  'rate.limited' => '입력이 너무 빨라 일부를 보내지 못했습니다',
+  'browser.not_controlling' => '조작이 끝났습니다',
+  'browser.input_refused' => '이 페이지에서는 그 입력을 할 수 없습니다',
+  'browser.gone' => '브라우저가 닫혔습니다',
+  'browser.timeout' => '페이지가 늦게 답했습니다',
+  'browser.no_tab' => '탭이 닫혔습니다',
   _ => null,
 };
 

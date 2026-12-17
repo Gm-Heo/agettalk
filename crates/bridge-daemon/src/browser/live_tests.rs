@@ -28,6 +28,8 @@ struct Port {
     sent: Mutex<Vec<(String, &'static str, Value)>>,
     /// Devices with a WebSocket open.
     online: Mutex<HashSet<String>>,
+    /// Remote control starts and ends told to the port (the audit): (device, started, reason).
+    changes: Mutex<Vec<(String, bool, String)>>,
 }
 
 impl Port {
@@ -71,6 +73,12 @@ impl ViewPort for Port {
     }
     fn online(&self, device: &str) -> bool {
         self.online.lock().unwrap().contains(device)
+    }
+    fn control_changed(&self, device: &str, _g: &str, _a: &str, started: bool, reason: &str) {
+        self.changes
+            .lock()
+            .unwrap()
+            .push((device.to_owned(), started, reason.to_owned()));
     }
 }
 
@@ -504,4 +512,192 @@ async fn a_shared_context_shows_for_every_agent_that_used_it() {
     f.hub.context_closed(LANE, SES);
     assert!(states(&f).is_empty());
     assert!(!f.hub.streaming_for_test(LANE, SES));
+}
+
+// ---------------------------------------------------------------------- remote control
+
+use super::engine::{ControlInput, ControlKey};
+use super::live::{CONTROL_EVENT, ControlBegin, ControlGrant};
+
+fn begin(f: &Fx, d: &str) -> ControlGrant {
+    match f.hub.control_begin(d, G, AG) {
+        Ok(ControlBegin::New(g)) => g,
+        Ok(ControlBegin::Already) => panic!("already"),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// The `browser.control` notices sent to `d`: (active, reason).
+fn control_notices(sent: &[(String, &'static str, Value)], d: &str) -> Vec<(bool, String)> {
+    sent.iter()
+        .filter(|(to, k, _)| to == d && *k == CONTROL_EVENT)
+        .map(|(_, _, p)| {
+            (
+                p["active"].as_bool().unwrap(),
+                p["reason"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn control_needs_the_open_view_and_one_device_at_a_time() {
+    let f = fx();
+    f.port.viewers.lock().unwrap().insert("dev-b".into());
+    f.port.watchers.lock().unwrap().push("dev-b".into());
+    // No view open: refused, nothing changes.
+    assert_eq!(f.hub.control_begin("dev-a", G, AG).err(), Some("browser.not_viewing"));
+    f.hub.open("dev-a", G, AG).unwrap();
+    // A view of an agent that never used the browser has no page to control.
+    f.hub.open("dev-b", G, "agent-2").unwrap();
+    assert_eq!(f.hub.control_begin("dev-b", G, "agent-2").err(), Some("browser.no_page"));
+    f.port.take();
+    let mut g = begin(&f, "dev-a");
+    assert!(f.hub.controlled(LANE, SES));
+    assert!(f.hub.control_live(LANE, SES, g.id));
+    // Every viewer sees the owner driving.
+    let sent = f.port.take();
+    assert!(
+        sent.iter()
+            .any(|(to, k, p)| to == "dev-b" && *k == STATE_EVENT && p["state"] == "human"),
+        "{sent:?}"
+    );
+    assert_eq!(f.port.changes.lock().unwrap().as_slice(), [("dev-a".to_owned(), true, "start".to_owned())]);
+    // Again by the same device: nothing new; by another: busy.
+    assert!(matches!(f.hub.control_begin("dev-a", G, AG), Ok(ControlBegin::Already)));
+    f.hub.open("dev-b", G, AG).unwrap();
+    assert_eq!(f.hub.control_begin("dev-b", G, AG).err(), Some("browser.control_busy"));
+    assert_eq!(
+        f.hub.control_input("dev-b", G, AG, ControlInput::Key(ControlKey::Enter)).err(),
+        Some("browser.not_controlling")
+    );
+    // Inputs reach the worker in order.
+    f.hub
+        .control_input("dev-a", G, AG, ControlInput::Tap { x: 0.5, y: 0.25 })
+        .unwrap();
+    f.hub
+        .control_input("dev-a", G, AG, ControlInput::Text("안녕".to_owned().into()))
+        .unwrap();
+    assert_eq!(g.inputs.recv().await, Some(ControlInput::Tap { x: 0.5, y: 0.25 }));
+    assert_eq!(g.inputs.recv().await, Some(ControlInput::Text("안녕".to_owned().into())));
+    // At most 20 a second.
+    let mut refused = 0;
+    for _ in 0..25 {
+        if f.hub
+            .control_input("dev-a", G, AG, ControlInput::Key(ControlKey::Tab))
+            .is_err()
+        {
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 7, "18 more fit this second");
+    // The phone ends it: no notice (the answer says it), the audit has it, agents may go on.
+    let p = f.hub.control_end("dev-a", G, AG);
+    assert_eq!(p["active"], false);
+    assert_eq!(p["reason"], "ended");
+    assert!(!f.hub.controlled(LANE, SES));
+    assert!(control_notices(&f.port.take(), "dev-a").is_empty());
+    assert_eq!(f.port.changes.lock().unwrap()[1], ("dev-a".to_owned(), false, "ended".to_owned()));
+    // The worker's channel closes once the queued inputs are taken.
+    while g.inputs.recv().await.is_some() {}
+    assert_eq!(
+        f.hub.control_input("dev-a", G, AG, ControlInput::Key(ControlKey::Enter)).err(),
+        Some("browser.not_controlling")
+    );
+    // Now the other device may.
+    begin(&f, "dev-b");
+}
+
+#[tokio::test]
+async fn control_ends_with_the_view_the_switch_idle_time_and_the_context() {
+    // The view closes.
+    let f = fx();
+    f.hub.open("dev-a", G, AG).unwrap();
+    begin(&f, "dev-a");
+    f.port.take();
+    f.hub.close("dev-a", G, AG);
+    assert!(!f.hub.controlled(LANE, SES));
+    assert_eq!(control_notices(&f.port.take(), "dev-a"), [(false, "view".to_owned())]);
+
+    // Another view opens (a new view starts as view only), also of the same agent.
+    f.hub.open("dev-a", G, AG).unwrap();
+    begin(&f, "dev-a");
+    f.port.take();
+    f.hub.open("dev-a", G, AG).unwrap();
+    assert!(!f.hub.controlled(LANE, SES));
+    assert_eq!(control_notices(&f.port.take(), "dev-a"), [(false, "view".to_owned())]);
+
+    // The device's connection goes (even if it is back already).
+    begin(&f, "dev-a");
+    f.port.online.lock().unwrap().insert("dev-a".into());
+    f.hub.device_gone("dev-a");
+    assert!(!f.hub.controlled(LANE, SES));
+    assert!(f.hub.has_view_for_test("dev-a"), "the view of its new connection stays");
+
+    // No input for a while.
+    begin(&f, "dev-a");
+    f.port.take();
+    f.hub.tick_for_test(Instant::now() + Duration::from_secs(60));
+    assert!(f.hub.controlled(LANE, SES));
+    f.hub.tick_for_test(Instant::now() + Duration::from_secs(3 * 60 + 1));
+    assert!(!f.hub.controlled(LANE, SES));
+    assert!(control_notices(&f.port.take(), "dev-a").contains(&(false, "idle".to_owned())));
+
+    // The feature goes off (or the emergency lock): view and control end at once.
+    f.hub.open("dev-a", G, AG).unwrap();
+    begin(&f, "dev-a");
+    f.port.take();
+    f.port.off.store(true, Ordering::SeqCst);
+    f.hub.tick_for_test(Instant::now());
+    assert!(!f.hub.controlled(LANE, SES));
+    assert_eq!(control_notices(&f.port.take(), "dev-a"), [(false, "off".to_owned())]);
+    f.port.off.store(false, Ordering::SeqCst);
+    assert_eq!(f.hub.control_begin("dev-a", G, AG).err(), Some("browser.not_viewing"));
+
+    // The rights go.
+    f.hub.open("dev-a", G, AG).unwrap();
+    begin(&f, "dev-a");
+    f.port.take();
+    f.port.viewers.lock().unwrap().remove("dev-a");
+    f.hub.tick_for_test(Instant::now());
+    assert!(!f.hub.controlled(LANE, SES));
+    assert_eq!(control_notices(&f.port.take(), "dev-a"), [(false, "view".to_owned())]);
+    f.port.viewers.lock().unwrap().insert("dev-a".into());
+
+    // The context closes (idle, `browser_close`, revocation).
+    f.hub.open("dev-a", G, AG).unwrap();
+    begin(&f, "dev-a");
+    f.port.take();
+    f.hub.context_closed(LANE, SES);
+    assert!(!f.hub.controlled(LANE, SES));
+    assert_eq!(control_notices(&f.port.take(), "dev-a"), [(false, "closed".to_owned())]);
+
+    // Every context closes (emergency lock).
+    f.hub.context_opened(LANE, "ses-2", Some(G), AG);
+    f.hub.open("dev-a", G, AG).unwrap();
+    begin(&f, "dev-a");
+    f.port.take();
+    f.hub.all_closed();
+    assert!(!f.hub.controlled(LANE, "ses-2"));
+    assert_eq!(control_notices(&f.port.take(), "dev-a"), [(false, "closed".to_owned())]);
+    // Each start was audited with its end.
+    let ch = f.port.changes.lock().unwrap().clone();
+    assert_eq!(ch.iter().filter(|c| c.1).count(), ch.iter().filter(|c| !c.1).count(), "{ch:?}");
+}
+
+#[tokio::test]
+async fn the_controlling_view_gets_frames_faster() {
+    let f = fx();
+    f.hub.set_fps(2);
+    f.hub.open("dev-a", G, AG).unwrap();
+    f.hub.frame(LANE, SES, frame(100, false));
+    let id = f.port.frames_to("dev-a")[0]["frameId"].as_u64().unwrap();
+    f.hub.ack("dev-a", G, AG, id);
+    // 2 fps: nothing 250 ms later.
+    f.hub.frame(LANE, SES, frame(101, false));
+    assert!(f.port.frames_to("dev-a").is_empty());
+    begin(&f, "dev-a");
+    f.port.take();
+    f.hub.tick_for_test(Instant::now() + Duration::from_millis(250));
+    assert_eq!(f.port.frames_to("dev-a").len(), 1, "5 fps while controlling");
 }

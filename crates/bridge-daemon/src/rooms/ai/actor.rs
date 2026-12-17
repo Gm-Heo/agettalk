@@ -331,6 +331,10 @@ pub(super) struct Shared {
     pub(super) recorded: BTreeSet<String>,
     /// Answers (S9) whose `interaction.resolved{consumed}` is recorded: they may be written.
     pub(super) answers_recorded: BTreeSet<String>,
+    /// "바로 전달" messages (AI talk group, 2026-12-17): never typed into any prompt candidate
+    /// on the screen ([`Actor::shows_prompt`], as a task run's input), not only one waiting
+    /// on its card. Only ids still in the queue are kept.
+    pub(super) strict_text: BTreeSet<String>,
     /// The announced prompt candidate shown now: `(requestId, region digest)` (S9: an answer is
     /// taken only for it). Published by the actor.
     pub(super) prompt: Option<(String, String)>,
@@ -378,6 +382,7 @@ impl Shared {
             history_blocked: false,
             recorded: BTreeSet::new(),
             answers_recorded: BTreeSet::new(),
+            strict_text: BTreeSet::new(),
             prompt: None,
             started_by: started_by.to_owned(),
             shell: false,
@@ -945,6 +950,36 @@ impl AiRoomHandle {
             None,
             true,
         )
+    }
+
+    /// [`Self::send_group_message`] for the owner's "바로 전달" (2026-12-17): written into the
+    /// lane's open turn, so it is held to the strict prompt check of a task run's input (any
+    /// prompt candidate on the screen, settled into a card or not, refuses it:
+    /// `interaction_pending`, nothing written).
+    pub fn send_group_message_now(
+        &self,
+        device: &str,
+        message_id: &str,
+        text: &str,
+        secret: bool,
+    ) -> Result<(), AiError> {
+        {
+            let mut s = self.0.lock();
+            let Shared {
+                queue, strict_text, ..
+            } = &mut *s;
+            // Ids that left the queue without a write (a scrub) are dropped now and then (not
+            // each time: one just popped is still on its way to the writer).
+            if strict_text.len() >= 16 {
+                strict_text.retain(|id| queue.has_message(id));
+            }
+            strict_text.insert(message_id.to_owned());
+        }
+        let r = self.send_group_message(device, message_id, text, secret);
+        if r.is_err() {
+            self.0.lock().strict_text.remove(message_id);
+        }
+        r
     }
 
     /// One task run's input (`ai-talk-orchestration.md` §5, §12), queued by the orchestrator for
@@ -2457,6 +2492,11 @@ impl Actor {
         {
             let mut s = core.lock();
             let holder = s.lease_holder(&core.room_id, now);
+            // A "바로 전달" message (written into an open turn): the strict prompt check.
+            let strict = match &item {
+                InputItem::UserText { message_id, .. } => s.strict_text.remove(message_id),
+                _ => false,
+            };
             let refused = if s.emergency {
                 Some(FailReason::EmergencyLocked)
             } else if s.blocked {
@@ -2474,7 +2514,7 @@ impl Actor {
                 // nothing is written for it (`ai-talk-orchestration.md` §5). Lock order: the
                 // room's `Shared`, then the orchestrator's lock table (never the other way).
                 Some(FailReason::Stale)
-            } else if matches!(item, InputItem::UserText { task: Some(_), .. })
+            } else if (strict || matches!(item, InputItem::UserText { task: Some(_), .. }))
                 && self.shows_prompt(now)
             {
                 // A task run's input (the instruction and its Enter) is never typed into a

@@ -142,6 +142,7 @@ pub fn draw(
                         .desired_width(360.0),
                 );
                 ui.checkbox(&mut f.form.headed, "창을 띄워 열기(headed)");
+                ui.weak(browser_site::HEADED_HINT);
                 if f.site.is_some() {
                     ui.checkbox(&mut f.new_username, "사용자 이름 새로 입력");
                     ui.checkbox(&mut f.new_password, "비밀번호 새로 입력");

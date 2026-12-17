@@ -137,6 +137,7 @@ fn every_stored_audit_event_has_a_name() {
         "attachPlaced",
         "browserCredentialFill",
         "browserCredentialApproval",
+        "browserRemoteControl",
     ];
     let mut names: Vec<_> = stored
         .iter()

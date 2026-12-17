@@ -11,17 +11,30 @@
 //!   context (one per room, shared by its agents) once that agent used it.
 //! * Its own budget (not the room frame budget): `open`/`close` [`VIEW_COMMANDS_PER_MINUTE`]
 //!   per device; `ack` is limited by the hub and not remembered for duplicates.
+//! * **Remote control** (`browser.control.start|end|input`, capability `browser.control.v1`):
+//!   the same rights as the view (owner decision 2026-12-17: no permission of its own), on the
+//!   context the device's open view shows. `start`/`end` share the view budget; `input` has the
+//!   hub's limit, gets no answer and is not remembered for duplicates; its text is never logged.
+//!   Start and end are audited (`browserRemoteControl`, ids only).
 
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use bridge_protocol::messages::{BrowserViewAck, BrowserViewRef};
+use bridge_protocol::messages::{
+    BrowserControlInput, BrowserViewAck, BrowserViewRef, MAX_CONTROL_TEXT_CHARS,
+};
+use bridge_storage::{AuditEvent, AuditNote};
+use zeroize::Zeroizing;
 use bridge_rooms::acl::RoomPermission;
 use bridge_rooms::features::Feature;
 use bridge_security::registry::{DeviceRecord, perm};
 
 use super::*;
-use crate::browser::live::{FRAME_EVENT, STATE_EVENT, VIEW_CAPABILITY, ViewPort};
+use crate::browser::engine::{ControlInput, ControlKey};
+use crate::browser::live::{
+    CONTROL_CAPABILITY, CONTROL_EVENT, FRAME_EVENT, STATE_EVENT, VIEW_CAPABILITY, ViewPort,
+    control_payload,
+};
 
 /// `browser.view.open` and `.close` per device per minute.
 pub(crate) const VIEW_COMMANDS_PER_MINUTE: usize = 60;
@@ -68,7 +81,7 @@ impl ViewPort for GroupViewPort {
         let Some(l) = self.live.upgrade() else {
             return false;
         };
-        debug_assert!(kind == STATE_EVENT || kind == FRAME_EVENT);
+        debug_assert!(kind == STATE_EVENT || kind == FRAME_EVENT || kind == CONTROL_EVENT);
         l.outbox
             .try_send_volatile(device, &ai_event(kind, group, None, payload))
     }
@@ -77,6 +90,79 @@ impl ViewPort for GroupViewPort {
         self.live
             .upgrade()
             .is_some_and(|l| l.outbox.has_socket(device))
+    }
+
+    /// `browserRemoteControl room= agent= change=started|ended [reason=]`, the device's id:
+    /// ids and fixed words only, never an input.
+    fn control_changed(&self, device: &str, group: &str, agent: &str, started: bool, reason: &str) {
+        let Some((l, ai)) = ctx(&self.live) else {
+            return;
+        };
+        let Some(store) = l.orch_wire().and_then(|w| w.site_store.clone()) else {
+            return;
+        };
+        let mut detail = format!(
+            "room={group} agent={agent} change={}",
+            if started { "started" } else { "ended" }
+        );
+        if !started {
+            detail.push_str(&format!(" reason={reason}"));
+        }
+        let event = AuditEvent::BrowserRemoteControl;
+        let n = AuditNote {
+            at: time::OffsetDateTime::now_utc(),
+            event,
+            device_id: Some(device.to_owned()),
+            detail: bridge_storage::check_event_detail(event, Some(&detail)).then_some(detail),
+        };
+        ai.runtime.spawn(async move {
+            store.audit(n).await;
+        });
+    }
+}
+
+/// A `browser.control.input` as the engine takes it; `None`: not well formed (points are
+/// fractions 0..=1 of the frame, scroll deltas within ±5 views, text 1..=1000 characters with no
+/// control character, the three keys only; no field of another kind).
+fn control_input_of(x: BrowserControlInput) -> Option<ControlInput> {
+    let frac = |v: Option<f64>| v.filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+    let delta = |v: Option<f64>| v.filter(|v| v.is_finite() && (-5.0..=5.0).contains(v));
+    let BrowserControlInput {
+        kind,
+        x,
+        y,
+        dx,
+        dy,
+        text,
+        key,
+        ..
+    } = x;
+    let no_point = x.is_none() && y.is_none();
+    let no_delta = dx.is_none() && dy.is_none();
+    match kind.as_str() {
+        "tap" if no_delta && text.is_none() && key.is_none() => Some(ControlInput::Tap {
+            x: frac(x)?,
+            y: frac(y)?,
+        }),
+        "scroll" if text.is_none() && key.is_none() => Some(ControlInput::Scroll {
+            x: frac(x)?,
+            y: frac(y)?,
+            dx: delta(dx.or(Some(0.0)))?,
+            dy: delta(dy.or(Some(0.0)))?,
+        }),
+        "text" if no_point && no_delta && key.is_none() => {
+            let t = Zeroizing::new(text?);
+            let n = t.chars().count();
+            let clean = !t.chars().any(char::is_control);
+            (n > 0 && n <= MAX_CONTROL_TEXT_CHARS && clean).then_some(ControlInput::Text(t))
+        }
+        "key" if no_point && no_delta && text.is_none() => match key?.as_str() {
+            "Enter" => Some(ControlInput::Key(ControlKey::Enter)),
+            "Backspace" => Some(ControlInput::Key(ControlKey::Backspace)),
+            "Tab" => Some(ControlInput::Key(ControlKey::Tab)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -102,12 +188,15 @@ impl OrchWire {
     }
 
     /// `hello.capabilities` of the agent browser: `browser.view.v1` while the live view is in
-    /// effect. `browser.credential.v1` is not announced any more (owner decision 2026-12-17: a
-    /// fill needs no phone approval), so a phone never shows the approval card or list.
+    /// effect, with `browser.control.v1` (remote control of a viewed page; owner decision
+    /// 2026-12-17: whoever may view may control, no switch or permission of its own).
+    /// `browser.credential.v1` is not announced any more (owner decision 2026-12-17: a fill needs
+    /// no phone approval), so a phone never shows the approval card or list.
     pub(crate) fn browser_capabilities(&self) -> Vec<&'static str> {
         let mut caps = Vec::new();
         if self.browser.is_some() && self.live_view_on() {
             caps.push(VIEW_CAPABILITY);
+            caps.push(CONTROL_CAPABILITY);
         }
         caps
     }
@@ -165,11 +254,15 @@ impl AiLive {
         let refuse = |code: &str| Err(Box::new(error(code, c)));
         let device = rec.device_id.as_str();
         let kind = frame.kind.as_str();
-        if !bridge_protocol::messages::BROWSER_VIEW_COMMAND_TYPES.contains(&kind) {
+        if !bridge_protocol::messages::BROWSER_VIEW_COMMAND_TYPES.contains(&kind)
+            && !bridge_protocol::messages::BROWSER_CONTROL_COMMAND_TYPES.contains(&kind)
+        {
             return refuse(RoomError::NotImplemented.code());
         }
         let ack = kind == "browser.view.ack";
-        if !ack && !self.group.view_budget.allow(device, Instant::now()) {
+        let input = kind == "browser.control.input";
+        // Acks and inputs have the hub's own per-second limits.
+        if !ack && !input && !self.group.view_budget.allow(device, Instant::now()) {
             return refuse(RoomError::RateLimited.code());
         }
         if wire::check_unique_keys(raw).is_err() {
@@ -212,6 +305,25 @@ impl AiLive {
             drop(tx);
             return Ok(super::super::seq::AiStream { events: rx });
         }
+        if input {
+            // Never logged: the text may be a password.
+            let Ok(x) = serde_json::from_value::<BrowserControlInput>(frame.payload) else {
+                return refuse(RoomError::Invalid.code());
+            };
+            if bridge_protocol::validate::check_id(&x.agent_id).is_err() {
+                return refuse(RoomError::Invalid.code());
+            }
+            let agent = x.agent_id.clone();
+            let Some(i) = control_input_of(x) else {
+                return refuse(RoomError::Invalid.code());
+            };
+            if let Err(code) = hub.control_input(device, &room, &agent, i) {
+                return refuse(code);
+            }
+            // No answer: the next frames show what it did.
+            drop(tx);
+            return Ok(super::super::seq::AiStream { events: rx });
+        }
         let Ok(x) = serde_json::from_value::<BrowserViewRef>(frame.payload) else {
             return refuse(RoomError::Invalid.code());
         };
@@ -221,6 +333,22 @@ impl AiLive {
         // A member of the room only (the agent need not have a browser now).
         if self.member(&room, &x.agent_id).is_none() {
             return refuse("agent.not_invited");
+        }
+        if kind == "browser.control.start" {
+            let Some(m) = w.browser() else {
+                return refuse(RoomError::NotImplemented.code());
+            };
+            if let Err(code) = m.control_start(device, &room, &x.agent_id) {
+                return refuse(code);
+            }
+            let p = control_payload(&room, &x.agent_id, true, None, None);
+            let _ = tx.try_send(ai_event(CONTROL_EVENT, &room, c, p));
+            return Ok(super::super::seq::AiStream { events: rx });
+        }
+        if kind == "browser.control.end" {
+            let p = hub.control_end(device, &room, &x.agent_id);
+            let _ = tx.try_send(ai_event(CONTROL_EVENT, &room, c, p));
+            return Ok(super::super::seq::AiStream { events: rx });
         }
         let p = if kind == "browser.view.open" {
             match hub.open(device, &room, &x.agent_id) {

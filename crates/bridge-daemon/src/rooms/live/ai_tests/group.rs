@@ -2159,6 +2159,7 @@ mod attach;
 mod confirm;
 mod images;
 mod relay;
+mod send_now;
 
 // ------------------------------------------------------------- several chat rooms (2026-12-10)
 

@@ -194,6 +194,33 @@ impl CredBackend for GroupCred {
         })
     }
 
+    fn headed_sites(&self) -> BoxFut<'_, Vec<SitePattern>> {
+        Box::pin(async move {
+            let Some((l, _)) = ctx(&self.live) else {
+                return Vec::new();
+            };
+            let Some(w) = l.orch_wire() else {
+                return Vec::new();
+            };
+            // As the trait says: nothing while saved logins are off.
+            if !w.gate.effective(Feature::BrowserCredentials) {
+                return Vec::new();
+            }
+            let Some(store) = w.site_store.clone() else {
+                return Vec::new();
+            };
+            let Some(sites) = store.sites().await else {
+                return Vec::new();
+            };
+            sites
+                .into_values()
+                .filter(|s| s.flags.headed)
+                .filter_map(|s| Self::patterns(&s).ok())
+                .flatten()
+                .collect()
+        })
+    }
+
     fn finished(&self, caller: &Binding, r: FillResult<'_>) {
         let Some((l, ai)) = ctx(&self.live) else {
             return;

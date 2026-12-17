@@ -75,12 +75,16 @@ String credText(BrowserRememberScope s, {int revision = 2}) => browserCredential
 )!;
 
 class H {
-  H({bool view = true, bool cred = true, bool activity = true}) {
+  H({bool view = true, bool cred = true, bool activity = true, bool control = true}) {
     connector = FakeConnector(
       historyEpoch: epochA,
       aiGroup: true,
       aiActivity: activity,
-      extraCaps: [if (view) 'browser.view.v1', if (cred) 'browser.credential.v1'],
+      extraCaps: [
+        if (view) 'browser.view.v1',
+        if (cred) 'browser.credential.v1',
+        if (control) 'browser.control.v1',
+      ],
     );
     repo = RoomRepository(
       bridgeId: fbBridgeId,
@@ -146,6 +150,7 @@ class H {
 }
 
 void main() {
+  remoteControlTests();
   group('live view (§13.10)', () {
     test(
       'activity.watch asks for browser.state only when the Bridge announces browser.view.v1',
@@ -450,6 +455,179 @@ void main() {
       // An unasked list is ignored.
       await h2.ev('browser.credential.approvals', approvals);
       expect(h2.talk.browserApprovals, isEmpty);
+    });
+  });
+}
+
+Map<String, Object?> control({bool active = true, String? reason, String? error}) => {
+  'v': 1,
+  'roomId': talkGroup,
+  'agentId': agentClaude,
+  'active': active,
+  'reason': ?reason,
+  'error': ?error,
+};
+
+Future<H> openedView({bool control = true}) async {
+  final h = H(control: control);
+  addTearDown(h.repo.dispose);
+  await h.connect();
+  h.talk.openBrowserView(agentClaude);
+  await h.ev(
+    'browser.state',
+    browserState(),
+    crid: h.bridge.crid(h.bridge.last('browser.view.open')),
+  );
+  await h.ev('browser.frame', browserFrame(1));
+  return h;
+}
+
+void remoteControlTests() {
+  group('remote control (§13.10 browser.control)', () {
+    test('only with browser.control.v1, only on an open view; view only until asked', () async {
+      final old = await openedView(control: false);
+      expect(old.talk.browserControlVisible, isFalse);
+      expect(old.talk.startBrowserControl, throwsStateError);
+      expect(old.bridge.ofType('browser.control.start'), isEmpty);
+
+      final h = await openedView();
+      expect(h.talk.browserControlVisible, isTrue);
+      // Opening the view never starts control; inputs before it send nothing.
+      expect(h.talk.browserView!.controlling, isFalse);
+      h.talk.browserTap(0.5, 0.5);
+      expect(h.bridge.ofType('browser.control.input'), isEmpty);
+      h.talk.startBrowserControl();
+      final start = h.bridge.last('browser.control.start');
+      expect(h.bridge.payload(start), {'roomId': talkGroup, 'agentId': agentClaude});
+      expect(h.talk.browserView!.controlStarting, isTrue);
+      await h.ev('browser.control', control(), crid: h.bridge.crid(start));
+      final v = h.talk.browserView!;
+      expect(v.controlling, isTrue);
+      expect(v.controlStarting, isFalse);
+
+      h.talk
+        ..browserTap(0.25, 0.75)
+        ..browserScroll(0.5, 0.5, 0, 0.4)
+        ..browserTypeText('안녕하세요 비밀번호')
+        ..browserPressKey(BrowserControlKey.enter);
+      final inputs = h.bridge.ofType('browser.control.input').map(h.bridge.payload).toList();
+      expect(inputs, [
+        {'roomId': talkGroup, 'agentId': agentClaude, 'kind': 'tap', 'x': 0.25, 'y': 0.75},
+        {
+          'roomId': talkGroup,
+          'agentId': agentClaude,
+          'kind': 'scroll',
+          'x': 0.5,
+          'y': 0.5,
+          'dx': 0,
+          'dy': 0.4,
+        },
+        {'roomId': talkGroup, 'agentId': agentClaude, 'kind': 'text', 'text': '안녕하세요 비밀번호'},
+        {'roomId': talkGroup, 'agentId': agentClaude, 'kind': 'key', 'key': 'Enter'},
+      ]);
+      // Out of range or with a line break: refused before anything is sent.
+      expect(() => h.talk.browserTap(1.5, 0.5), throwsArgumentError);
+      expect(() => h.talk.browserTypeText('a\nb'), throwsArgumentError);
+      expect(h.bridge.ofType('browser.control.input').length, 4);
+
+      // Text refused (an agent's call was running, or too fast): shown, and given back once.
+      await h.ev('error', {
+        'code': 'browser.agent_busy',
+        'message': 'x',
+      }, crid: h.bridge.crid(h.bridge.ofType('browser.control.input')[2]));
+      expect(v.controlError, 'browser.agent_busy');
+      expect(h.talk.takeUnsentBrowserText(), '안녕하세요 비밀번호');
+      expect(h.talk.takeUnsentBrowserText(), isNull);
+      // A tap refused as too fast is dropped quietly; a key is shown.
+      await h.ev('error', {
+        'code': 'rate.limited',
+        'message': 'x',
+      }, crid: h.bridge.crid(h.bridge.ofType('browser.control.input')[0]));
+      expect(v.controlError, 'browser.agent_busy');
+      await h.ev('error', {
+        'code': 'rate.limited',
+        'message': 'x',
+      }, crid: h.bridge.crid(h.bridge.ofType('browser.control.input')[3]));
+      expect(v.controlError, 'rate.limited');
+      expect(v.controlling, isTrue);
+
+      // An input the page refused: shown, control goes on.
+      await h.ev('browser.control', control(error: 'browser.input_refused'));
+      expect(v.controlError, 'browser.input_refused');
+      expect(v.controlling, isTrue);
+
+      // 끝내기: at once here, and the Bridge is told.
+      h.talk.endBrowserControl();
+      expect(v.controlling, isFalse);
+      expect(h.bridge.payload(h.bridge.last('browser.control.end')), {
+        'roomId': talkGroup,
+        'agentId': agentClaude,
+      });
+      h.talk.browserPressKey(BrowserControlKey.tab);
+      expect(h.bridge.ofType('browser.control.input').length, 4);
+    });
+
+    test('the Bridge ends control (idle, lock, closed); a refused start shows why', () async {
+      final h = await openedView();
+      h.talk.startBrowserControl();
+      final start = h.bridge.last('browser.control.start');
+      await h.ev('error', {
+        'code': 'browser.control_busy',
+        'message': 'x',
+      }, crid: h.bridge.crid(start));
+      final v = h.talk.browserView!;
+      expect(v.controlling, isFalse);
+      expect(v.controlStarting, isFalse);
+      expect(v.controlError, 'browser.control_busy');
+
+      h.talk.startBrowserControl();
+      await h.ev(
+        'browser.control',
+        control(),
+        crid: h.bridge.crid(h.bridge.last('browser.control.start')),
+      );
+      expect(v.controlling, isTrue);
+      await h.ev('browser.control', control(active: false, reason: 'idle'));
+      expect(v.controlling, isFalse);
+      expect(v.controlEnded, 'idle');
+
+      // An input refused as not controlling (a missed notice) ends it here too.
+      h.talk.startBrowserControl();
+      await h.ev(
+        'browser.control',
+        control(),
+        crid: h.bridge.crid(h.bridge.last('browser.control.start')),
+      );
+      h.talk.browserTap(0.1, 0.1);
+      await h.ev('error', {
+        'code': 'browser.not_controlling',
+        'message': 'x',
+      }, crid: h.bridge.crid(h.bridge.last('browser.control.input')));
+      expect(v.controlling, isFalse);
+
+      // Closing the view (leaving the screen, app in background, lock) ends control with it.
+      h.talk.startBrowserControl();
+      await h.ev(
+        'browser.control',
+        control(),
+        crid: h.bridge.crid(h.bridge.last('browser.control.start')),
+      );
+      h.repo.lock();
+      expect(h.talk.browserView, isNull);
+      expect(h.bridge.ofType('browser.view.close').length, 1);
+    });
+
+    test('a browser.control event is a closed payload', () {
+      expect(
+        () => TalkBrowserControl.fromPayload({...control(), 'text': 'x'}),
+        throwsA(isA<ProtocolException>()),
+      );
+      expect(
+        () => TalkBrowserControl.fromPayload({...control(active: false), 'reason': 'Not A Word'}),
+        throwsA(isA<ProtocolException>()),
+      );
+      final c = TalkBrowserControl.fromPayload(control(active: false, reason: 'closed'));
+      expect((c.active, c.reason), (false, 'closed'));
     });
   });
 }

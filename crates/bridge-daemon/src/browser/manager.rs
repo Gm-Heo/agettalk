@@ -4,12 +4,22 @@
 //!   Bridge's start), in a fresh `profile-<random>` folder under `<data>/browser`; folders left
 //!   by an earlier run are removed before each start. The start runs as its own task, so a slow
 //!   first start only makes that one call time out.
+//! * **A second, visible browser** (`profile-headed-<random>`) for the saved-login sites the
+//!   owner marked "창을 띄워 열기" (`CredBackend::headed_sites`; headless is per process). A
+//!   room's context **moves** to it when an agent navigates to one of those sites' origins, or
+//!   asks to fill one's login on a headless page (`browser.reopened_visible`: the page reopens
+//!   there, nothing is typed). The move carries the cookies and the current URL, keeps the
+//!   context's rules (after-fill lock, owner list), value scan and live view, closes the
+//!   headless page only once the visible one is made (a failed start leaves the context as it
+//!   was), and is one way for the context's life. Each browser has its own epoch and exits a
+//!   minute after its own last context; the emergency lock kills both.
 //! * **One context per chat room** (owner decision 2026-12-17), shared by all its agents: the
 //!   same tabs, cookies and logins (one agent signs in, another goes on from that page). Rooms
 //!   never share. A lane of no room (the lane → room probe knows none) has its session's own.
 //!   Cookies and storage are in memory. Calls run one at a time in arrival order, whichever
-//!   agent made them (a FIFO `tokio` mutex); `driver` says who acts (`Human` is for the live
-//!   view, not built yet: an agent call then answers `browser.human_driving`).
+//!   agent made them (a FIFO `tokio` mutex); `driver` says who acts (`Human`: the
+//!   owner's remote control from the phone, `super::live`: an agent call, also one queued
+//!   before, then answers `browser.human_driving`, and so does `browser_close`).
 //! * Every call needs its own lane session's live token, looked at before, again once its turn
 //!   in the queue comes, and before a result is handed out: a session that lost its token never
 //!   acts on the room's context, even with a call queued before.
@@ -51,7 +61,7 @@ use super::engine::{
     Browser, ContextRules, EngineError, FillCheck, OpResult, Page, PageState, ViewAction, ViewFrame,
     ViewSink,
 };
-use super::live::{LiveHub, ViewLimits};
+use super::live::{ControlBegin, ControlGrant, LiveHub, ViewLimits};
 use crate::mcp::auth::Binding;
 use crate::mcp::browser_tools::{BrowserCall, BrowserTools, CredField, KeyChord};
 use crate::mcp::tools::{Tool, ToolFuture, ToolImage, ToolOutcome};
@@ -87,7 +97,7 @@ pub enum Driver {
     #[default]
     None,
     Agent,
-    /// The owner through the live view (not built yet).
+    /// The owner (`set_driver`; the phone's remote control is the hub's `controlled`).
     Human,
 }
 
@@ -128,9 +138,49 @@ impl Key {
 /// A context's id in the live view's hub.
 type HubId = (String, String);
 
+/// Which browser process: the headless one, or the visible one for the saved-login sites the
+/// owner marked "창을 띄워 열기" (headless is per process, so a visible window needs its own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Headless,
+    Headed,
+}
+
+impl Mode {
+    const ALL: [Mode; 2] = [Mode::Headless, Mode::Headed];
+
+    fn idx(self) -> usize {
+        match self {
+            Mode::Headless => 0,
+            Mode::Headed => 1,
+        }
+    }
+
+    /// Its profile folders' names: `profile-<hex>` and `profile-headed-<hex>` (hex never starts
+    /// with `headed-`, so each start only ever removes folders of its own kind).
+    fn prefix(self) -> &'static str {
+        match self {
+            Mode::Headless => PROFILE_PREFIX,
+            Mode::Headed => HEADED_PREFIX,
+        }
+    }
+
+    fn owns(self, name: &str) -> bool {
+        match self {
+            Mode::Headless => name.starts_with(PROFILE_PREFIX) && !name.starts_with(HEADED_PREFIX),
+            Mode::Headed => name.starts_with(HEADED_PREFIX),
+        }
+    }
+}
+
+/// A context's page, the browser it lives in and that browser's epoch.
+type PageSlot = Option<(Box<dyn Page>, Mode, u64)>;
+
 struct Ctx {
     hub_id: HubId,
-    queue: tokio::sync::Mutex<Option<(Box<dyn Page>, u64)>>,
+    queue: tokio::sync::Mutex<PageSlot>,
+    /// The context moved to the visible browser (never back while it lives).
+    headed: AtomicBool,
     last_used: Mutex<Instant>,
     /// Calls waiting or running: never evicted while > 0.
     busy: AtomicUsize,
@@ -149,6 +199,7 @@ impl Ctx {
         Self {
             hub_id,
             queue: tokio::sync::Mutex::new(None),
+            headed: AtomicBool::new(false),
             last_used: Mutex::new(now),
             busy: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
@@ -160,6 +211,14 @@ impl Ctx {
             redactor: Arc::new(Mutex::new(Redactor::new())),
         }
     }
+
+    fn mode(&self) -> Mode {
+        if self.headed.load(Ordering::SeqCst) {
+            Mode::Headed
+        } else {
+            Mode::Headless
+        }
+    }
 }
 
 struct Busy<'a>(&'a Ctx);
@@ -167,6 +226,40 @@ struct Busy<'a>(&'a Ctx);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0.busy.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The context reads as visible while its move runs; put back unless [`Self::keep`] (a failed
+/// move, or one dropped by the call's timeout, leaves the context headless).
+struct HeadedFlag<'a>(&'a Ctx, bool);
+
+impl<'a> HeadedFlag<'a> {
+    fn set(ctx: &'a Ctx) -> Self {
+        ctx.headed.store(true, Ordering::SeqCst);
+        Self(ctx, false)
+    }
+    fn keep(mut self) {
+        self.1 = true;
+    }
+}
+
+impl Drop for HeadedFlag<'_> {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.headed.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A new page not yet in its slot: closed (its context and window go) if it is dropped there,
+/// by an early return or by the call's timeout.
+struct NewPage(Option<Box<dyn Page>>, tokio::runtime::Handle);
+
+impl Drop for NewPage {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            self.1.spawn(p.close());
+        }
     }
 }
 
@@ -233,15 +326,50 @@ enum Slot {
 /// After a failed start, no new start for this long.
 const LAUNCH_BACKOFF: Duration = Duration::from_secs(3);
 
-struct State {
-    browser: Slot,
-    contexts: HashMap<Key, Arc<Ctx>>,
-    /// Since when no context is open while a browser runs.
+/// One browser process (headless or visible).
+struct Proc {
+    slot: Slot,
+    /// Since when no context of this mode is open while it runs.
     idle_since: Option<Instant>,
-    /// Bumped by a kill (emergency lock, stop) and when the browser died: pages of an older
-    /// epoch are gone, a start begun before is discarded.
+    /// Bumped by a kill (emergency lock, stop), an idle exit and when the browser died: pages
+    /// of an older epoch are gone, a start begun before is discarded.
     epoch: u64,
+}
+
+impl Proc {
+    fn new() -> Self {
+        Self {
+            slot: Slot::None,
+            idle_since: None,
+            epoch: 0,
+        }
+    }
+
+    fn live(&self) -> bool {
+        matches!(&self.slot, Slot::Running(r) if !r.browser.has_exited())
+    }
+}
+
+struct State {
+    /// By [`Mode::idx`]: the headless browser and the visible one.
+    procs: [Proc; 2],
+    contexts: HashMap<Key, Arc<Ctx>>,
     stopped: bool,
+}
+
+impl State {
+    fn proc(&mut self, mode: Mode) -> &mut Proc {
+        &mut self.procs[mode.idx()]
+    }
+
+    fn epochs(&self) -> [u64; 2] {
+        [self.procs[0].epoch, self.procs[1].epoch]
+    }
+
+    /// Whether a context uses the browser of `mode`.
+    fn used(&self, mode: Mode) -> bool {
+        self.contexts.values().any(|c| c.mode() == mode)
+    }
 }
 
 /// See the module docs.
@@ -267,13 +395,17 @@ pub struct BrowserManager {
     cred: OnceLock<Arc<dyn CredBackend>>,
     /// The live view (step 6): frames and states of the contexts for the phone.
     view: Arc<LiveHub>,
+    /// Every profile folder a crashed run left (both browsers') is removed once, before the
+    /// first profile of this run is made (started when the manager is made).
+    leftovers: tokio::sync::OnceCell<()>,
 }
 
 impl std::fmt::Debug for BrowserManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = self.lock();
         f.debug_struct("BrowserManager")
-            .field("running", &matches!(s.browser, Slot::Running(_)))
+            .field("running", &matches!(s.procs[0].slot, Slot::Running(_)))
+            .field("headed", &matches!(s.procs[1].slot, Slot::Running(_)))
             .field("contexts", &s.contexts.len())
             .finish_non_exhaustive()
     }
@@ -281,26 +413,25 @@ impl std::fmt::Debug for BrowserManager {
 
 /// Folders of a browser profile under the manager's folder.
 const PROFILE_PREFIX: &str = "profile-";
+/// Those of the visible browser.
+const HEADED_PREFIX: &str = "profile-headed-";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Remove every `profile-*` folder in `dir` but `keep` (best effort, a few tries: the browser
-/// may hold files for a moment after it is killed).
-fn wipe_profiles(dir: &Path, keep: Option<&Path>) {
+/// Remove every profile folder of `mode` in `dir` (best effort, a few tries: the browser may
+/// hold files for a moment after it is killed). The other browser's folder is never touched.
+fn wipe_profiles(dir: &Path, mode: Mode) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for e in entries.flatten() {
         let p = e.path();
-        let ours = e
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.starts_with(PROFILE_PREFIX));
+        let ours = e.file_name().to_str().is_some_and(|n| mode.owns(n));
         // Never follow a link out of the folder.
         let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
-        if ours && is_dir && Some(p.as_path()) != keep {
+        if ours && is_dir {
             wipe_one(&p);
         }
     }
@@ -328,10 +459,8 @@ impl BrowserManager {
             me: me.clone(),
             limits,
             state: Mutex::new(State {
-                browser: Slot::None,
+                procs: [Proc::new(), Proc::new()],
                 contexts: HashMap::new(),
-                idle_since: None,
-                epoch: 0,
                 stopped: false,
             }),
             changed: Notify::new(),
@@ -341,9 +470,12 @@ impl BrowserManager {
             owner: Mutex::new(Arc::new(OwnerListed::default())),
             cred: OnceLock::new(),
             view: LiveHub::new(ViewLimits::default()),
+            leftovers: tokio::sync::OnceCell::new(),
         });
         let weak = Arc::downgrade(&m);
         m.rt.spawn(ticker(weak, limits.tick));
+        let me = m.clone();
+        m.rt.spawn(async move { me.wipe_leftovers().await });
         m
     }
 
@@ -416,9 +548,14 @@ impl BrowserManager {
         self.close_where(now, |k, _| dead.contains(k))
     }
 
-    /// Whether a browser process is running (tests, status).
+    /// Whether a browser process (headless or visible) is running (tests, status).
     pub fn is_running(&self) -> bool {
-        matches!(&self.lock().browser, Slot::Running(r) if !r.browser.has_exited())
+        self.lock().procs.iter().any(Proc::live)
+    }
+
+    /// Whether the visible browser is running (tests, status).
+    pub fn is_headed_running(&self) -> bool {
+        self.lock().procs[Mode::Headed.idx()].live()
     }
 
     /// Open contexts.
@@ -482,7 +619,6 @@ impl BrowserManager {
             if s.stopped {
                 return None;
             }
-            s.idle_since = None;
             let made = !s.contexts.contains_key(key);
             let c = s
                 .contexts
@@ -497,6 +633,7 @@ impl BrowserManager {
                 })
                 .clone();
             c.busy.fetch_add(1, Ordering::SeqCst);
+            s.proc(c.mode()).idle_since = None;
             (c, made)
         };
         let (a, b) = &c.hub_id;
@@ -525,9 +662,12 @@ impl BrowserManager {
             .into_iter()
             .filter_map(|k| s.contexts.remove(&k).map(|c| (k, c)))
             .collect();
-        if s.contexts.is_empty() && matches!(s.browser, Slot::Running(_)) && s.idle_since.is_none()
-        {
-            s.idle_since = Some(now);
+        for mode in Mode::ALL {
+            let used = s.used(mode);
+            let p = s.proc(mode);
+            if !used && matches!(p.slot, Slot::Running(_)) && p.idle_since.is_none() {
+                p.idle_since = Some(now);
+            }
         }
         drop(s);
         for (_, c) in &gone {
@@ -538,7 +678,7 @@ impl BrowserManager {
             let c = c.clone();
             self.rt.spawn(async move {
                 let page = c.queue.lock().await.take();
-                if let Some((p, _)) = page {
+                if let Some((p, _, _)) = page {
                     p.close().await;
                 }
             });
@@ -556,56 +696,66 @@ impl BrowserManager {
             c.busy.load(Ordering::SeqCst) == 0
                 && now.saturating_duration_since(*lock(&c.last_used)) >= idle
         });
-        let mut s = self.lock();
-        if !s.contexts.is_empty() {
-            return;
-        }
-        let since = match (&s.browser, s.idle_since) {
-            (Slot::Running(_), Some(t)) => t,
-            (Slot::Running(_), None) => {
-                s.idle_since = Some(now);
-                return;
+        // Each browser exits a while after its last context (the visible one after the last
+        // room that moved to it).
+        for mode in Mode::ALL {
+            let mut s = self.lock();
+            if s.used(mode) {
+                s.proc(mode).idle_since = None;
+                continue;
             }
-            _ => return,
-        };
-        if now.saturating_duration_since(since) < self.limits.browser_idle {
-            return;
+            let p = s.proc(mode);
+            let since = match (&p.slot, p.idle_since) {
+                (Slot::Running(_), Some(t)) => t,
+                (Slot::Running(_), None) => {
+                    p.idle_since = Some(now);
+                    continue;
+                }
+                _ => continue,
+            };
+            if now.saturating_duration_since(since) < self.limits.browser_idle {
+                continue;
+            }
+            let Slot::Running(r) = std::mem::replace(&mut p.slot, Slot::None) else {
+                continue;
+            };
+            p.idle_since = None;
+            p.epoch += 1;
+            drop(s);
+            self.rt.spawn(async move {
+                r.browser.shutdown().await;
+                let _ = tokio::task::spawn_blocking(move || wipe_one(&r.profile)).await;
+            });
         }
-        let Slot::Running(r) = std::mem::replace(&mut s.browser, Slot::None) else {
-            return;
-        };
-        s.idle_since = None;
-        s.epoch += 1;
-        drop(s);
-        self.rt.spawn(async move {
-            r.browser.shutdown().await;
-            let _ = tokio::task::spawn_blocking(move || wipe_one(&r.profile)).await;
-        });
     }
 
-    /// Kill the browser now, close every context, remove the profile folder (the emergency
+    /// Kill both browsers now, close every context, remove the profile folders (the emergency
     /// lock; `stop` for the Bridge's exit). A start in progress is discarded when it ends.
     pub fn kill_all(&self) {
         let mut s = self.lock();
-        s.epoch += 1;
-        s.idle_since = None;
-        let running = match std::mem::replace(&mut s.browser, Slot::None) {
-            Slot::Running(r) => Some(r),
-            _ => None,
-        };
+        let mut running = Vec::new();
+        for p in &mut s.procs {
+            p.epoch += 1;
+            p.idle_since = None;
+            if let Slot::Running(r) = std::mem::replace(&mut p.slot, Slot::None) {
+                running.push(r);
+            }
+        }
         let gone: Vec<Arc<Ctx>> = s.contexts.drain().map(|(_, c)| c).collect();
         drop(s);
         for c in &gone {
             c.closed.store(true, Ordering::SeqCst);
         }
         self.view.all_closed();
-        if let Some(r) = running {
+        for r in &running {
             r.browser.kill();
-            let profile = r.profile;
+        }
+        if !running.is_empty() {
+            let profiles: Vec<PathBuf> = running.into_iter().map(|r| r.profile).collect();
             // Off the caller's thread: the emergency path must not wait on the disk.
             std::thread::Builder::new()
                 .name("browser-wipe".into())
-                .spawn(move || wipe_one(&profile))
+                .spawn(move || profiles.iter().for_each(|p| wipe_one(p)))
                 .map(drop)
                 .unwrap_or_else(|_| tracing::warn!("browser profile wipe not started"));
         }
@@ -624,10 +774,11 @@ impl BrowserManager {
     async fn ensure_browser(
         self: &Arc<Self>,
         ctx: &Ctx,
-        since: u64,
+        mode: Mode,
+        since: [u64; 2],
     ) -> Result<(Arc<dyn Browser>, u64), EngineError> {
         let mut waited_for: Option<u64> = None;
-        let mut since = since;
+        let mut since = since[mode.idx()];
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -637,22 +788,23 @@ impl BrowserManager {
                 if s.stopped {
                     return Err(EngineError::Unavailable("the Bridge is stopping".into()));
                 }
-                if ctx.closed.load(Ordering::SeqCst) || s.epoch != since {
+                if ctx.closed.load(Ordering::SeqCst) || s.proc(mode).epoch != since {
                     return Err(EngineError::Gone);
                 }
-                match &s.browser {
+                let p = s.proc(mode);
+                match &p.slot {
                     Slot::Running(r) if !r.browser.has_exited() => {
                         return Ok((r.browser.clone(), r.epoch));
                     }
                     Slot::Running(_) => {
                         // It died: a fresh one (its folder goes).
-                        if let Slot::Running(r) = std::mem::replace(&mut s.browser, Slot::None) {
+                        if let Slot::Running(r) = std::mem::replace(&mut p.slot, Slot::None) {
                             r.browser.kill();
                             self.rt.spawn_blocking(move || wipe_one(&r.profile));
                         }
-                        s.epoch += 1;
-                        since = s.epoch;
-                        self.start_launch(&mut s, &mut waited_for);
+                        p.epoch += 1;
+                        since = p.epoch;
+                        self.start_launch(&mut s, mode, &mut waited_for);
                     }
                     Slot::Launching(_) => {}
                     Slot::Failed(id, e, _) if waited_for == Some(*id) => {
@@ -661,9 +813,11 @@ impl BrowserManager {
                     Slot::Failed(_, e, at) if at.elapsed() < LAUNCH_BACKOFF => {
                         return Err(EngineError::Unavailable(e.clone()));
                     }
-                    Slot::Failed(..) | Slot::None => self.start_launch(&mut s, &mut waited_for),
+                    Slot::Failed(..) | Slot::None => {
+                        self.start_launch(&mut s, mode, &mut waited_for);
+                    }
                 }
-                if let Slot::Launching(id) = s.browser {
+                if let Slot::Launching(id) = s.proc(mode).slot {
                     waited_for.get_or_insert(id);
                 }
             }
@@ -671,33 +825,37 @@ impl BrowserManager {
         }
     }
 
-    fn start_launch(self: &Arc<Self>, s: &mut State, waited_for: &mut Option<u64>) {
+    fn start_launch(self: &Arc<Self>, s: &mut State, mode: Mode, waited_for: &mut Option<u64>) {
         let id = self.next_launch.fetch_add(1, Ordering::Relaxed);
-        s.browser = Slot::Launching(id);
+        s.proc(mode).slot = Slot::Launching(id);
         *waited_for = Some(id);
-        let epoch = s.epoch;
+        let epoch = s.proc(mode).epoch;
         let me = self.clone();
         self.rt.spawn(async move {
-            let made = me.make_profile().await;
+            let made = me.make_profile(mode).await;
             let result = match made {
-                Ok(profile) => me
-                    .engine
-                    .launch(profile.clone())
-                    .await
-                    .map(|b| (b, profile.clone()))
-                    .map_err(|e| (e, Some(profile))),
+                Ok(profile) => {
+                    let started = match mode {
+                        Mode::Headless => me.engine.launch(profile.clone()).await,
+                        Mode::Headed => me.engine.launch_headed(profile.clone()).await,
+                    };
+                    started
+                        .map(|b| (b, profile.clone()))
+                        .map_err(|e| (e, Some(profile)))
+                }
                 Err(e) => Err((e, None)),
             };
             // What is left to clean up once the lock is released: a browser started for an
             // epoch that is over (emergency lock, stop), and a profile folder not in use.
             let (leftover, unused): (Option<Arc<dyn Browser>>, Option<PathBuf>) = {
                 let mut s = me.lock();
-                let current = matches!(s.browser, Slot::Launching(l) if l == id)
-                    && s.epoch == epoch
-                    && !s.stopped;
+                let stopped = s.stopped;
+                let p = s.proc(mode);
+                let current =
+                    matches!(p.slot, Slot::Launching(l) if l == id) && p.epoch == epoch && !stopped;
                 match result {
                     Ok((browser, profile)) if current => {
-                        s.browser = Slot::Running(Running {
+                        p.slot = Slot::Running(Running {
                             browser,
                             profile,
                             epoch,
@@ -707,9 +865,9 @@ impl BrowserManager {
                     Ok((browser, profile)) => (Some(browser), Some(profile)),
                     Err((e, profile)) => {
                         if current {
-                            s.browser = Slot::Failed(id, e.to_string(), Instant::now());
+                            p.slot = Slot::Failed(id, e.to_string(), Instant::now());
                         }
-                        tracing::warn!(error = %e, "the agent browser did not start");
+                        tracing::warn!(error = %e, ?mode, "the agent browser did not start");
                         (None, profile)
                     }
                 }
@@ -724,10 +882,29 @@ impl BrowserManager {
         });
     }
 
-    /// A fresh profile folder; earlier ones are removed first (no browser runs now: a start
-    /// happens only from `Slot::None`/`Failed` under the state lock, so no other start is
-    /// using one; a killed browser's folder may still be going, which is the same wipe).
-    async fn make_profile(&self) -> Result<PathBuf, EngineError> {
+    /// The folders of both browsers a crashed run left: removed once per manager, before any
+    /// profile of this run exists (every start waits for it), so no running browser's folder is
+    /// touched.
+    async fn wipe_leftovers(&self) {
+        let dir = self.dir.clone();
+        self.leftovers
+            .get_or_init(|| async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for m in Mode::ALL {
+                        wipe_profiles(&dir, m);
+                    }
+                })
+                .await;
+            })
+            .await;
+    }
+
+    /// A fresh profile folder for the browser of `mode`; its earlier ones are removed first (no
+    /// browser of that mode runs now: a start happens only from `Slot::None`/`Failed` under the
+    /// state lock, so no other start of the mode is using one; a killed browser's folder may
+    /// still be going, which is the same wipe). The other mode's folders are left alone.
+    async fn make_profile(&self, mode: Mode) -> Result<PathBuf, EngineError> {
+        self.wipe_leftovers().await;
         let dir = self.dir.clone();
         let suffix = bridge_security::rng::random_bytes::<8>()
             .map_err(|_| EngineError::Unavailable("no randomness".into()))?;
@@ -735,8 +912,8 @@ impl BrowserManager {
             std::fs::create_dir_all(&dir).map_err(|_| {
                 EngineError::Unavailable("the browser folder could not be made".into())
             })?;
-            wipe_profiles(&dir, None);
-            let p = dir.join(format!("{PROFILE_PREFIX}{}", hex(&suffix)));
+            wipe_profiles(&dir, mode);
+            let p = dir.join(format!("{}{}", mode.prefix(), hex(&suffix)));
             std::fs::create_dir(&p).map_err(|_| {
                 EngineError::Unavailable("the profile folder could not be made".into())
             })?;
@@ -748,25 +925,140 @@ impl BrowserManager {
 
     /// A running browser whose connection or process is gone: killed and its folder wiped (a
     /// zombie never lingers until the idle exit).
-    fn kill_dead_browser(&self) {
+    fn kill_dead_browser(&self, mode: Mode) {
         let mut s = self.lock();
-        if !matches!(&s.browser, Slot::Running(r) if r.browser.has_exited()) {
+        let p = s.proc(mode);
+        if !matches!(&p.slot, Slot::Running(r) if r.browser.has_exited()) {
             return;
         }
-        let Slot::Running(r) = std::mem::replace(&mut s.browser, Slot::None) else {
+        let Slot::Running(r) = std::mem::replace(&mut p.slot, Slot::None) else {
             return;
         };
-        s.epoch += 1;
+        p.epoch += 1;
         drop(s);
         r.browser.kill();
         self.rt.spawn_blocking(move || wipe_one(&r.profile));
         self.changed.notify_waiters();
     }
 
-    fn current_epoch(&self) -> Option<u64> {
-        match &self.lock().browser {
+    fn current_epoch(&self, mode: Mode) -> Option<u64> {
+        match &self.lock().proc(mode).slot {
             Slot::Running(r) if !r.browser.has_exited() => Some(r.epoch),
             _ => None,
+        }
+    }
+
+    /// Whether `url` is on an origin of a saved site the owner marked "창을 띄워 열기" and this
+    /// host can show a window (never on a host without one: nothing moves or reloads there).
+    async fn is_headed_url(&self, url: &str) -> bool {
+        if !self.engine.headed_supported() {
+            return false;
+        }
+        let Some(b) = self.cred.get() else {
+            return false;
+        };
+        let Ok(o) = bridge_browser::origin::Origin::of_page(url) else {
+            return false;
+        };
+        b.headed_sites().await.iter().any(|p| p.matches(&o))
+    }
+
+    /// Make the context's page (in its mode's browser, started if needed), give it `cookies`
+    /// (carried from the headless browser) and attach the live view.
+    async fn open_page(
+        self: &Arc<Self>,
+        ctx: &Ctx,
+        slot: &mut PageSlot,
+        since: [u64; 2],
+        cookies: Vec<serde_json::Value>,
+    ) -> Result<(), ToolOutcome> {
+        if ctx.closed.load(Ordering::SeqCst) {
+            return Err(session_ended());
+        }
+        let mode = ctx.mode();
+        let (browser, epoch) = match self.ensure_browser(ctx, mode, since).await {
+            Ok(b) => b,
+            Err(_) if ctx.closed.load(Ordering::SeqCst) => return Err(session_ended()),
+            Err(e) => return Err(engine_error(&e)),
+        };
+        let mut new = match browser.new_page(ctx.rules.clone()).await {
+            Ok(p) => NewPage(Some(p), self.rt.clone()),
+            Err(e) => return Err(engine_error(&e)),
+        };
+        if ctx.closed.load(Ordering::SeqCst) || self.current_epoch(mode) != Some(epoch) {
+            return Err(session_ended());
+        }
+        if !cookies.is_empty()
+            && let Some(page) = new.0.as_mut()
+            && let Err(e) = page.carry_in(cookies).await
+        {
+            tracing::warn!(error = %e, "the room's cookies were not carried to the visible browser");
+            return Err(engine_error(&e));
+        }
+        let Some(mut page) = new.0.take() else {
+            return Err(engine_error(&EngineError::Gone));
+        };
+        let sink = Arc::new(CtxSink {
+            hub: Arc::downgrade(&self.view),
+            id: ctx.hub_id.clone(),
+        });
+        let view = page.attach_view(sink, ctx.redactor.clone());
+        let (a, b) = &ctx.hub_id;
+        self.view.page_attached(a, b, view);
+        *slot = Some((page, mode, epoch));
+        Ok(())
+    }
+
+    /// Move a headless context to the visible browser: its cookies and the current URL are
+    /// taken from the headless page, a page is made in the visible browser with those cookies,
+    /// and only then the headless page closes (a failed start leaves the context as it was).
+    /// The context's rules (the after-fill lock, the owner's list) and its value scan are the
+    /// context's own and go along unchanged. Returns the URL the headless page showed.
+    async fn move_to_headed(
+        self: &Arc<Self>,
+        ctx: &Ctx,
+        slot: &mut PageSlot,
+        since: [u64; 2],
+    ) -> Result<Option<String>, ToolOutcome> {
+        // (Never called on a host without a window: `is_headed_url` is false there.)
+        // The headless page stays in the slot until the visible one exists: the call's timeout
+        // may drop this future at any await, and then the context is exactly as it was.
+        let live_old = matches!(&*slot, Some((_, Mode::Headless, e))
+            if self.current_epoch(Mode::Headless) == Some(*e));
+        let carried = match slot.as_mut() {
+            // Unread cookies fail the move: the headless page keeps the logins.
+            Some((page, _, _)) if live_old => {
+                page.carry_out().await.map_err(|e| engine_error(&e))?
+            }
+            // Its browser is gone: nothing to carry.
+            _ => super::engine::CarriedState::default(),
+        };
+        let mut fresh: PageSlot = None;
+        let opened = {
+            let flag = HeadedFlag::set(ctx);
+            let r = self.open_page(ctx, &mut fresh, since, carried.cookies).await;
+            if r.is_ok() {
+                flag.keep();
+            }
+            r
+        };
+        match opened {
+            Ok(()) => {
+                // No await from here: the swap is whole or not at all.
+                if let Some((p, _, _)) = std::mem::replace(slot, fresh) {
+                    self.rt.spawn(p.close());
+                }
+                tracing::info!("a room's agent browser moved to a visible window (owner's site setting)");
+                Ok(carried.url)
+            }
+            Err(o) => {
+                if !live_old {
+                    *slot = None;
+                    let (a, b) = &ctx.hub_id;
+                    self.view.page_detached(a, b);
+                }
+                Err(o)
+            }
         }
     }
 
@@ -778,13 +1070,21 @@ impl BrowserManager {
     ) -> ToolOutcome {
         let key = self.key_of(&caller.lane_room_id, &caller.session_id);
         // A kill after this point (emergency lock) is never followed by a start for this call.
-        let since = self.lock().epoch;
+        let since = self.lock().epochs();
+        // A page of a site the owner marked "창을 띄워 열기": the room's browser moves to a
+        // visible window first (looked up only while the context is still headless).
+        let mut go_headed = false;
         match &call {
             BrowserCall::ListSites => return self.list_sites(caller).await,
             BrowserCall::Close => {
                 // The room's shared context: only a live lane session closes it.
                 if !self.caller_live(caller) {
                     return session_ended();
+                }
+                // Not while the owner controls it from the phone.
+                let id = self.lock().contexts.get(&key).map(|c| c.hub_id.clone());
+                if id.is_some_and(|(a, b)| self.view.controlled(&a, &b)) {
+                    return human_driving();
                 }
                 self.close_where(Instant::now(), |k, _| *k == key);
                 return ToolOutcome::ok("Browser closed.", Some(json!({ "closed": true })));
@@ -796,20 +1096,16 @@ impl BrowserManager {
                     owner: lock(&self.owner).clone(),
                     ..ContextRules::default()
                 });
-                if let Err(r) = policy::check_page(url, &rules.owner) {
+                if let Err(r) = page_allowed(&rules, url) {
                     return refusal(r);
                 }
                 if url != "about:blank" {
-                    let guard = rules.lock.guard();
-                    let req = policy::RequestInfo {
-                        url,
-                        resource_type: "Document",
-                    };
-                    if let policy::Decision::Deny(r) =
-                        policy::decide_request(&guard, &rules.owner, &req)
-                    {
-                        return refusal(r);
-                    }
+                    let headed = self
+                        .lock()
+                        .contexts
+                        .get(&key)
+                        .is_some_and(|c| c.headed.load(Ordering::SeqCst));
+                    go_headed = !headed && self.is_headed_url(url).await;
                 }
             }
             BrowserCall::PressKey(k) if is_clipboard_chord(k) => {
@@ -834,66 +1130,55 @@ impl BrowserManager {
             return session_ended();
         }
         let (id_a, id_b) = &ctx.hub_id;
+        // The owner controls it from the phone (live view): refused, also for a call queued
+        // before control began.
+        let owner = self.view.controlled(id_a, id_b);
         {
             let mut d = lock(&ctx.driver);
-            if *d == Driver::Human {
-                return ToolOutcome::error(
-                    "browser.human_driving",
-                    "the owner is using this browser now; try again later",
-                );
+            if *d == Driver::Human || owner {
+                return human_driving();
             }
             *d = Driver::Agent;
         }
         self.view.driver(id_a, id_b, Driver::Agent);
         let _driver = DriverReset(&ctx, &self.view);
-        let stale = match (&*slot, self.current_epoch()) {
-            (Some((_, e)), Some(now)) => *e != now,
-            (Some(_), None) => true,
-            (None, _) => false,
+        let stale = match &*slot {
+            Some((_, mode, e)) => self.current_epoch(*mode) != Some(*e),
+            None => false,
         };
         if stale {
             // Its browser is gone; dropping the page frees nothing more.
             *slot = None;
             self.view.page_detached(id_a, id_b);
         }
-        if slot.is_none() {
-            if ctx.closed.load(Ordering::SeqCst) {
-                return session_ended();
+        let mut moved = false;
+        if go_headed && !ctx.headed.load(Ordering::SeqCst) {
+            if let Err(o) = self.move_to_headed(&ctx, &mut slot, since).await {
+                return o;
             }
-            let (browser, epoch) = match self.ensure_browser(&ctx, since).await {
-                Ok(b) => b,
-                Err(_) if ctx.closed.load(Ordering::SeqCst) => return session_ended(),
-                Err(e) => return engine_error(&e),
-            };
-            let page = match browser.new_page(ctx.rules.clone()).await {
-                Ok(p) => p,
-                Err(e) => return engine_error(&e),
-            };
-            if ctx.closed.load(Ordering::SeqCst) || self.current_epoch() != Some(epoch) {
-                self.rt.spawn(page.close());
-                return session_ended();
-            }
-            let mut page = page;
-            let sink = Arc::new(CtxSink {
-                hub: Arc::downgrade(&self.view),
-                id: ctx.hub_id.clone(),
-            });
-            let view = page.attach_view(sink, ctx.redactor.clone());
-            self.view.page_attached(id_a, id_b, view);
-            *slot = Some((page, epoch));
+            moved = true;
         }
-        let Some((page, _)) = slot.as_mut() else {
+        if slot.is_none()
+            && let Err(o) = self.open_page(&ctx, &mut slot, since, Vec::new()).await
+        {
+            return o;
+        }
+        let Some((page, mode, _)) = slot.as_mut() else {
             return engine_error(&EngineError::Gone);
         };
+        let mode = *mode;
         // The browser's start and the new page are waited for: a token that went meanwhile
         // does not act on the (shared) page, which stays for the others.
         if !self.caller_live(caller) {
             return session_ended();
         }
         if let BrowserCall::FillCredential { site, field } = call {
-            let o = self.fill(caller, &ctx, page.as_mut(), site, field).await;
+            let step = self.fill(caller, &ctx, page.as_mut(), site, field).await;
             *lock(&ctx.last_used) = Instant::now();
-            return o;
+            return match step {
+                FillStep::Done(o) => o,
+                FillStep::Reopen => self.reopen_for_fill(caller, &ctx, &mut slot, since).await,
+            };
         }
         let result = page.run(call).await;
         *lock(&ctx.last_used) = Instant::now();
@@ -901,18 +1186,172 @@ impl BrowserManager {
             *slot = None;
             self.view.page_detached(id_a, id_b);
             // The connection is gone: kill the process now (the next call starts a fresh one).
-            self.kill_dead_browser();
+            self.kill_dead_browser(mode);
         }
         // Its token went while it ran: the shared page's content is not handed out.
         if !self.caller_live(caller) {
             return session_ended();
         }
         let redactor = lock(&ctx.redactor);
-        outcome(tool, result, &redactor)
+        let mut o = outcome(tool, result, &redactor);
+        if moved {
+            o.text = format!("{MOVED_NOTE}\n{}", o.text);
+        }
+        o
+    }
+
+    /// A fill of a site the owner marked "창을 띄워 열기" on a headless page: the room's browser
+    /// moves to a visible window with its cookies and opens the same URL there; nothing is
+    /// typed (the agent focuses the field again in the new window and asks again).
+    async fn reopen_for_fill(
+        self: &Arc<Self>,
+        caller: &Binding,
+        ctx: &Ctx,
+        slot: &mut PageSlot,
+        since: [u64; 2],
+    ) -> ToolOutcome {
+        let url = match self.move_to_headed(ctx, slot, since).await {
+            Ok(u) => u,
+            Err(o) => return o,
+        };
+        let mut not_opened = None;
+        if let (Some(url), Some((page, _, _))) = (url, slot.as_mut())
+            && page_allowed(&ctx.rules, &url).is_ok()
+            && page
+                .run(BrowserCall::Navigate { url: url.clone() })
+                .await
+                .is_err()
+        {
+            not_opened = Some(url);
+        }
+        *lock(&ctx.last_used) = Instant::now();
+        if !self.caller_live(caller) {
+            return session_ended();
+        }
+        if let Some(url) = not_opened {
+            let url = lock(&ctx.redactor).redact(&url);
+            return ToolOutcome::error(
+                "browser.reopened_visible",
+                format!(
+                    "this site opens in a visible browser window on the PC (owner setting): the \
+                     room's browser moved there with its cookies, but the page did not open; \
+                     nothing was typed. Open {url} with browser_navigate, focus the login field \
+                     and call browser_fill_credential again"
+                ),
+            );
+        }
+        ToolOutcome::error(
+            "browser.reopened_visible",
+            "this site opens in a visible browser window on the PC (owner setting): the page was \
+             reopened there with the room's cookies; nothing was typed. Focus the login field \
+             again (browser_snapshot, browser_focus) and call browser_fill_credential again",
+        )
     }
 }
 
 impl BrowserManager {
+    /// `browser.control.start` (the rooms checked the device's view rights, the feature and the
+    /// lock): the device takes control of the context its open view shows (see
+    /// `super::live`). Its inputs then run one at a time in the context's queue, never between
+    /// an agent call's steps.
+    pub fn control_start(
+        self: &Arc<Self>,
+        device: &str,
+        group: &str,
+        agent: &str,
+    ) -> Result<(), &'static str> {
+        let g = match self.view.control_begin(device, group, agent)? {
+            ControlBegin::Already => return Ok(()),
+            ControlBegin::New(g) => g,
+        };
+        let id = (g.lane.clone(), g.session.clone());
+        let ctx = self
+            .lock()
+            .contexts
+            .values()
+            .find(|c| c.hub_id == id)
+            .cloned()
+            .filter(|c| !c.closed.load(Ordering::SeqCst));
+        let Some(ctx) = ctx else {
+            self.view.control_lost(&g.lane, &g.session, g.id);
+            return Err("browser.no_page");
+        };
+        *lock(&ctx.last_used) = Instant::now();
+        let me = self.clone();
+        self.rt.spawn(async move { me.control_worker(ctx, g).await });
+        Ok(())
+    }
+
+    /// Runs control `g`'s inputs until it ends (the hub drops its sender).
+    async fn control_worker(self: Arc<Self>, ctx: Arc<Ctx>, g: ControlGrant) {
+        let ControlGrant {
+            lane,
+            session,
+            id,
+            mut inputs,
+        } = g;
+        while let Some(input) = inputs.recv().await {
+            ctx.busy.fetch_add(1, Ordering::SeqCst);
+            let _busy = Busy(&ctx);
+            // An agent call that began before control is still running: the page may change
+            // under it, so the input is refused (with the ones waiting behind it), never run
+            // later on a different page. A call that holds the queue only to be refused, or is
+            // just finishing, is waited for.
+            let mut slot = match ctx.queue.try_lock() {
+                Ok(s) => s,
+                Err(_) if *lock(&ctx.driver) == Driver::Agent => {
+                    while inputs.try_recv().is_ok() {}
+                    self.view.control_error(&lane, &session, id, "browser.agent_busy");
+                    continue;
+                }
+                Err(_) => ctx.queue.lock().await,
+            };
+            if ctx.closed.load(Ordering::SeqCst) {
+                self.view.control_lost(&lane, &session, id);
+                return;
+            }
+            if !self.view.control_live(&lane, &session, id) {
+                return;
+            }
+            let stale = match &*slot {
+                Some((_, mode, e)) => self.current_epoch(*mode) != Some(*e),
+                None => false,
+            };
+            if stale {
+                *slot = None;
+                self.view.page_detached(&lane, &session);
+            }
+            let Some((page, mode, _)) = slot.as_mut() else {
+                self.view.control_error(&lane, &session, id, "browser.no_page");
+                continue;
+            };
+            let mode = *mode;
+            let r = tokio::time::timeout(
+                self.limits.tool,
+                page.control(input, ctx.redactor.clone()),
+            )
+            .await;
+            // Owner input keeps the context like an agent call does.
+            *lock(&ctx.last_used) = Instant::now();
+            let code = match r {
+                Ok(Ok(())) => None,
+                Ok(Err(EngineError::Gone)) => {
+                    *slot = None;
+                    self.view.page_detached(&lane, &session);
+                    self.kill_dead_browser(mode);
+                    Some("browser.gone")
+                }
+                Ok(Err(EngineError::NoTab)) => Some("browser.no_tab"),
+                Ok(Err(_)) => Some("browser.input_refused"),
+                Err(_) => Some("browser.timeout"),
+            };
+            drop(slot);
+            if let Some(c) = code {
+                self.view.control_error(&lane, &session, id, c);
+            }
+        }
+    }
+
     async fn list_sites(&self, caller: &Binding) -> ToolOutcome {
         let Some(b) = self.cred.get() else {
             return ToolOutcome::ok(
@@ -949,9 +1388,9 @@ impl BrowserManager {
         page: &mut dyn Page,
         site: String,
         field: CredField,
-    ) -> ToolOutcome {
+    ) -> FillStep {
         let Some(b) = self.cred.get() else {
-            return cred_refusal(CredRefusal::UnknownSite);
+            return cred_refusal(CredRefusal::UnknownSite).into();
         };
         let refused_early = |r: CredRefusal| {
             if r != CredRefusal::UnknownSite {
@@ -970,28 +1409,45 @@ impl BrowserManager {
         // The page first: no value is read for a fill the page would refuse.
         let pre = match b.page_plan(Arc::new(caller.clone()), site.clone(), field).await {
             Ok(p) => p,
-            Err(r) => return refused_early(r),
+            Err(r) => return refused_early(r).into(),
         };
         let pre_check = FillCheck {
             sites: pre.sites,
             field,
             http_ok: pre.http_ok,
         };
-        if let Err(r) = page.fill_check(pre_check).await {
+        let pre_target = match page.fill_check(pre_check).await {
+            Ok(t) => t,
+            Err(r) => {
+                b.finished(
+                    caller,
+                    FillResult {
+                        site_id: &site,
+                        field,
+                        origin: None,
+                        refused: Some(r.code()),
+                    },
+                );
+                return ToolOutcome::error(r.code(), r.text()).into();
+            }
+        };
+        // A site the owner marked "창을 띄워 열기" on a headless page: nothing is read or
+        // typed here; the room's browser moves to a visible window first.
+        if !ctx.headed.load(Ordering::SeqCst) && self.is_headed_url(&pre_target.origin).await {
             b.finished(
                 caller,
                 FillResult {
                     site_id: &site,
                     field,
-                    origin: None,
-                    refused: Some(r.code()),
+                    origin: Some(&pre_target.origin),
+                    refused: Some("browser.reopened_visible"),
                 },
             );
-            return ToolOutcome::error(r.code(), r.text());
+            return FillStep::Reopen;
         }
         let plan = match b.prepare(Arc::new(caller.clone()), site.clone(), field).await {
             Ok(p) => p,
-            Err(r) => return refused_early(r),
+            Err(r) => return refused_early(r).into(),
         };
         // Again with the approved plan (the site may have changed meanwhile).
         let check = FillCheck {
@@ -1011,7 +1467,7 @@ impl BrowserManager {
                         refused: Some(r.code()),
                     },
                 );
-                return ToolOutcome::error(r.code(), r.text());
+                return ToolOutcome::error(r.code(), r.text()).into();
             }
         };
         // A token that went meanwhile types nothing into the (shared) context.
@@ -1025,7 +1481,7 @@ impl BrowserManager {
                     refused: Some("browser.session_ended"),
                 },
             );
-            return session_ended();
+            return session_ended().into();
         }
         // Locked and scanned before anything is typed: no request of the context can carry
         // the value to another origin, and no result shows it.
@@ -1054,13 +1510,26 @@ impl BrowserManager {
                 refused: refused.map(super::engine::FillRefusal::code),
             },
         );
-        match refused {
+        FillStep::Done(match refused {
             None => ToolOutcome::ok(
                 "browser_fill_credential done.",
                 Some(json!({ "done": true })),
             ),
             Some(r) => ToolOutcome::error(r.code(), r.text()),
-        }
+        })
+    }
+}
+
+/// How a credential fill ended in the page.
+enum FillStep {
+    Done(ToolOutcome),
+    /// The site opens in a visible window: the context moves there first.
+    Reopen,
+}
+
+impl From<ToolOutcome> for FillStep {
+    fn from(o: ToolOutcome) -> Self {
+        FillStep::Done(o)
     }
 }
 
@@ -1095,6 +1564,28 @@ pub(crate) fn is_clipboard_chord(k: &KeyChord) -> bool {
     }
 }
 
+/// The URL rules of a navigation (scheme and host; after a fill, the filled site only).
+fn page_allowed(rules: &ContextRules, url: &str) -> Result<(), policy::Refusal> {
+    policy::check_page(url, &rules.owner)?;
+    if url == "about:blank" {
+        return Ok(());
+    }
+    let guard = rules.lock.guard();
+    let req = policy::RequestInfo {
+        url,
+        resource_type: "Document",
+    };
+    match policy::decide_request(&guard, &rules.owner, &req) {
+        policy::Decision::Deny(r) => Err(r),
+        policy::Decision::Allow => Ok(()),
+    }
+}
+
+/// Put before a result when the room's browser just moved to a visible window.
+const MOVED_NOTE: &str = "(This site opens in a visible browser window on the PC (owner setting): \
+     the room's browser moved there with its cookies; other open tabs were not kept. The owner \
+     may type in that window, e.g. a 2-step code.)";
+
 fn refusal(r: policy::Refusal) -> ToolOutcome {
     let text = match r {
         policy::Refusal::Invalid => "not a valid URL",
@@ -1110,6 +1601,13 @@ fn refusal(r: policy::Refusal) -> ToolOutcome {
         policy::Refusal::Unsupported => "this kind of request is refused",
     };
     ToolOutcome::error(r.code(), text)
+}
+
+fn human_driving() -> ToolOutcome {
+    ToolOutcome::error(
+        "browser.human_driving",
+        "the owner is using this browser now; try again later",
+    )
 }
 
 fn session_ended() -> ToolOutcome {
@@ -1271,9 +1769,11 @@ impl Drop for BrowserManager {
     fn drop(&mut self) {
         // The process tree goes with its job / parent-death signal too; this is the clean path.
         let s = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if let Slot::Running(r) = std::mem::replace(&mut s.browser, Slot::None) {
-            r.browser.kill();
-            wipe_one(&r.profile);
+        for p in &mut s.procs {
+            if let Slot::Running(r) = std::mem::replace(&mut p.slot, Slot::None) {
+                r.browser.kill();
+                wipe_one(&r.profile);
+            }
         }
     }
 }

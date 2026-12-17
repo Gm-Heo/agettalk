@@ -182,6 +182,9 @@ abstract final class MessageTypes {
   static const String browserViewOpen = 'browser.view.open';
   static const String browserViewClose = 'browser.view.close';
   static const String browserViewAck = 'browser.view.ack';
+  static const String browserControlStart = 'browser.control.start';
+  static const String browserControlEnd = 'browser.control.end';
+  static const String browserControlInput = 'browser.control.input';
   static const String browserCredentialApprove = 'browser.credential.approve';
   static const String browserCredentialReject = 'browser.credential.reject';
   static const String browserCredentialList = 'browser.credential.list';
@@ -190,6 +193,7 @@ abstract final class MessageTypes {
   // 서버 → 클라이언트(모두 비영속).
   static const String browserState = 'browser.state';
   static const String browserFrame = 'browser.frame';
+  static const String browserControl = 'browser.control';
   static const String browserCredentialRequest = 'browser.credential.request';
   static const String browserCredentialUpdate = 'browser.credential.update';
   static const String browserCredentialApprovals = 'browser.credential.approvals';
@@ -271,6 +275,9 @@ abstract final class MessageTypes {
     browserViewOpen,
     browserViewClose,
     browserViewAck,
+    browserControlStart,
+    browserControlEnd,
+    browserControlInput,
     browserCredentialApprove,
     browserCredentialReject,
     browserCredentialList,
@@ -356,6 +363,7 @@ abstract final class MessageTypes {
     confirmCardUpdate,
     browserState,
     browserFrame,
+    browserControl,
     browserCredentialRequest,
     browserCredentialUpdate,
     browserCredentialApprovals,

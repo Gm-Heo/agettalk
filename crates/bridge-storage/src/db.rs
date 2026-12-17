@@ -700,6 +700,10 @@ pub enum AuditEvent {
     /// `detail`: `site=<id> agent=<id> approval=<id> scope=<s> change=granted|revoked|rejected
     /// by=phone|pc`.
     BrowserCredentialApproval,
+    /// The owner took or gave back remote control of an agent browser from the phone (design
+    /// `agent-browser.md` step 6, PROTOCOL §13.10). `detail`: `room=<id> agent=<id>
+    /// change=started|ended [reason=<word>]`, the device's id. Never an input.
+    BrowserRemoteControl,
 }
 
 /// Longest audit `detail` (printable ASCII only, see [`check_audit_detail`]).
@@ -761,7 +765,7 @@ pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
         LeaseTakeover, McpFeatureChanged, McpRegistrationChanged, McpSettingsChanged,
         McpStaticTokenChanged, RetentionPruned, ScheduleChanged, ServerCertRenewed, AttachPlaced,
         ServerKeyCancelled, ServerKeyPrepared, ServerKeyReplaced, BrowserCredentialFill,
-        BrowserCredentialApproval,
+        BrowserCredentialApproval, BrowserRemoteControl,
     };
     match event {
         AiApproval => detail.is_some_and(|d| {
@@ -808,7 +812,8 @@ pub fn check_event_detail(event: AuditEvent, detail: Option<&str>) -> bool {
         | ScheduleChanged
         | AttachPlaced
         | BrowserCredentialFill
-        | BrowserCredentialApproval => detail.is_none_or(|d| {
+        | BrowserCredentialApproval
+        | BrowserRemoteControl => detail.is_none_or(|d| {
             !d.is_empty()
                 && d.split(' ').all(|pair| {
                     pair.split_once('=')
@@ -3402,6 +3407,7 @@ mod tests {
                 AuditEvent::BrowserCredentialApproval,
                 "browser_credential_approval",
             ),
+            (AuditEvent::BrowserRemoteControl, "browser_remote_control"),
         ];
         for (event, name) in names {
             assert_eq!(

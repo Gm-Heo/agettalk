@@ -14,6 +14,11 @@ use bridge_admin::proto::{
 };
 use bridge_browser::origin::{HostWarning, Origin, Scheme, SitePattern, host_warning};
 
+/// Under the "창을 띄워 열기" box: what the flag does (the daemon's visible browser, design
+/// `agent-browser.md` §11).
+pub const HEADED_HINT: &str = "켜면 에이전트가 이 사이트로 갈 때 PC에 Edge 창이 뜹니다. \
+     2단계 인증 코드는 그 창에 직접 입력하세요. (Windows·Mac)";
+
 /// What the owner typed in the form (no value: those are typed in the dialog).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SiteForm {
@@ -200,7 +205,10 @@ pub fn save_lines(draft: &SiteDraft, old: Option<&BrowserSiteView>) -> Vec<Strin
             .to_owned(),
     );
     if draft.headed {
-        out.push("이 사이트는 창을 띄워 엽니다(headed).".to_owned());
+        out.push(
+            "이 사이트는 PC에 Edge 창을 띄워 엽니다(headed). 2단계 인증 코드는 그 창에 직접 입력합니다."
+                .to_owned(),
+        );
     }
     if let Some(old) = old {
         out.push(format!("판 {} → {}", old.revision, old.revision + 1));

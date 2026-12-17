@@ -1,4 +1,9 @@
 //! The real [`Engine`]: the system Edge, headless, over a CDP pipe (`bridge_browser`).
+//! [`Engine::launch_headed`] starts a second, **visible** Edge for the saved-login sites the
+//! owner marked "창을 띄워 열기" (Windows, macOS): no window at its start, one window per
+//! context, and everything below holds for it the same way. In a visible window the owner may
+//! type (a 2-step code) and close windows; a call whose tab is gone goes on in another tab of
+//! the context or a new one (`ensure_tab`).
 //!
 //! **Every target is policed before it runs.** Browser-level `Target.setAutoAttach` with
 //! `waitForDebuggerOnStart` pauses every new page (ours, popups) at its start; each attached
@@ -56,8 +61,9 @@ use base64::Engine as _;
 use bridge_browser::redact::Redactor;
 
 use super::engine::{
-    BoxFut, Browser, ContextRules, Engine, EngineError, FillCheck, FillRefusal, FillTarget,
-    OpResult, Page, PageState, PageView, TabInfo, ViewAction, ViewFrame, ViewSink,
+    BoxFut, Browser, CarriedState, ContextRules, ControlInput, ControlKey, Engine, EngineError,
+    FillCheck, FillRefusal, FillTarget, OpResult, Page, PageState, PageView, TabInfo, ViewAction,
+    ViewFrame, ViewSink,
 };
 use crate::mcp::browser_tools::{
     BrowserCall, ClickTarget, CredField, HistoryAction, KeyChord, MAX_TABS, SnapshotMode,
@@ -126,7 +132,33 @@ impl Engine for CdpEngine {
     }
 
     fn launch(&self, profile_dir: PathBuf) -> BoxFut<'_, Result<Arc<dyn Browser>, EngineError>> {
-        Box::pin(async move {
+        Box::pin(self.start(profile_dir, false))
+    }
+
+    /// A visible Edge (Windows and macOS; Linux hosts have no display: headless there, design
+    /// §10). The same start, policing, proxy, Job Object and contexts as the headless one.
+    fn launch_headed(
+        &self,
+        profile_dir: PathBuf,
+    ) -> BoxFut<'_, Result<Arc<dyn Browser>, EngineError>> {
+        Box::pin(self.start(profile_dir, HEADED_SUPPORTED))
+    }
+
+    fn headed_supported(&self) -> bool {
+        HEADED_SUPPORTED
+    }
+}
+
+/// Whether a visible browser is started for the sites the owner marked so.
+const HEADED_SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
+
+impl CdpEngine {
+    async fn start(
+        &self,
+        profile_dir: PathBuf,
+        headed: bool,
+    ) -> Result<Arc<dyn Browser>, EngineError> {
+        {
             let edge = tokio::task::spawn_blocking(launch::find_system_edge)
                 .await
                 .map_err(|_| EngineError::Unavailable("the browser check failed".into()))?
@@ -136,6 +168,7 @@ impl Engine for CdpEngine {
                 .map_err(|_| EngineError::Unavailable("the egress proxy did not start".into()))?;
             let mut opts = LaunchOptions::new(profile_dir);
             opts.extra_args = proxy.browser_args();
+            opts.headed = headed;
             // CreateProcessW: briefly blocking.
             let mut running = launch::launch(edge, &opts)
                 .await
@@ -177,7 +210,7 @@ impl Engine for CdpEngine {
                 _proxy: proxy,
             });
             Ok(b)
-        })
+        }
     }
 }
 
@@ -1488,31 +1521,161 @@ impl CdpPage {
         if lock(&v.secrets).redact(text) != text {
             return Some(DOTS.to_owned());
         }
-        let secret = async {
-            let (frame_id, _) = self.main_frame().await.ok()?;
-            let world = self.world(&frame_id).await.ok()?;
-            let (obj, node) = self.focused(world).await.ok()?;
-            if self.filled.contains(&node) {
-                return Some(true);
-            }
-            let t = self
-                .call_on(
-                    &obj,
-                    "function() { if (!(this instanceof HTMLInputElement)) return false; \
-                     const t = (this.type || '').toLowerCase(); \
-                     const a = (this.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/); \
-                     return t === 'password' || a.some((x) => x === 'one-time-code' || x === 'current-password' || x === 'new-password' || x.startsWith('cc-')); }",
-                    json!([]),
-                )
-                .await
-                .ok()?;
-            t.as_bool()
-        }
-        .await;
-        Some(match secret {
-            Some(false) => text.to_owned(),
+        Some(match self.focus_secret().await {
+            Some((false, _, _)) => text.to_owned(),
             _ => DOTS.to_owned(),
         })
+    }
+
+    /// Whether the focused element (isolated world) is a password, one-time-code or card field
+    /// or one the Bridge filled, with its object id and node. `None`: not known (counts as secret).
+    async fn focus_secret(&self) -> Option<(bool, String, u64)> {
+        let (frame_id, _) = self.main_frame().await.ok()?;
+        let world = self.world(&frame_id).await.ok()?;
+        let (obj, node) = self.focused(world).await.ok()?;
+        if self.filled.contains(&node) {
+            return Some((true, obj, node));
+        }
+        let t = self
+            .call_on(
+                &obj,
+                "function() { if (!(this instanceof HTMLInputElement)) return false; \
+                 const t = (this.type || '').toLowerCase(); \
+                 const a = (this.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/); \
+                 return t === 'password' || a.some((x) => x === 'one-time-code' || x === 'current-password' || x === 'new-password' || x.startsWith('cc-')); }",
+                json!([]),
+            )
+            .await
+            .ok()?;
+        Some((t.as_bool()?, obj, node))
+    }
+}
+
+/// An owner-typed secret shorter than this is not added to the value scan (it would mask every
+/// such short string in the page text agents read).
+const MIN_OWNER_SECRET_CHARS: usize = 4;
+
+/// How long a tap or Enter may take to open a popup or tab that then becomes the current one.
+const POPUP_WAIT: Duration = Duration::from_millis(300);
+
+impl CdpPage {
+    /// The current tab's view in CSS pixels (what a live-view frame shows).
+    async fn view_size(&self) -> (f64, f64) {
+        let v = self.call("Page.getLayoutMetrics", json!({})).await.ok();
+        let get = |p: &str| {
+            v.as_ref()
+                .and_then(|v| v.pointer(p))
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && *x >= 1.0)
+        };
+        match (
+            get("/cssVisualViewport/clientWidth"),
+            get("/cssVisualViewport/clientHeight"),
+        ) {
+            (Some(w), Some(h)) => (w, h),
+            _ => (f64::from(VIEWPORT.0), f64::from(VIEWPORT.1)),
+        }
+    }
+
+    /// A tab the owner's input opened (a popup, `target=_blank`) becomes the current one, so the
+    /// phone shows it and the next input goes there.
+    async fn follow_new_tab(&mut self, before: &[String]) {
+        tokio::time::sleep(POPUP_WAIT).await;
+        if self.sync_tabs().await.is_err() {
+            return;
+        }
+        if let Some(i) = self.tabs.iter().rposition(|t| !before.contains(t)) {
+            self.current = i;
+        }
+    }
+
+    fn view_changed(&self) {
+        if let Some(v) = &self.view {
+            v.changed();
+        }
+    }
+
+    /// See [`Page::control`].
+    async fn control_input(
+        &mut self,
+        input: ControlInput,
+        secrets: Arc<Mutex<Redactor>>,
+    ) -> Result<(), EngineError> {
+        self.ensure_tab().await?;
+        self.input_allowed().await?;
+        match input {
+            ControlInput::Tap { x, y } => {
+                let (w, h) = self.view_size().await;
+                let before = self.tabs.clone();
+                self.session()?
+                    .click(x * w, y * h)
+                    .await
+                    .map_err(|e| cdp_err(&e))?;
+                self.view_changed();
+                self.follow_new_tab(&before).await;
+            }
+            ControlInput::Scroll { x, y, dx, dy } => {
+                let (w, h) = self.view_size().await;
+                self.call(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseWheel", "x": x * w, "y": y * h, "deltaX": dx * w, "deltaY": dy * h }),
+                )
+                .await?;
+                self.view_changed();
+            }
+            ControlInput::Text(text) => {
+                // Unknown counts as secret: the value scan is the safe side.
+                let focus = self.focus_secret().await;
+                let secret = focus.as_ref().is_none_or(|(s, _, _)| *s);
+                if secret && text.chars().count() >= MIN_OWNER_SECRET_CHARS {
+                    lock(&secrets).add_secret(&text);
+                }
+                // A secret field is marked filled before the text goes in, like a fill: every
+                // screenshot and live frame covers its box from now on (also after "show
+                // password" turns it into a text input, and for code or card fields).
+                if let Some((true, _, node)) = &focus {
+                    if !self.filled.contains(node) {
+                        self.filled.push(*node);
+                    }
+                    if let Some(v) = &self.view {
+                        v.add_filled(*node);
+                    }
+                }
+                let sid = self.session()?;
+                // The wiped path (the text may be a password).
+                self.hooks
+                    .conn
+                    .insert_secret_text(sid.id(), &text)
+                    .await
+                    .map_err(|e| cdp_err(&e))?;
+                self.view_changed();
+                // The whole value of a secret field (typed in parts) joins the scan too.
+                if let Some((true, obj, _)) = focus
+                    && let Ok(v) = self
+                        .call_on(
+                            &obj,
+                            "function() { return (this instanceof HTMLInputElement) ? this.value : null; }",
+                            json!([]),
+                        )
+                        .await
+                    && let Some(all) = v.as_str().map(|s| Zeroizing::new(s.to_owned()))
+                    && all.chars().count() >= MIN_OWNER_SECRET_CHARS
+                {
+                    lock(&secrets).add_secret(&all);
+                }
+            }
+            ControlInput::Key(k) => {
+                let chord = crate::mcp::browser_tools::parse_key(k.name())
+                    .ok_or(EngineError::Failed("unknown key"))?;
+                let before = self.tabs.clone();
+                self.press(&chord).await?;
+                self.view_changed();
+                if k == ControlKey::Enter {
+                    self.follow_new_tab(&before).await;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1524,12 +1687,126 @@ impl Drop for CdpPage {
     }
 }
 
+impl CdpPage {
+    /// The current tab, or another of the context's, or a new one: in a visible browser the
+    /// owner may close the window (or a tab) by hand; the context, its cookies and its rules
+    /// stay, and the next call goes on in a tab that lives.
+    async fn ensure_tab(&mut self) -> Result<(), EngineError> {
+        if self.session().is_ok() {
+            return Ok(());
+        }
+        self.sync_tabs().await?;
+        if self.session().is_err() && self.tabs.is_empty() {
+            self.open_tab().await?;
+        }
+        Ok(())
+    }
+
+    /// The context's cookies and the current tab's URL (http(s) only).
+    async fn carry(&mut self) -> Result<CarriedState, EngineError> {
+        let url = match self.page_info().await {
+            Ok(OpResult::Page { url, .. })
+                if url.starts_with("https://") || url.starts_with("http://") =>
+            {
+                Some(url)
+            }
+            _ => None,
+        };
+        let cookies = self
+            .hooks
+            .conn
+            .call_with_timeout(
+                "Storage.getCookies",
+                json!({ "browserContextId": self.context }),
+                None,
+                CALL_TIMEOUT,
+            )
+            .await
+            .map_err(|e| cdp_err(&e))?;
+        let cookies = cookies
+            .get("cookies")
+            .and_then(Value::as_array)
+            .ok_or(EngineError::Failed("the browser did not give its cookies"))?;
+        Ok(CarriedState {
+            cookies: cookies.iter().filter_map(cookie_param).collect(),
+            url,
+        })
+    }
+}
+
+/// A `Storage.getCookies` record as a `Storage.setCookies` parameter (only the fields a cookie
+/// is set with; a session cookie stays one).
+fn cookie_param(c: &Value) -> Option<Value> {
+    let o = c.as_object()?;
+    for k in ["name", "value", "domain"] {
+        o.get(k)?.as_str()?;
+    }
+    let mut out = serde_json::Map::new();
+    for k in [
+        "name",
+        "value",
+        "domain",
+        "path",
+        "secure",
+        "httpOnly",
+        "sameSite",
+        "priority",
+        "sourceScheme",
+        "sourcePort",
+        "partitionKey",
+    ] {
+        if let Some(v) = o.get(k) {
+            out.insert(k.to_owned(), v.clone());
+        }
+    }
+    let session = o.get("session").and_then(Value::as_bool).unwrap_or(true);
+    if let Some(e) = o.get("expires").filter(|e| !session && e.as_f64().is_some_and(|x| x > 0.0)) {
+        out.insert("expires".to_owned(), e.clone());
+    }
+    Some(Value::Object(out))
+}
+
 impl Page for CdpPage {
     fn run(&mut self, call: BrowserCall) -> BoxFut<'_, Result<OpResult, EngineError>> {
         Box::pin(async move {
-            let r = self.run_call(call).await;
+            let r = match self.ensure_tab().await {
+                Ok(()) => self.run_call(call).await,
+                Err(e) => Err(e),
+            };
             self.publish_view();
             r
+        })
+    }
+
+    fn control(
+        &mut self,
+        input: ControlInput,
+        secrets: Arc<Mutex<Redactor>>,
+    ) -> BoxFut<'_, Result<(), EngineError>> {
+        Box::pin(async move {
+            let r = self.control_input(input, secrets).await;
+            self.publish_view();
+            r
+        })
+    }
+
+    fn carry_out(&mut self) -> BoxFut<'_, Result<CarriedState, EngineError>> {
+        Box::pin(self.carry())
+    }
+
+    fn carry_in(&mut self, cookies: Vec<Value>) -> BoxFut<'_, Result<(), EngineError>> {
+        Box::pin(async move {
+            self.hooks
+                .conn
+                .call_with_timeout(
+                    "Storage.setCookies",
+                    json!({ "cookies": cookies, "browserContextId": self.context }),
+                    None,
+                    CALL_TIMEOUT,
+                )
+                .await
+                .map(drop)
+                .map_err(|e| cdp_err(&e))
         })
     }
 
@@ -2213,5 +2490,38 @@ impl ViewCore {
                 css_h: VIEWPORT.1,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod carry_tests {
+    use super::*;
+
+    #[test]
+    fn a_cookie_record_becomes_a_set_cookie_parameter() {
+        let c = json!({
+            "name": "sid", "value": "v", "domain": ".bank.example", "path": "/",
+            "expires": 1_900_000_000.5, "size": 4, "httpOnly": true, "secure": true,
+            "session": false, "sameSite": "Lax", "priority": "Medium",
+            "sourceScheme": "Secure", "sourcePort": 443,
+        });
+        let p = cookie_param(&c).unwrap();
+        assert_eq!(p["expires"], 1_900_000_000.5);
+        assert_eq!(p["httpOnly"], true);
+        assert!(p.get("size").is_none() && p.get("session").is_none());
+        // A session cookie stays one.
+        let mut s = c.clone();
+        s["session"] = json!(true);
+        s["expires"] = json!(-1);
+        assert!(cookie_param(&s).unwrap().get("expires").is_none());
+        // A record without a name, value or domain is dropped.
+        assert!(cookie_param(&json!({ "name": "a", "value": "b" })).is_none());
+        // Never in a log: the carried state shows a count only.
+        let st = CarriedState {
+            cookies: vec![p],
+            url: Some("https://bank.example/".into()),
+        };
+        let d = format!("{st:?}");
+        assert!(!d.contains("sid") && !d.contains("bank.example"), "{d}");
     }
 }

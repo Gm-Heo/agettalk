@@ -27,6 +27,19 @@
 //! * The screencast runs only while at least one view is open on the context
 //!   ([`PageView::set_streaming`]).
 //!
+//! **Remote control** (`browser.control.v1`, owner decision 2026-12-17: whoever may view may
+//! control, no extra permission): the device with a view open may take control of the context
+//! it shows (`control_begin`; one device per context). While it controls, the context's state is
+//! `human` and every agent call on it is refused with `browser.human_driving` (the manager looks
+//! at [`LiveHub::controlled`] once a call's turn in the queue comes, so calls queued before are
+//! refused too). Its inputs go through a bounded channel to the manager's worker, which runs them
+//! one at a time in the context's queue (never between an agent call's steps). Control ends on
+//! `browser.control.end`, the device's view ending for any reason (close, another view, its last
+//! WebSocket, rights, the switch, no ack), the context closing (emergency lock included), or
+//! [`ViewLimits::control_idle`] without input; the device gets `browser.control{active:false,
+//! reason}` (unless it asked), and the port audits start and end (ids only). The controlling
+//! view gets up to 5 frames a second.
+//!
 //! A leaf mutex: the port (rooms, outbox) and the pages are called outside it.
 
 use std::collections::{HashMap, HashSet};
@@ -35,14 +48,39 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
-use super::engine::{PageState, PageView, ViewAction, ViewFrame};
+use super::engine::{ControlInput, PageState, PageView, ViewAction, ViewFrame};
 use super::manager::Driver;
 
 /// Announced while the feature is in effect (needs `ai.activity.v1`).
 pub const VIEW_CAPABILITY: &str = "browser.view.v1";
+/// Remote control of a viewed context; announced with [`VIEW_CAPABILITY`].
+pub const CONTROL_CAPABILITY: &str = "browser.control.v1";
 pub const STATE_EVENT: &str = "browser.state";
 pub const FRAME_EVENT: &str = "browser.frame";
+/// `browser.control{v, roomId, agentId, active, reason?, error?}`: only to the controlling device.
+pub const CONTROL_EVENT: &str = "browser.control";
+/// Inputs waiting for the page at most (more are refused `rate.limited`).
+const CONTROL_QUEUE: usize = 32;
+/// Inputs taken per device per second.
+const INPUTS_PER_SEC: u32 = 20;
+/// The controlling view's frame rate.
+const CONTROL_FPS: u32 = 5;
+
+/// Why control ended (`browser.control.reason`), fixed words.
+pub mod end_reason {
+    /// The phone asked (`browser.control.end`).
+    pub const ENDED: &str = "ended";
+    /// No input for [`super::ViewLimits::control_idle`].
+    pub const IDLE: &str = "idle";
+    /// The device's view ended (closed, another view, its connection, its rights, no ack).
+    pub const VIEW: &str = "view";
+    /// The feature was turned off or the emergency lock is on.
+    pub const OFF: &str = "off";
+    /// The browser context closed (idle, revocation, emergency lock, `browser_close`).
+    pub const CLOSED: &str = "closed";
+}
 /// One WebSocket frame at most (PROTOCOL §9).
 pub const MAX_FRAME_BYTES: usize = bridge_protocol::limits::MAX_FRAME_BYTES;
 /// A frame's JPEG at most: its Base64 and the rest of the event fit in [`MAX_FRAME_BYTES`].
@@ -74,6 +112,8 @@ pub struct ViewLimits {
     /// An open view gets its `browser.state` again at least this often (the phone's watchdog
     /// tells a static page from a lost link).
     pub keepalive: Duration,
+    /// Remote control ends after this long without input.
+    pub control_idle: Duration,
 }
 
 impl Default for ViewLimits {
@@ -85,6 +125,7 @@ impl Default for ViewLimits {
             tick: Duration::from_millis(100),
             agent_linger: Duration::from_secs(2),
             keepalive: Duration::from_secs(5),
+            control_idle: Duration::from_secs(3 * 60),
         }
     }
 }
@@ -110,6 +151,55 @@ pub trait ViewPort: Send + Sync {
     fn send(&self, device: &str, kind: &'static str, group: &str, payload: Value) -> bool;
     /// `device` has a WebSocket open now.
     fn online(&self, device: &str) -> bool;
+    /// Remote control of (group, agent)'s context started or ended (`reason`: an
+    /// [`end_reason`] word, or `start`), for the audit (ids only, never an input).
+    fn control_changed(
+        &self,
+        _device: &str,
+        _group: &str,
+        _agent: &str,
+        _started: bool,
+        _reason: &str,
+    ) {
+    }
+}
+
+/// A started remote control: the context's id in the hub, its number, and the inputs for the
+/// manager's worker.
+pub struct ControlGrant {
+    pub lane: String,
+    pub session: String,
+    pub id: u64,
+    pub inputs: mpsc::Receiver<ControlInput>,
+}
+
+/// What `control_begin` did.
+pub enum ControlBegin {
+    New(ControlGrant),
+    /// The device controls that context already.
+    Already,
+}
+
+/// One context's remote control.
+struct Ctl {
+    device: String,
+    group: String,
+    agent: String,
+    id: u64,
+    last_input: Instant,
+    inputs: (Instant, u32),
+    tx: mpsc::Sender<ControlInput>,
+}
+
+/// A control the hub ended, told after its lock: (device, group, agent, the lane's pairs,
+/// whether the device is told).
+struct Ended {
+    device: String,
+    group: String,
+    agent: String,
+    pairs: Vec<(String, String)>,
+    tell: bool,
+    reason: &'static str,
 }
 
 /// A context's id as the manager gives it: `(chat room, n)` for a room's shared context,
@@ -183,9 +273,46 @@ struct HubSt {
     next_order: u64,
     next_act: u64,
     ticking: bool,
+    /// Remote control per context (one device each).
+    controls: HashMap<Key, Ctl>,
+    next_control: u64,
 }
 
 impl HubSt {
+    /// Take out the controls `pred` picks (the caller tells them, outside the lock).
+    fn take_controls(
+        &mut self,
+        tell: bool,
+        reason: &'static str,
+        pred: impl Fn(&Key, &Ctl) -> bool,
+    ) -> Vec<Ended> {
+        let keys: Vec<Key> = self
+            .controls
+            .iter()
+            .filter(|(k, c)| pred(k, c))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| {
+                let c = self.controls.remove(&k)?;
+                let pairs = self.lanes.get(&k).map(LaneSt::pairs).unwrap_or_default();
+                Some(Ended {
+                    device: c.device,
+                    group: c.group,
+                    agent: c.agent,
+                    pairs,
+                    tell,
+                    reason,
+                })
+            })
+            .collect()
+    }
+
+    /// The controls of `device` (its view ended).
+    fn take_controls_of(&mut self, device: &str, reason: &'static str) -> Vec<Ended> {
+        self.take_controls(true, reason, |_, c| c.device == device)
+    }
+
     /// The context a view of (group, agent) shows: the newest the agent used in the room (the
     /// room's one shared context).
     fn lane_for(&self, group: &str, agent: &str) -> Option<&Key> {
@@ -341,10 +468,15 @@ impl LiveHub {
     /// The context closed (its page goes with it): `off` for each of its agents unless another
     /// context of the agent remains.
     pub fn context_closed(&self, lane: &str, session: &str) {
-        let gone = self
-            .lock()
-            .lanes
-            .remove(&(lane.to_owned(), session.to_owned()));
+        let key = (lane.to_owned(), session.to_owned());
+        let (gone, ended) = {
+            let mut s = self.lock();
+            let mut ended = s.take_controls(true, end_reason::CLOSED, |k, _| *k == key);
+            // Its states are sent below (off).
+            ended.iter_mut().for_each(|e| e.pairs.clear());
+            (s.lanes.remove(&key), ended)
+        };
+        self.tell_ended(ended);
         let pairs = gone.map(|l| l.pairs()).unwrap_or_default();
         if pairs.is_empty() {
             return;
@@ -357,11 +489,14 @@ impl LiveHub {
 
     /// Every context closed (the emergency lock, the Bridge's exit).
     pub fn all_closed(&self) {
-        let gone: Vec<LaneSt> = {
+        let (gone, ended): (Vec<LaneSt>, Vec<Ended>) = {
             let mut s = self.lock();
             s.last_state.clear();
-            s.lanes.drain().map(|(_, l)| l).collect()
+            let mut ended = s.take_controls(true, end_reason::CLOSED, |_, _| true);
+            ended.iter_mut().for_each(|e| e.pairs.clear());
+            (s.lanes.drain().map(|(_, l)| l).collect(), ended)
         };
+        self.tell_ended(ended);
         let pairs: HashSet<(String, String)> = gone
             .into_iter()
             .flat_map(|l| l.pairs())
@@ -494,7 +629,10 @@ impl LiveHub {
     /// the feature): `device`'s one view from now on (an earlier one of the device ends). The
     /// answer is the current `browser.state`; the last frame follows at once if there is one.
     /// `None`: too many views.
+    /// A remote control of the device ends (a new view starts as view only).
     pub fn open(&self, device: &str, group: &str, agent: &str) -> Option<Value> {
+        let ended = self.lock().take_controls_of(device, end_reason::VIEW);
+        self.tell_ended(ended);
         let state = {
             let mut s = self.lock();
             if !s.views.contains_key(device) && s.views.len() >= MAX_VIEWS {
@@ -533,16 +671,20 @@ impl LiveHub {
     /// `browser.view.close{roomId, agentId}`: the device's view of that agent ends. The answer
     /// is the current `browser.state`.
     pub fn close(&self, device: &str, group: &str, agent: &str) -> Value {
-        let state = {
+        let ended = {
             let mut s = self.lock();
             if s.views
                 .get(device)
                 .is_some_and(|v| v.group == group && v.agent == agent)
             {
                 s.views.remove(device);
+                s.take_controls_of(device, end_reason::VIEW)
+            } else {
+                Vec::new()
             }
-            state_payload(&s, group, agent, Instant::now())
         };
+        self.tell_ended(ended);
+        let state = state_payload(&self.lock(), group, agent, Instant::now());
         self.sync_streaming();
         state
     }
@@ -580,13 +722,211 @@ impl LiveHub {
 
     /// The device's last WebSocket closed: its view ends, unless the device is back already
     /// (this runs on a task; a view opened on its new WebSocket stays).
+    /// Its remote control ends either way (a phone drops it with its connection; it is never
+    /// carried to a new WebSocket).
     pub fn device_gone(&self, device: &str) {
+        let ended = self.lock().take_controls_of(device, end_reason::VIEW);
+        self.tell_ended(ended);
         if self.port.get().is_some_and(|p| p.online(device)) {
             return;
         }
         let had = self.lock().views.remove(device).is_some();
         if had {
             self.sync_streaming();
+        }
+    }
+
+    // ------------------------------------------------------------------ remote control
+
+    /// `browser.control.start{roomId, agentId}` (the caller checked the view rights, the feature
+    /// and the lock): `device` takes control of the context its open view of (group, agent)
+    /// shows. Refusals: `browser.not_viewing` (no such view open), `browser.no_page` (no context
+    /// yet), `browser.control_busy` (another device controls it).
+    pub fn control_begin(
+        &self,
+        device: &str,
+        group: &str,
+        agent: &str,
+    ) -> Result<ControlBegin, &'static str> {
+        if !self.enabled() {
+            return Err("feature.disabled");
+        }
+        let (grant, pairs) = {
+            let mut s = self.lock();
+            if !s
+                .views
+                .get(device)
+                .is_some_and(|v| v.group == group && v.agent == agent)
+            {
+                return Err("browser.not_viewing");
+            }
+            let Some(key) = s.lane_for(group, agent).cloned() else {
+                return Err("browser.no_page");
+            };
+            let now = Instant::now();
+            if let Some(c) = s.controls.get_mut(&key) {
+                if c.device != device {
+                    return Err("browser.control_busy");
+                }
+                c.last_input = now;
+                return Ok(ControlBegin::Already);
+            }
+            s.next_control += 1;
+            let id = s.next_control;
+            let (tx, rx) = mpsc::channel(CONTROL_QUEUE);
+            s.controls.insert(
+                key.clone(),
+                Ctl {
+                    device: device.to_owned(),
+                    group: group.to_owned(),
+                    agent: agent.to_owned(),
+                    id,
+                    last_input: now,
+                    inputs: (now, 0),
+                    tx,
+                },
+            );
+            self.ensure_ticker(&mut s);
+            let pairs = s.lanes.get(&key).map(LaneSt::pairs).unwrap_or_default();
+            (
+                ControlGrant {
+                    lane: key.0,
+                    session: key.1,
+                    id,
+                    inputs: rx,
+                },
+                pairs,
+            )
+        };
+        if let Some(p) = self.port.get() {
+            p.control_changed(device, group, agent, true, "start");
+        }
+        for (g, a) in pairs {
+            self.publish(&g, &a);
+        }
+        Ok(ControlBegin::New(grant))
+    }
+
+    /// `browser.control.end{roomId, agentId}`: the device's control of the context its view
+    /// of (group, agent) shows ends (nothing if it has none). The device is not told again: the
+    /// answer is [`control_payload`] `active:false`.
+    pub fn control_end(&self, device: &str, group: &str, agent: &str) -> Value {
+        let ended = {
+            let mut s = self.lock();
+            let key = s.lane_for(group, agent).cloned();
+            s.take_controls(false, end_reason::ENDED, |k, c| {
+                c.device == device && Some(k) == key.as_ref()
+            })
+        };
+        self.tell_ended(ended);
+        control_payload(group, agent, false, Some(end_reason::ENDED), None)
+    }
+
+    /// `browser.control.input{…}`: one input of the controlling device, queued for the page.
+    /// Refusals: `browser.not_controlling`, `rate.limited` (more than 20 a second or 32
+    /// waiting). Never logged.
+    pub fn control_input(
+        &self,
+        device: &str,
+        group: &str,
+        agent: &str,
+        input: ControlInput,
+    ) -> Result<(), &'static str> {
+        let now = Instant::now();
+        let mut s = self.lock();
+        if !s
+            .views
+            .get(device)
+            .is_some_and(|v| v.group == group && v.agent == agent)
+        {
+            return Err("browser.not_controlling");
+        }
+        let Some(key) = s.lane_for(group, agent).cloned() else {
+            return Err("browser.not_controlling");
+        };
+        // An agent call that began before control is still running: refused now (the phone keeps
+        // the typed text), never run later on a page that changed meanwhile.
+        if s.lanes.get(&key).is_some_and(|l| l.driver == Driver::Agent)
+            && s.controls.get(&key).is_some_and(|c| c.device == device)
+        {
+            return Err("browser.agent_busy");
+        }
+        let Some(c) = s.controls.get_mut(&key).filter(|c| c.device == device) else {
+            return Err("browser.not_controlling");
+        };
+        if now.saturating_duration_since(c.inputs.0) >= Duration::from_secs(1) {
+            c.inputs = (now, 0);
+        }
+        if c.inputs.1 >= INPUTS_PER_SEC {
+            return Err("rate.limited");
+        }
+        match c.tx.try_send(input) {
+            Ok(()) => {
+                c.inputs.1 += 1;
+                c.last_input = now;
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => Err("rate.limited"),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("browser.not_controlling"),
+        }
+    }
+
+    /// The context is under the owner's remote control now (agent calls are refused).
+    pub fn controlled(&self, lane: &str, session: &str) -> bool {
+        self.lock()
+            .controls
+            .contains_key(&(lane.to_owned(), session.to_owned()))
+    }
+
+    /// Control number `id` of the context still runs (the worker looks before each input).
+    pub fn control_live(&self, lane: &str, session: &str, id: u64) -> bool {
+        self.lock()
+            .controls
+            .get(&(lane.to_owned(), session.to_owned()))
+            .is_some_and(|c| c.id == id)
+    }
+
+    /// Control number `id` ends now (its worker found the context gone).
+    pub fn control_lost(&self, lane: &str, session: &str, id: u64) {
+        let key = (lane.to_owned(), session.to_owned());
+        let ended = self
+            .lock()
+            .take_controls(true, end_reason::CLOSED, |k, c| *k == key && c.id == id);
+        self.tell_ended(ended);
+    }
+
+    /// An input of control `id` could not be done (`code`, a fixed word): the controlling device
+    /// is told; control goes on.
+    pub fn control_error(&self, lane: &str, session: &str, id: u64, code: &'static str) {
+        let to = self
+            .lock()
+            .controls
+            .get(&(lane.to_owned(), session.to_owned()))
+            .filter(|c| c.id == id)
+            .map(|c| (c.device.clone(), c.group.clone(), c.agent.clone()));
+        if let (Some((d, g, a)), Some(p)) = (to, self.port.get()) {
+            p.send(&d, CONTROL_EVENT, &g, control_payload(&g, &a, true, None, Some(code)));
+        }
+    }
+
+    /// Tell ended controls: the device (unless it asked), the audit, and the states.
+    fn tell_ended(&self, ended: Vec<Ended>) {
+        let port = self.port.get().cloned();
+        for e in ended {
+            if let Some(p) = &port {
+                if e.tell {
+                    p.send(
+                        &e.device,
+                        CONTROL_EVENT,
+                        &e.group,
+                        control_payload(&e.group, &e.agent, false, Some(e.reason), None),
+                    );
+                }
+                p.control_changed(&e.device, &e.group, &e.agent, false, e.reason);
+            }
+            for (g, a) in e.pairs {
+                self.publish(&g, &a);
+            }
         }
     }
 
@@ -695,12 +1035,22 @@ impl LiveHub {
         }
         let limits = self.limits();
         let gap = Duration::from_millis(1000 / u64::from(limits.fps.clamp(2, 5)));
+        // The controlling view: as many frames as the screencast gives, up to 5 a second.
+        let control_gap = Duration::from_millis(1000 / u64::from(CONTROL_FPS)).min(gap);
         let todo: Vec<Send1> = {
             let mut s = self.lock();
             let mut picks: Vec<(String, Arc<Frame>, Option<Arc<Act>>)> = Vec::new();
             for (d, v) in &s.views {
-                let Some(l) = s.lane_for(&v.group, &v.agent).and_then(|k| s.lanes.get(k)) else {
+                let Some(key) = s.lane_for(&v.group, &v.agent) else {
                     continue;
+                };
+                let Some(l) = s.lanes.get(key) else {
+                    continue;
+                };
+                let gap = if s.controls.get(key).is_some_and(|c| c.device == *d) {
+                    control_gap
+                } else {
+                    gap
                 };
                 let Some(f) = l.frame.clone() else {
                     continue;
@@ -742,6 +1092,7 @@ impl LiveHub {
                 .collect()
         };
         let mut ended = Vec::new();
+        let mut lost = Vec::new();
         for x in todo {
             if !port.may_view(&x.device, &x.group) {
                 let mut s = self.lock();
@@ -751,6 +1102,7 @@ impl LiveHub {
                 {
                     s.views.remove(&x.device);
                     ended.push((x.device.clone(), x.group.clone(), x.agent.clone()));
+                    lost.extend(s.take_controls_of(&x.device, end_reason::VIEW));
                 }
                 continue;
             }
@@ -768,6 +1120,7 @@ impl LiveHub {
                 }
             }
         }
+        self.tell_ended(lost);
         if !ended.is_empty() {
             self.sync_streaming();
             self.send_off(&port, ended);
@@ -804,9 +1157,9 @@ impl LiveHub {
                 .collect(),
             _ => HashSet::new(),
         };
-        let (pairs, keep, ended, alive) = {
+        let (pairs, keep, ended, alive, lost) = {
             let mut s = self.lock();
-            let mut ended = Vec::new();
+            let mut ended: Vec<(String, String, String)> = Vec::new();
             let mut alive = Vec::new();
             if !enabled {
                 s.last_state.clear();
@@ -824,6 +1177,26 @@ impl LiveHub {
                 }
                 stay
             });
+            // Remote control goes with its view, the switch and its idle time; a control whose
+            // device has no view of it any more ends too.
+            let reason = if enabled { end_reason::VIEW } else { end_reason::OFF };
+            let gone: HashSet<String> = ended.iter().map(|(d, _, _)| d.clone()).collect();
+            let mut lost = s.take_controls(true, reason, |_, c| gone.contains(&c.device));
+            let views = &s.views;
+            let orphan: HashSet<String> = s
+                .controls
+                .values()
+                .filter(|c| {
+                    !views
+                        .get(&c.device)
+                        .is_some_and(|v| v.group == c.group && v.agent == c.agent)
+                })
+                .map(|c| c.device.clone())
+                .collect();
+            lost.extend(s.take_controls(true, end_reason::VIEW, |_, c| orphan.contains(&c.device)));
+            lost.extend(s.take_controls(true, end_reason::IDLE, |_, c| {
+                now.saturating_duration_since(c.last_input) >= limits.control_idle
+            }));
             let alive: Vec<(String, String, Value)> = alive
                 .into_iter()
                 .map(|(d, g, a)| {
@@ -842,8 +1215,9 @@ impl LiveHub {
             if !keep {
                 s.ticking = false;
             }
-            (pairs, keep, ended, alive)
+            (pairs, keep, ended, alive, lost)
         };
+        self.tell_ended(lost);
         if let Some(p) = &port {
             // Rights were read just above (a view still here passed them).
             for (d, g, payload) in alive {
@@ -933,7 +1307,9 @@ fn off_payload(group: &str, agent: &str) -> Value {
 
 /// The `browser.state` of (group, agent) as the hub has it now.
 fn state_payload(s: &HubSt, group: &str, agent: &str, now: Instant) -> Value {
-    let lane = s.lane_for(group, agent).and_then(|k| s.lanes.get(k));
+    let key = s.lane_for(group, agent);
+    let lane = key.and_then(|k| s.lanes.get(k));
+    let controlled = key.is_some_and(|k| s.controls.contains_key(k));
     let mut p = json!({
         "v": bridge_rooms::wire::EVENT_VERSION,
         "roomId": group,
@@ -944,7 +1320,7 @@ fn state_payload(s: &HubSt, group: &str, agent: &str, now: Instant) -> Value {
     let Some(l) = lane else {
         return p;
     };
-    let state = if l.driver == Driver::Human {
+    let state = if l.driver == Driver::Human || controlled {
         "human"
     } else if l.page.loading {
         "loading"
@@ -1008,6 +1384,29 @@ fn frame_payload(group: &str, agent: &str, f: &Frame, act: Option<&Act>) -> Valu
             ViewAction::Fill => v["kind"] = json!("fill"),
         }
         p["action"] = v;
+    }
+    p
+}
+
+/// `browser.control{v, roomId, agentId, active, reason?, error?}`.
+pub fn control_payload(
+    group: &str,
+    agent: &str,
+    active: bool,
+    reason: Option<&str>,
+    error: Option<&str>,
+) -> Value {
+    let mut p = json!({
+        "v": bridge_rooms::wire::EVENT_VERSION,
+        "roomId": group,
+        "agentId": agent,
+        "active": active,
+    });
+    if let Some(r) = reason {
+        p["reason"] = json!(r);
+    }
+    if let Some(e) = error {
+        p["error"] = json!(e);
     }
     p
 }

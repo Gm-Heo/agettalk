@@ -9,6 +9,10 @@
 //   `browser.state{v, roomId, agentId, state, origin?, title?, tabs}`(`activity.watch{browser:true}` 를 보낸
 //   기기와 보기를 연 기기), `browser.frame{v, roomId, agentId, frameId, w, h, jpeg, masked, action?}`(보기를
 //   연 기기에만). lane ID 는 오가지 않는다.
+// - 직접 조작(`browser.control.v1`): 보기를 연 기기가 "조작하기"를 누르면 `browser.control.start{roomId,
+//   agentId}` → `browser.control{active:true}`. 입력 `browser.control.input{…, kind: tap|scroll|text|key}`
+//   (답 없음, 좌표는 보이는 화면의 비율), 끝은 `browser.control.end` 또는 Bridge 의
+//   `browser.control{active:false, reason}`.
 // - 저장된 로그인(`browser.credential.v1`): Bridge → 휴대폰 `browser.credential.request`·`.update`·
 //   `.approvals`(비영속), 휴대폰 → Bridge `browser.credential.approve|reject|list|revoke`. 사용자 이름·
 //   비밀번호는 휴대폰에 오지 않는다.
@@ -47,6 +51,12 @@ abstract final class BrowserLimits {
 
   /// 열린 보기에 이만큼 아무것도 오지 않으면 "연결 끊김"(Bridge 는 5초마다 상태를 다시 보낸다).
   static const Duration viewSilence = Duration(seconds: 15);
+
+  /// 직접 조작의 글 한 번(Rust `MAX_CONTROL_TEXT_CHARS`).
+  static const int maxControlTextChars = 1000;
+
+  /// 직접 조작 입력 초당 상한(Rust `INPUTS_PER_SEC`). 휴대폰은 이보다 적게 보낸다.
+  static const int controlInputsPerSecond = 20;
 }
 
 /// `browser.state.state`.
@@ -276,6 +286,60 @@ class TalkBrowserFrame extends TalkBrowserPayload {
 
   @override
   String toString() => 'TalkBrowserFrame($agentId, $frameId, ${width}x$height)';
+}
+
+/// `browser.control.reason`·`.error`: 고정된 낱말·오류 코드.
+final RegExp _browserControlWord = RegExp(r'^[a-z][a-z0-9_.]{0,63}$');
+
+/// `browser.control` (§13.10, 비영속, 조작하는 기기에만): 직접 조작의 시작(`browser.control.start` 의 답,
+/// [active] true)·끝([active] false, [reason]: `ended`·`idle`·`view`·`off`·`closed`)·입력 하나를 하지
+/// 못함([active] true, [error] 코드).
+class TalkBrowserControl extends TalkBrowserPayload {
+  const TalkBrowserControl({
+    required this.roomId,
+    required this.agentId,
+    required this.active,
+    this.reason,
+    this.error,
+  });
+
+  @override
+  final String roomId;
+  final String agentId;
+  final bool active;
+  final String? reason;
+  final String? error;
+
+  static TalkBrowserControl fromPayload(Map<String, Object?> p) {
+    final r = _reader(p, 'browser.control', const {
+      'roomId',
+      'agentId',
+      'active',
+      'reason',
+      'error',
+    });
+    String? word(String k) => r.has(k) ? r.matching(k, _browserControlWord, 'a fixed word') : null;
+    return TalkBrowserControl(
+      roomId: r.protocolId('roomId'),
+      agentId: r.protocolId('agentId'),
+      active: r.boolean('active'),
+      reason: word('reason'),
+      error: word('error'),
+    );
+  }
+
+  @override
+  String toString() => 'TalkBrowserControl($agentId, $active)';
+}
+
+/// 직접 조작에서 누를 수 있는 키(글자 키·복사·붙여넣기 없음).
+enum BrowserControlKey {
+  enter('Enter'),
+  backspace('Backspace'),
+  tab('Tab');
+
+  const BrowserControlKey(this.wire);
+  final String wire;
 }
 
 /// JPEG 의 시작(SOI + 마커)과 끝(EOI). 디코드 전에 본다.
@@ -541,6 +605,7 @@ class TalkBrowserApprovals extends TalkBrowserPayload {
 TalkBrowserPayload? _decodeBrowserFrame(String type, Map<String, Object?> p) => switch (type) {
   MessageTypes.browserState => TalkBrowserState.fromPayload(p),
   MessageTypes.browserFrame => TalkBrowserFrame.fromPayload(p),
+  MessageTypes.browserControl => TalkBrowserControl.fromPayload(p),
   MessageTypes.browserCredentialRequest => TalkBrowserCredRequest.fromPayload(p),
   MessageTypes.browserCredentialUpdate => TalkBrowserCredUpdate.fromPayload(p),
   MessageTypes.browserCredentialApprovals => TalkBrowserApprovals.fromPayload(p),
@@ -582,6 +647,67 @@ abstract final class BrowserCommands {
       payload: {'roomId': roomId, 'agentId': agentId, 'frameId': frameId},
     );
   }
+
+  /// 보고 있는 브라우저를 직접 조작하기 시작한다(이 기기의 열린 보기여야 한다). 답은 `browser.control`.
+  static Envelope controlStart(String roomId, String agentId) =>
+      _ref(MessageTypes.browserControlStart, roomId, agentId);
+
+  /// 직접 조작을 끝낸다. 답은 `browser.control{active:false}`.
+  static Envelope controlEnd(String roomId, String agentId) =>
+      _ref(MessageTypes.browserControlEnd, roomId, agentId);
+
+  static Envelope _input(String roomId, String agentId, Map<String, Object> fields) {
+    _id('roomId', roomId);
+    _id('agentId', agentId);
+    return Envelope.command(
+      type: MessageTypes.browserControlInput,
+      payload: {'roomId': roomId, 'agentId': agentId, ...fields},
+    );
+  }
+
+  static double _frac(double v, String what) {
+    if (!v.isFinite || v < 0 || v > 1) throw ArgumentError.value(v, what);
+    return v;
+  }
+
+  static double _delta(double v, String what) {
+    if (!v.isFinite || v < -5 || v > 5) throw ArgumentError.value(v, what);
+    return v;
+  }
+
+  /// 누르기: 보이는 화면에서의 비율(0..1). 답 없음.
+  static Envelope controlTap(String roomId, String agentId, double x, double y) =>
+      _input(roomId, agentId, {'kind': 'tap', 'x': _frac(x, 'x'), 'y': _frac(y, 'y')});
+
+  /// 스크롤: (x, y) 에서 화면 비율만큼(양수: 아래·오른쪽으로). 답 없음.
+  static Envelope controlScroll(
+    String roomId,
+    String agentId,
+    double x,
+    double y,
+    double dx,
+    double dy,
+  ) => _input(roomId, agentId, {
+    'kind': 'scroll',
+    'x': _frac(x, 'x'),
+    'y': _frac(y, 'y'),
+    'dx': _delta(dx, 'dx'),
+    'dy': _delta(dy, 'dy'),
+  });
+
+  /// 글 넣기(1~[BrowserLimits.maxControlTextChars]자, 제어 문자 없음). 비밀번호일 수 있다: 기록하지 않는다.
+  static Envelope controlText(String roomId, String agentId, String text) {
+    final n = text.runes.length;
+    if (n == 0 || n > BrowserLimits.maxControlTextChars || text.runes.any(_isControl)) {
+      throw ArgumentError('text must be 1..${BrowserLimits.maxControlTextChars} clean characters');
+    }
+    return _input(roomId, agentId, {'kind': 'text', 'text': text});
+  }
+
+  static bool _isControl(int c) => c < 0x20 || (c >= 0x7f && c <= 0x9f);
+
+  static Envelope controlKey(String roomId, String agentId, BrowserControlKey key) =>
+      _input(roomId, agentId, {'kind': 'key', 'key': key.wire});
 
   /// 저장된 로그인 요청을 [scope] 로 승인한다. 답은 `browser.credential` challenge.
   static Envelope credentialApprove(String roomId, String requestId, BrowserRememberScope scope) {

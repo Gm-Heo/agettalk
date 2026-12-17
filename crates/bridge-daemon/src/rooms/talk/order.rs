@@ -197,6 +197,51 @@ impl<T> FolderOrder<T> {
         }
     }
 
+    /// The first delivery to `lane` that `pred` takes and that waits in a folder, with that
+    /// folder's holder (`None`: nobody holds it, a moment between a release and the next).
+    pub(crate) fn find_waiting(
+        &self,
+        lane: &str,
+        pred: impl Fn(&Waiting<T>) -> bool,
+    ) -> Option<(&Waiting<T>, Option<&str>)> {
+        self.folders.values().find_map(|f| {
+            f.waiting
+                .iter()
+                .find(|w| w.lane == lane && pred(w))
+                .map(|w| (w, f.holder.as_ref().map(|h| h.lane.as_str())))
+        })
+    }
+
+    /// The owner's "바로 전달" (`participant.next{groupMessageId}`, 2026-12-17): the first
+    /// delivery to `lane` that `pred` takes leaves its folder's queue to go now, the others keep
+    /// their places. To the folder's holder itself it joins the open turn ([`Waiting::joined`]:
+    /// that turn still holds the folder until the lane settles); otherwise `lane` holds the
+    /// folder from now on (the caller ended the earlier holder's turn first) and what else
+    /// waits there waits for it. Never handed back twice: a later release cannot find it.
+    pub(crate) fn take_now(
+        &mut self,
+        lane: &str,
+        pred: impl Fn(&Waiting<T>) -> bool,
+        now: Instant,
+    ) -> Option<Waiting<T>> {
+        let f = self
+            .folders
+            .values_mut()
+            .find(|f| f.waiting.iter().any(|w| w.lane == lane && pred(w)))?;
+        let i = f.waiting.iter().position(|w| w.lane == lane && pred(w))?;
+        let mut w = f.waiting.remove(i)?;
+        if f.holder.as_ref().is_some_and(|h| h.lane == lane) {
+            w.joined = true;
+        } else {
+            f.holder = Some(Hold {
+                lane: lane.to_owned(),
+                since: now,
+            });
+            w.joined = false;
+        }
+        Some(w)
+    }
+
     /// Holders older than [`SAME_FOLDER_WAIT`] let go, except those `timed(lane)` says are
     /// timed by their lane's own estimate (a turn that runs until it settles, `no_reply`,
     /// the owner or its lane's end; no time limit since 2026-12-14). What is handed back, with

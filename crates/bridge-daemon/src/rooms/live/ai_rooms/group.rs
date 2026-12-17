@@ -47,13 +47,14 @@ use crate::rooms::talk::relay::{self, Transcript};
 use crate::rooms::talk::state::{LaneTrack, Tick, hint};
 use crate::rooms::talk::{
     AgentIcon, AgentMeta, AgentRef, FOLDER_MISSING, GroupCreate, GroupFail, GroupInvite, IconLimit,
-    MAX_EXCERPT_BYTES, MAX_RUNNING_LANES, ParticipantLane, ParticipantLimited, ProjectsList,
+    MAX_EXCERPT_BYTES, MAX_RUNNING_LANES, ParticipantLane, ParticipantLimited, ParticipantNext,
+    ProjectsList,
     StoreFail, TalkStore, excerpt, manual_limited, parse_until, project_of, project_ok, route_kind,
     until_ok,
 };
 use crate::rooms::{ChangeDone, ChangeError, ChangeOutcome, ChangeRequest};
 
-pub(super) use crate::rooms::talk::GROUP_CAPABILITY;
+pub(super) use crate::rooms::talk::{GROUP_CAPABILITY, SEND_NOW_CAPABILITY};
 
 mod activity;
 mod orch_wire;
@@ -260,6 +261,15 @@ struct GroupSt {
     ready: Vec<Waiting<Delivery>>,
     /// `talk.exchange` events to send once the mutex is let go: (chat room, payload).
     notes: Vec<(String, Value)>,
+    /// Lane → "바로 전달" writes taken out of the folder queue and not yet `sent`/`failed`
+    /// (counted under the same lock as the take): the lane's turn neither ends nor lets its
+    /// folder go meanwhile ([`Self::may_settle`]).
+    injecting: HashMap<String, u32>,
+    /// Lanes whose settle was put off by [`Self::injecting`]: done once the write failed.
+    deferred: std::collections::HashSet<String>,
+    /// **Tests only**: run once between a "바로 전달" take and its write.
+    #[cfg(test)]
+    send_now_hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl GroupSt {
@@ -269,6 +279,37 @@ impl GroupSt {
         self.transcripts
             .entry(group.to_owned())
             .or_insert_with(|| Transcript::new(false, 0))
+    }
+
+    /// Whether `lane`'s turn may end (and its folder go) now: not while a "바로 전달" write to
+    /// it is on its way ([`Self::injecting`]); that settle is put off ([`Self::deferred`]).
+    fn may_settle(&mut self, lane: &str) -> bool {
+        if self.injecting.contains_key(lane) {
+            self.deferred.insert(lane.to_owned());
+            return false;
+        }
+        true
+    }
+
+    /// One "바로 전달" write to `lane` was written (`written`) or will not be (or may not have
+    /// been: `delivery_unknown`). Whether a settle
+    /// put off meanwhile must happen now (the write failed: nothing more will settle the lane).
+    fn injected(&mut self, lane: &str, written: bool) -> bool {
+        if let Some(n) = self.injecting.get_mut(lane) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.injecting.remove(lane);
+            }
+        }
+        // A write that is in answers for itself (its own turn end settles the lane): a settle
+        // put off before it is dropped, also while other writes are still on their way.
+        if written {
+            self.deferred.remove(lane);
+        }
+        if self.injecting.contains_key(lane) {
+            return false;
+        }
+        self.deferred.remove(lane)
     }
 
     /// The relay step `lane` answers ends (`done`, or `skipped` with a reason): its
@@ -391,6 +432,9 @@ struct LaneMsg {
     /// The agent that caused the step it carries ([`Delivery::by`]): its `message.delivery`
     /// says so, so the phone never takes it for the owner's step of that agent.
     by: Option<String>,
+    /// A "바로 전달" write ([`AiLive::participant_send_now`]): counted in
+    /// `GroupSt::injecting` until its `sent`/`failed`.
+    inject: bool,
 }
 
 /// See `GroupSt::turn_origins`. The text is kept whole (it is the schedule card's
@@ -541,6 +585,16 @@ fn reason_of(e: &AiError) -> GroupFail {
         AiError::TooLarge => GroupFail::TooLarge,
         AiError::Invalid => GroupFail::Invalid,
         _ => GroupFail::NotRunning,
+    }
+}
+
+/// The error code of a "바로 전달" that a delivery check refuses now (the message keeps waiting).
+fn send_now_code(why: GroupFail) -> &'static str {
+    match why {
+        GroupFail::EmergencyLocked => AiError::EmergencyLocked.code(),
+        GroupFail::HistoryUnavailable => "history.unavailable",
+        GroupFail::Revoked | GroupFail::Perm => RoomError::PermDenied.code(),
+        _ => AiError::IllegalState.code(),
     }
 }
 
@@ -702,6 +756,24 @@ impl AiLive {
     #[cfg(test)]
     pub(crate) fn group_observe_for_test(&self, live: &Arc<Live>, ev: &AiEvent) {
         self.group_observe(live, ev);
+    }
+
+    /// **Tests only**: `hook` runs once between the next "바로 전달" take and its write.
+    #[cfg(test)]
+    pub(crate) fn group_send_now_hook_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        self.group.st().send_now_hook = Some(Box::new(hook));
+    }
+
+    /// **Tests only**: count one more "바로 전달" write on its way to `lane`.
+    #[cfg(test)]
+    pub(crate) fn group_injecting_for_test(&self, lane: &str) {
+        *self.group.st().injecting.entry(lane.to_owned()).or_default() += 1;
+    }
+
+    /// **Tests only**: [`GroupSt::injected`].
+    #[cfg(test)]
+    pub(crate) fn group_injected_for_test(&self, lane: &str, written: bool) -> bool {
+        self.group.st().injected(lane, written)
     }
 
     /// **Tests only**: entries in the chat room `group`'s relay transcript.
@@ -1455,10 +1527,15 @@ impl AiLive {
                         let msg = st
                             .lane_msgs
                             .get_mut(message_id)
-                            .map(|m| (m.echo.take(), m.secret, m.record));
+                            .map(|m| (m.echo.take(), m.secret, m.record, std::mem::take(&mut m.inject)));
                         // What comes out after this write answers it: its class from now on
                         // (a write that is not a group delivery: nothing of it is readable).
                         let class = msg.as_ref().map_or(Record::Skip, |m| m.2);
+                        // A "바로 전달" write is in: the lane runs again (written below).
+                        if msg.as_ref().is_some_and(|m| m.3) {
+                            st.injected(&room, true);
+                        }
+                        let msg = msg.map(|(e, s, r, _)| (e, s, r));
                         st.sent_class.insert(room.clone(), class);
                         if let Some((echo, secret, _)) = msg {
                             let t = st
@@ -1474,26 +1551,38 @@ impl AiLive {
                         }
                     }
                     // Not written: nothing will come of it; its folder goes on (unless it only
-                    // joined the lane's open turn: that turn still holds the folder).
-                    crate::rooms::ai::DeliveryState::Failed(_) => {
+                    // joined the lane's open turn: that turn still holds the folder). A "바로
+                    // 전달" write of unknown fate counts as failed here: no `sent` follows it,
+                    // so its count must come down now.
+                    state @ (crate::rooms::ai::DeliveryState::Failed(_)
+                    | crate::rooms::ai::DeliveryState::DeliveryUnknown) => {
+                        let unknown =
+                            matches!(state, crate::rooms::ai::DeliveryState::DeliveryUnknown);
                         let owned = match st.lane_msgs.get_mut(message_id) {
-                            Some(m) => {
+                            Some(m) if !unknown || m.inject => {
                                 m.echo = None;
-                                Some(!m.joined)
+                                Some((!m.joined, std::mem::take(&mut m.inject)))
                             }
-                            None => None,
+                            _ => None,
                         };
-                        if let Some(owned) = owned {
-                            if owned {
-                                released = st.order.release(&room, now);
-                            }
-                            // The relay step it carried ends.
+                        if let Some((owned, inject)) = owned {
+                            // The relay step it carried ends first: never written, so the
+                            // put-off settle below must not report it done.
                             if st
                                 .on_turn
                                 .get(&room)
                                 .is_some_and(|t| t.lane_message == *message_id)
                             {
                                 steps.extend(st.finish_turn(&room, Some("failed")));
+                            }
+                            // A "바로 전달" write that failed: a settle put off meanwhile
+                            // happens now (the lane's earlier turn ended). Released once: a
+                            // second release would free a hold just handed out.
+                            if inject && st.injected(&room, false) {
+                                steps.extend(st.finish_turn(&room, None));
+                                released.extend(st.order.release(&room, now));
+                            } else if owned {
+                                released.extend(st.order.release(&room, now));
                             }
                         }
                     }
@@ -1549,9 +1638,12 @@ impl AiLive {
                             if t.turn_end(now, now_ms()) == Tick::Settled {
                                 emit = true;
                                 // The turn ends first: an answer back to an asker goes right
-                                // behind it (design §6.2), before the folder moves on.
-                                steps.extend(st.finish_turn(&room, None));
-                                released = st.order.release(&room, now);
+                                // behind it (design §6.2), before the folder moves on. Not
+                                // while a "바로 전달" write to it is on its way.
+                                if st.may_settle(&room) {
+                                    steps.extend(st.finish_turn(&room, None));
+                                    released.extend(st.order.release(&room, now));
+                                }
                             }
                         }
                     }
@@ -1597,6 +1689,8 @@ impl AiLive {
         let (failed, next, step) = {
             let mut st = self.group.st();
             st.tracks.remove(lane);
+            st.injecting.remove(lane);
+            st.deferred.remove(lane);
             st.turn_origins.remove(lane);
             st.sent_class.remove(lane);
             st.cards.retain(|_, (l, _)| l != lane);
@@ -1861,14 +1955,18 @@ impl AiLive {
             // Each turn ends before its folder moves on: an answer back to an asker goes right
             // behind it (design §6.2).
             for (l, end) in ends {
+                // Not while a "바로 전달" write to it is on its way (put off).
+                if !st.may_settle(&l) {
+                    continue;
+                }
                 steps.extend(st.finish_turn(&l, end));
                 released.extend(st.order.release(&l, now));
             }
             // The folder's own backstop, for a holder whose turn its estimate does not time.
-            let tracks = &st.tracks;
-            let gone = st
-                .order
-                .stale(now, |l| tracks.get(l).is_some_and(LaneTrack::holds_turn));
+            let (tracks, injecting) = (&st.tracks, &st.injecting);
+            let gone = st.order.stale(now, |l| {
+                injecting.contains_key(l) || tracks.get(l).is_some_and(LaneTrack::holds_turn)
+            });
             for l in gone {
                 steps.extend(st.finish_turn(&l, Some("timeout")));
                 released.extend(st.order.release(&l, now));
@@ -2346,17 +2444,28 @@ impl AiLive {
     /// it only joined the lane's open turn ([`Waiting::joined`]): that turn still holds the
     /// folder and is not this delivery's to end.
     fn deliver(&self, live: &Arc<Live>, w: Waiting<Delivery>) {
+        self.deliver_as(live, w, false);
+    }
+
+    /// [`Self::deliver`]; `inject`: a "바로 전달" write ([`Self::participant_send_now`]),
+    /// counted in `GroupSt::injecting` by the caller, never typed into any prompt on the screen
+    /// (the lane's strict check).
+    fn deliver_as(&self, live: &Arc<Live>, w: Waiting<Delivery>, inject: bool) {
         let w = &w;
         let (lane, gmid, item) = (&w.lane, &w.group_message_id, &w.item);
         let fail = |reason: GroupFail| {
             self.fail_waiting(live, w, reason, "failed");
-            if w.joined {
+            // A settle put off for this write happens now (nothing more will settle the lane).
+            let settle_now = inject && self.group.st().injected(lane, false);
+            if w.joined && !settle_now {
                 return;
             }
             let (next, step) = {
                 let mut st = self.group.st();
-                // The lane let go of its folder: a relay step it was still answering ends too.
-                let step = st.finish_turn(lane, Some("failed"));
+                // The lane let go of its folder: a relay step it was still answering ends too
+                // (a turn that ended while this write was on its way: done).
+                let reason = if w.joined { None } else { Some("failed") };
+                let step = st.finish_turn(lane, reason);
                 (st.order.release(lane, mono()), step)
             };
             if let Some(s) = step {
@@ -2428,13 +2537,21 @@ impl AiLive {
                     record,
                     joined: w.joined,
                     by: item.by.clone(),
+                    inject,
                 },
             );
             st.lane_msg_order.push_back(mid.clone());
             while st.lane_msg_order.len() > LANE_MSGS_MAX {
-                if let Some(old) = st.lane_msg_order.pop_front() {
-                    st.lane_msgs.remove(&old);
+                let Some(old) = st.lane_msg_order.pop_front() else {
+                    break;
+                };
+                // A "바로 전달" write still on its way is kept until its `sent`/`failed` (its
+                // count must come down: the lane would never settle otherwise).
+                if st.lane_msgs.get(&old).is_some_and(|m| m.inject) {
+                    st.lane_msg_order.push_back(old);
+                    break;
                 }
+                st.lane_msgs.remove(&old);
             }
             let turn = st.turns.insert(lane.clone(), gmid.clone());
             let origin = st.turn_origins.insert(
@@ -2508,7 +2625,12 @@ impl AiLive {
                 },
             );
         }
-        if let Err(e) = h.send_group_message(&item.device, &mid, text, item.secret) {
+        let sent = if inject {
+            h.send_group_message_now(&item.device, &mid, text, item.secret)
+        } else {
+            h.send_group_message(&item.device, &mid, text, item.secret)
+        };
+        if let Err(e) = sent {
             {
                 let mut st = self.group.st();
                 st.lane_msgs.remove(&mid);
@@ -2756,7 +2878,7 @@ impl AiLive {
             return self.attach_command(live, rec, raw, frame, envelope_room, crid);
         }
         // The agent browser's live view (step 6): its own budget too (acks come with frames).
-        if frame.kind.starts_with("browser.view.") {
+        if frame.kind.starts_with("browser.view.") || frame.kind.starts_with("browser.control.") {
             return self.browser_view_command(live, rec, raw, frame, envelope_room, crid);
         }
         let c = Some(crid);
@@ -2843,8 +2965,20 @@ impl AiLive {
                 Ok(x) => self.participant_stop(live, device, x, crid),
                 Err(_) => invalid(),
             },
-            "participant.next" => match serde_json::from_value::<ParticipantLane>(p) {
-                Ok(x) => self.participant_next(live, device, x, crid),
+            "participant.next" => match serde_json::from_value::<ParticipantNext>(p) {
+                Ok(x) => match x.group_message_id.clone() {
+                    Some(gmid) => self.participant_send_now(live, device, &x, &gmid, crid),
+                    None => self.participant_next(
+                        live,
+                        device,
+                        ParticipantLane {
+                            room_id: x.room_id,
+                            agent_id: x.agent_id,
+                            project: x.project,
+                        },
+                        crid,
+                    ),
+                },
                 Err(_) => invalid(),
             },
             "participant.limited" => match serde_json::from_value::<ParticipantLimited>(p) {
@@ -3488,6 +3622,158 @@ impl AiLive {
         }
         self.talk_flush(live);
         self.emit_agent(live, &x.room_id, &x.agent_id);
+        self.group_reply(live, &x.room_id, device, crid)
+    }
+
+    /// `participant.next{groupMessageId}` ("바로 전달", 2026-12-17, `ai.sendnow.v1`): the owner's
+    /// message `gmid` that waits in its folder for `agent` is written to that agent's lane now,
+    /// mid-turn too (the CLI takes it at its next step). Only that message, once: it leaves the
+    /// queue ([`FolderOrder::take_now`]). To a lane that holds the folder (busy with an earlier
+    /// message) it joins the open turn, which goes on holding the folder until the lane settles
+    /// (its write counts as one more open turn of the lane's estimate); to a lane that waits
+    /// for another agent, that agent's turn is ended as for `participant.next` (`skipped{next}`)
+    /// and this lane holds the folder. From the take until the write's `sent`/`failed` the
+    /// lane's turn neither ends nor lets its folder go (`GroupSt::injecting`). A relay step
+    /// written so ends the lane's open step (`skipped{next}`) and starts its own. Refused, with
+    /// the message left waiting, while the lane shows a prompt or card
+    /// (`ai.interaction_pending`), answers another agent's ask (`ai.agent_answering`), another
+    /// principal holds its lease (a device, or a task run: `lease.not_held`), or any delivery
+    /// check would refuse it now. At the write the lane refuses it, as a task run's input, if
+    /// any prompt candidate is on the screen then (`message.delivery{failed,
+    /// interaction_pending}`).
+    fn participant_send_now(
+        &self,
+        live: &Arc<Live>,
+        device: &str,
+        x: &ParticipantNext,
+        gmid: &str,
+        crid: &str,
+    ) -> ServerEvent {
+        let c = Some(crid);
+        let Some(v) = self.view(live, &x.room_id) else {
+            return error(RoomError::PermDenied.code(), c);
+        };
+        if !project_is_folder(x.project.as_deref(), v.folder.as_ref()) {
+            return error("ai.project_unknown", c);
+        }
+        if self.member(&v.group_id, &x.agent_id).is_none() {
+            return error("agent.not_invited", c);
+        }
+        // The emergency lock first (its scrub fails what waits soon after).
+        if self.rooms.emergency() {
+            return error(AiError::EmergencyLocked.code(), c);
+        }
+        // The owner's own message only: never a step an agent caused (same group message id).
+        let group = v.group_id.clone();
+        let ours = |w: &Waiting<Delivery>| {
+            w.group_message_id == gmid
+                && w.item.group_id == group
+                && w.item.by.is_none()
+                && w.item.ask.is_none()
+        };
+        // Where it waits, and who sent it (its writes are that device's, as at any delivery).
+        let found: Vec<(String, String)> = {
+            let st = self.group.st();
+            Self::lanes_of(&v, &x.agent_id)
+                .iter()
+                .filter_map(|l| {
+                    st.order
+                        .find_waiting(&l.id, ours)
+                        .map(|(w, _)| (l.id.clone(), w.item.device.clone()))
+                })
+                .collect()
+        };
+        if found.is_empty() {
+            return error("ai.not_waiting", c);
+        }
+        // Every check now, so that a refusal leaves it waiting (the write checks again).
+        for (lane, sender) in &found {
+            if let Some(why) = self.delivery_refused(live, &group, sender, &x.agent_id) {
+                return error(send_now_code(why), c);
+            }
+            let Some(h) = self.rooms.get(lane).filter(|h| h.phase() == Phase::Active) else {
+                return error(AiError::IllegalState.code(), c);
+            };
+            if h.emergency() {
+                return error(AiError::EmergencyLocked.code(), c);
+            }
+            if h.input_locked() {
+                return error(AiError::InputLocked.code(), c);
+            }
+            // SEC-PROC-12: never typed into a prompt that is shown (its card or the screen).
+            if h.prompt_shown() {
+                return error("ai.interaction_pending", c);
+            }
+            // A task run (a system principal) or another device holds the lane's input.
+            if h.lease_holder().is_some_and(|holder| holder != *sender) {
+                return error(AiError::LeaseNotHeld { holder: String::new() }.code(), c);
+            }
+        }
+        let mut taken = Vec::new();
+        let mut steps = Vec::new();
+        let mut refused = None;
+        {
+            let mut st = self.group.st();
+            for (lane, _) in &found {
+                // A card came in between.
+                if st.cards.values().any(|(l, _)| l == lane) {
+                    refused = Some("ai.interaction_pending");
+                    break;
+                }
+                // It answers another agent's ask (design §6.2): a write now would end that
+                // step with nothing sent back. Refused; the message keeps waiting.
+                if st.on_turn.get(lane).is_some_and(|t| t.asked_by.is_some()) {
+                    refused = Some("ai.agent_answering");
+                    break;
+                }
+            }
+            if refused.is_none() {
+                for (lane, _) in &found {
+                    let Some(holder) = st
+                        .order
+                        .find_waiting(lane, ours)
+                        .map(|(_, h)| h.map(str::to_owned))
+                    else {
+                        continue;
+                    };
+                    // Another agent answers now: its turn ends as for `participant.next`.
+                    if let Some(h) = holder.filter(|h| h != lane) {
+                        steps.extend(st.finish_turn(&h, Some("next")));
+                    }
+                    if let Some(w) = st.order.take_now(lane, ours, mono()) {
+                        // Under the same lock as the take: the lane's turn neither ends nor
+                        // lets the folder go until this write is `sent` or `failed`.
+                        *st.injecting.entry(lane.clone()).or_default() += 1;
+                        taken.push(w);
+                    }
+                }
+            }
+        }
+        if let Some(code) = refused {
+            return error(code, c);
+        }
+        if taken.is_empty() {
+            // It went (released, superseded) in between.
+            return error("ai.not_waiting", c);
+        }
+        #[cfg(test)]
+        {
+            let hook = self.group.st().send_now_hook.take();
+            if let Some(h) = hook {
+                h();
+            }
+        }
+        for s in steps {
+            self.emit_step(live, s);
+        }
+        for w in taken {
+            self.deliver_as(live, w, true);
+        }
+        self.talk_flush(live);
+        // Who waits for whom changed (the lane that let go, those behind it).
+        for a in v.agents.keys() {
+            self.emit_agent(live, &x.room_id, a);
+        }
         self.group_reply(live, &x.room_id, device, crid)
     }
 

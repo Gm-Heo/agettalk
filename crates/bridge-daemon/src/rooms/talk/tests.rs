@@ -381,6 +381,36 @@ fn a_folder_goes_on_after_ten_minutes_or_on_next() {
     assert!(o.next_for("l3", t).is_empty());
 }
 
+/// "바로 전달" (2026-12-17): only the chosen delivery leaves the queue, once. To the holder
+/// itself it joins the open turn (the holder keeps the folder); to another lane that lane holds
+/// the folder from then on and the rest wait for it.
+#[test]
+fn take_now_moves_only_the_chosen_delivery_once() {
+    let mut o = FolderOrder::default();
+    let t = Instant::now();
+    assert!(goes(o.offer("f", w("l1", "g1"), t)));
+    assert!(waits(o.offer("f", w("l2", "g1"), t)));
+    assert!(waits(o.offer("f", w("l1", "g2"), t)));
+    assert!(waits(o.offer("f", w("l1", "g3"), t)));
+    // The holder's own later message: it joins, l1 still holds.
+    let (_, holder) = o.find_waiting("l1", |x| x.group_message_id == "g3").unwrap();
+    assert_eq!(holder, Some("l1"));
+    let x = o.take_now("l1", |x| x.group_message_id == "g3", t).unwrap();
+    assert!(x.joined);
+    assert!(o.holds("l1"));
+    assert!(o.take_now("l1", |x| x.group_message_id == "g3", t).is_none());
+    // l1 settles: the queue goes on in its order, without g3.
+    let next = o.release("l1", t);
+    assert_eq!(next.len(), 1);
+    assert_eq!((next[0].lane.as_str(), next[0].group_message_id.as_str()), ("l2", "g1"));
+    // Another lane's: l1's g2 now takes the folder from l2.
+    let x = o.take_now("l1", |x| x.group_message_id == "g2", t).unwrap();
+    assert!(!x.joined);
+    assert!(o.holds("l1") && !o.holds("l2"));
+    assert!(o.release("l1", t).is_empty());
+    assert!(o.find_waiting("l1", |_| true).is_none());
+}
+
 #[test]
 fn an_ended_lane_fails_what_waited_for_it_and_frees_its_folder() {
     let mut o = FolderOrder::default();

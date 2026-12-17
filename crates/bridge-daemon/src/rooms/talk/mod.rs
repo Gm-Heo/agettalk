@@ -40,6 +40,9 @@ use crate::rooms::live::BoxFut;
 
 /// The capability `hello` announces once the group is wired (PROTOCOL §12.1).
 pub(crate) const GROUP_CAPABILITY: &str = "ai.group.v1";
+/// `participant.next{groupMessageId}`: one waiting owner message goes now (PROTOCOL §12.2,
+/// 2026-12-17). Announced with [`GROUP_CAPABILITY`]: an older Bridge refuses the field.
+pub(crate) const SEND_NOW_CAPABILITY: &str = "ai.sendnow.v1";
 /// Running lanes of the group at once (on top of the AI rooms' own process limits).
 pub(crate) const MAX_RUNNING_LANES: usize = 8;
 /// `participant.state.excerpt`, in bytes.
@@ -541,6 +544,20 @@ pub(crate) struct ParticipantLane {
     pub(crate) agent_id: String,
     #[serde(default)]
     pub(crate) project: Option<String>,
+}
+
+/// `participant.next {roomId, agentId, project?, groupMessageId?}`. `groupMessageId`
+/// (2026-12-17, `ai.sendnow.v1`): that owner message, waiting in its folder for `agentId`, goes
+/// to it now ("바로 전달"); without it, the folder's holder lets go as before.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct ParticipantNext {
+    pub(crate) room_id: String,
+    pub(crate) agent_id: String,
+    #[serde(default)]
+    pub(crate) project: Option<String>,
+    #[serde(default)]
+    pub(crate) group_message_id: Option<String>,
 }
 
 /// `participant.limited{roomId, agentId, on, until?}` (`until`: RFC 3339).

@@ -72,9 +72,13 @@ class AiTalkHub {
   /// 연결된 Bridge 가 `ai.activity.v1`(lane 의 도구 목록)을 알린다.
   bool supportsActivity = false;
 
+  /// 연결된 Bridge 가 `ai.sendnow.v1`(기다리는 메시지 바로 전달)을 알린다.
+  bool supportsSendNow = false;
+
   /// 연결된 Bridge 가 `browser.view.v1`·`browser.credential.v1` 을 알린다(§13.9·§13.10).
   bool supportsBrowserView = false;
   bool supportsBrowserCredential = false;
+  bool supportsBrowserControl = false;
 
   /// 기다리는 `group.create` 의 요청 id 와 방이 생기면 보낼 초대(profileId).
   String? _createCrid;
@@ -128,8 +132,10 @@ class AiTalkHub {
         supportsOrch: supportsOrch,
         supportsSched: supportsSched,
         supportsActivity: supportsActivity,
+        supportsSendNow: supportsSendNow,
         supportsBrowserView: supportsBrowserView,
         supportsBrowserCredential: supportsBrowserCredential,
+        supportsBrowserControl: supportsBrowserControl,
         bridgeId: _bridgeId,
       );
     }
@@ -157,8 +163,10 @@ class AiTalkHub {
     bool supportsOrch = false,
     bool supportsSched = false,
     bool supportsActivity = false,
+    bool supportsSendNow = false,
     bool supportsBrowserView = false,
     bool supportsBrowserCredential = false,
+    bool supportsBrowserControl = false,
     String? bridgeId,
   }) {
     _link = link;
@@ -169,8 +177,10 @@ class AiTalkHub {
     this.supportsOrch = supportsGroup && supportsOrch;
     this.supportsSched = supportsGroup && supportsSched;
     this.supportsActivity = supportsGroup && supportsActivity;
+    this.supportsSendNow = supportsGroup && supportsSendNow;
     this.supportsBrowserView = this.supportsActivity && supportsBrowserView;
     this.supportsBrowserCredential = supportsGroup && supportsBrowserCredential;
+    this.supportsBrowserControl = this.supportsBrowserView && supportsBrowserControl;
     for (final c in _rooms.values) {
       c.onConnected(
         link: link,
@@ -179,8 +189,10 @@ class AiTalkHub {
         supportsOrch: supportsOrch,
         supportsSched: supportsSched,
         supportsActivity: supportsActivity,
+        supportsSendNow: supportsSendNow,
         supportsBrowserView: supportsBrowserView,
         supportsBrowserCredential: supportsBrowserCredential,
+        supportsBrowserControl: supportsBrowserControl,
         bridgeId: bridgeId,
       );
     }

@@ -752,6 +752,9 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
       onRetry: (agentId) => unawaited(_retry(m, agentId)),
       retryEnabled: talkInputLockReason(talk, appLocked: _appLocked) == null,
       canRetryAgent: (agentId) => talk.retryTextFor(m, agentId) != null,
+      // 앞 작업을 기다리는 내 메시지: 작업 중인 에이전트에게 바로 넣는다(`ai.sendnow.v1` 일 때만).
+      deliverNowAgents: talk.online && !_appLocked ? talk.deliverNowAgents(m) : const [],
+      onDeliverNow: (agentId) => _guard(() => talk.deliverNow(m, agentId)),
     ),
     // 에이전트끼리 대화의 물음(`say_to`): "Codex → Claude" 작은 말풍선.
     TalkMessage m when m.sender == TalkSender.agent && m.askTo != null => TalkAskBubble(

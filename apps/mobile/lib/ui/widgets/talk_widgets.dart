@@ -823,6 +823,8 @@ class TalkUserBubble extends StatelessWidget {
     this.onRetry,
     this.retryEnabled = false,
     this.canRetryAgent,
+    this.onDeliverNow,
+    this.deliverNowAgents = const [],
     this.talk,
   });
   final TalkMessage item;
@@ -841,6 +843,31 @@ class TalkUserBubble extends StatelessWidget {
 
   /// 그 에이전트에게만 다시 보낼 수 있다(handle 이 있음).
   final bool Function(String agentId)? canRetryAgent;
+
+  /// "바로 전달"(agentId): 앞 작업을 기다리는 이 메시지를 그 에이전트에게 지금 쓴다. null 이면 버튼을
+  /// 그리지 않는다.
+  final void Function(String agentId)? onDeliverNow;
+
+  /// 버튼을 보일 에이전트(`AiTalkController.deliverNowAgents`).
+  final List<String> deliverNowAgents;
+
+  List<Widget> _deliverNow() {
+    final d = onDeliverNow;
+    if (d == null || deliverNowAgents.isEmpty) return const [];
+    final many = item.targets.length > 1;
+    return [
+      for (final a in deliverNowAgents)
+        ChatRetryButton(
+          key: ValueKey('talk-deliver-now-${item.clientRequestId}-$a'),
+          icon: Icons.bolt_rounded,
+          label: talkDeliverNow(
+            many ? displayRemoteName(nameOf?.call(a) ?? '에이전트') : null,
+          ),
+          onPressed: retryEnabled ? () => d(a) : null,
+        ),
+    ];
+  }
+
 
   List<Widget> _retry() {
     final r = onRetry;
@@ -961,6 +988,7 @@ class TalkUserBubble extends StatelessWidget {
                       style: theme.textTheme.labelSmall?.copyWith(color: p.accent),
                     ),
                   if (item.mine) DeliveryChip(look: talkDeliveryLook(item)),
+                  ..._deliverNow(),
                   ..._retry(),
                   if (at != null) ChatTime(at),
                 ],

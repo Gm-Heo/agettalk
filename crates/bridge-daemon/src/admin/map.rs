@@ -482,6 +482,7 @@ pub(super) fn audit_event(e: AuditEvent) -> bridge_admin::proto::Label<w::AuditE
         // The agent browser's saved logins (step 5).
         AuditEvent::BrowserCredentialFill => Label::from_stored("browserCredentialFill"),
         AuditEvent::BrowserCredentialApproval => Label::from_stored("browserCredentialApproval"),
+        AuditEvent::BrowserRemoteControl => Label::from_stored("browserRemoteControl"),
     }
 }
 
