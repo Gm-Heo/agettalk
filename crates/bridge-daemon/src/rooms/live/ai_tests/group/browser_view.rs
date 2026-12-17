@@ -83,7 +83,7 @@ async fn the_live_view_reaches_only_who_asked_and_may_view() {
     assert!(g.r.live.capabilities().contains(&"browser.view.v1"));
 
     let hub = m.live_hub().clone();
-    hub.context_opened(&lane, "ses-1", &g.a1);
+    hub.context_opened(&lane, "ses-1", Some(gid.as_str()), &g.a1);
     let page = Arc::new(Streaming::default());
     hub.page_attached(&lane, "ses-1", Some(page.clone() as Arc<dyn PageView>));
 

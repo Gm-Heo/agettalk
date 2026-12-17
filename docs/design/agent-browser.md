@@ -8,14 +8,16 @@ daemon's browser manager (`crates/bridge-daemon/src/browser/`) and the MCP `brow
 saved logins: the sealed store, the PC screen and CLI, the approve-v1 kind `browser.credential`, and
 `browser_fill_credential` (§7). The live view and the phone's approval card came in later steps.
 **Owner decisions 2026-12-17 (§7.1) override parts of this file**: browser on in one step, no phone approval of a
-fill, no per-site agent list, the CLI's own browser plugin off in browser lanes.
+fill, no per-site agent list, the CLI's own browser plugin off in browser lanes, **one browser context per chat
+room, shared by its agents** (§4).
 
 ## 1. What it is
 
 AI agents in a room get browser tools over the Bridge's local MCP server. The browser is the **system Microsoft
 Edge**, started by the Bridge as a headless child process and driven by the Chrome DevTools Protocol (CDP) over a
-pipe (no debugging port, no WebSocket). Each lane gets its own **in-memory browser context** (no shared cookies,
-nothing written to a profile on disk beyond the throwaway `--user-data-dir`). Site passwords are typed by the
+pipe (no debugging port, no WebSocket). Each chat room gets one **in-memory browser context**, shared by all its
+agents (owner decision 2026-12-17: one agent signs in, another goes on from the same page; rooms never share
+cookies), nothing written to a profile on disk beyond the throwaway `--user-data-dir`. Site passwords are typed by the
 Bridge, never shown to the agent.
 
 ## 2. Final decisions
@@ -26,7 +28,7 @@ Bridge, never shown to the agent.
 | B2 | Transport: `--remote-debugging-pipe`. Windows: `--remote-debugging-io-pipes=<read>,<write>` with two anonymous pipes, `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (only the two child ends inherited), `CREATE_SUSPENDED \| CREATE_NO_WINDOW`; the child is assigned to a `KILL_ON_JOB_CLOSE` Job Object **before** `ResumeThread`; child ends closed in the parent. Unix: fd 3/4 via `dup2` in `pre_exec`, own process group, Linux `PR_SET_PDEATHSIG`. Messages are JSON ended by `\0`; every call has a timeout, the first reply 20 s. |
 | B3 | Flags: `--headless=new --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-sync --disable-component-update --disable-component-extensions-with-background-pages --window-size=1280,720`, `--edge-skip-compat-layer-relaunch` (Windows), a temporary `--user-data-dir` in the Bridge data folder. **The Chromium sandbox is never disabled** (a test asserts no `sandbox` switch). |
 | B4 | User agent: `Emulation.setUserAgentOverride` without `HeadlessEdg`/`HeadlessChrome`, with Edge client-hint brands. |
-| B5 | No RAM caps (owner, 2026-12-15): no lane/tab/job memory limit and no refusal on low free RAM. **Idle shutdown stays**: a context closes 5 min after its last use, the browser 1 min after its last context. The browser dies with the Bridge (Job Object / parent death / pipe close). |
+| B5 | No RAM caps (owner, 2026-12-15): no lane/tab/job memory limit and no refusal on low free RAM. **Idle shutdown stays**: a context closes 10 min after its last use (owner 2026-12-17), the browser 1 min after its last context. The browser dies with the Bridge (Job Object / parent death / pipe close). |
 | B6 | `fill_credential`: the agent focuses the field; the Bridge checks and types the sealed value (`Input.insertText`, built in a wiped buffer, never logged) and returns only "done". Checks: page origin matches the entry exactly (`origin.rs`), https with a valid certificate, main frame only, a visible `password`/text input under a hit test at its centre, field type. |
 | B7 | Origin rule: exact `(scheme, ASCII host, port)` after WHATWG parsing (IDNA → punycode, lower case, one trailing dot removed); user info refused; https only for entries. **Wildcard per entry allowed**: `https://*.example.com` matches strict subdomains only (never `example.com` itself), same port. A wildcard over a public suffix (`*.com`, `*.co.kr`, `*.github.io`) is refused. Punycode hosts show a warning with the Unicode form; mixed scripts a stronger one. |
 | B8 | After a credential fill the **context** is locked (owner, 2026-12-15): every http(s) request of every type (page, frame, script, image, `fetch`, XHR, form post, beacon) must go to an origin of the filled site entry or of its `alsoAllowOrigins` list, or it fails (`policy::decide_request`, applied to each `Fetch.requestPaused` on all resource types). `data:`/`blob:` subresources stay allowed. |
@@ -132,13 +134,23 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
   browser makes (redirects, links, subresources). Downloads denied; no permission granted; dialogs dismissed.
 - **Lifetime** (`browser/manager.rs`): one browser started by the first call that needs it (as its own task, so a
   slow start only times out that call), a fresh `profile-<random>` folder under `<data>/browser` (older ones are
-  removed first); one in-memory context per `(lane room, session)`, calls one at a time in arrival order,
-  `driver` None/Agent/Human (Human unused: `browser.human_driving`). A context closes when its session loses
-  the token (session end, room deletion, profile/agent/device revocation, MCP off: `LaneSessionsEnded`, called
-  by `McpCred` after its lock is released), after 5 min without a call, or on `browser_close`; the browser exits
-  1 min after its last context. Emergency lock and Bridge exit: killed at once, profile folder removed. Every
-  call ends within 8 s (`browser.timeout`). Page text (snapshot, title, URL, script result, tab list) is scanned
-  for values the Bridge typed into that context and framed between random nonce markers.
+  removed first); **one in-memory context per chat room** (owner decision 2026-12-17, replacing one per
+  `(lane room, session)`): every agent of the room uses the same tabs, cookies and logins; rooms never share; a
+  lane the rooms map to no chat room keeps its session's own. Calls run one at a time in arrival order whichever
+  agent made them, `driver` None/Agent/Human is the context's (Human unused: `browser.human_driving`). Every call
+  needs the caller's own live lane token, looked at before the call, again when its turn in the queue comes, and
+  before the result is handed out (and before a fill types): a session that lost its token never acts on the room's
+  context, a call queued before included. A room's context closes when **no live lane session of the room whose
+  token has the browser tools** remains while `mcp_server` and `mcp_browser` are on: checked on each
+  `LaneSessionsEnded` (called by `McpCred` after its lock is released; the check runs on a task) and on every
+  15 s tick, so one session ending, a restart, a profile or agent revocation leave it to the others, while room
+  deletion, the last lane ending, MCP off and the `mcp_browser` switch going off close it. A **device revocation
+  closes every context** (fail closed: that device may have driven any agent of the rooms it could write to, so
+  the logins made meanwhile go too). Also after 10 min without a call, and on `browser_close` by any agent of the
+  room; the browser exits 1 min after its last context. Emergency lock and Bridge exit: killed at once, profile
+  folder removed. Every call ends within 8 s (`browser.timeout`). Page text (snapshot, title, URL, script result,
+  tab list) is scanned for values the Bridge typed into that context (the after-fill lock and the value scan are
+  the context's, so they hold for every agent of the room) and framed between random nonce markers.
 - Built only while the `mcp_browser` build gate is on (on in this build).
 
 ## 6. Verification so far
@@ -285,9 +297,10 @@ on the wire, the storage table `browser_approval`, the approve-v1 kind `browser.
 
 Built behind the `browser_live_view` build gate (on; needs `mcp_browser`). Wire format: PROTOCOL §13.10.
 
-- **Hub** (`bridge-daemon/src/browser/live.rs`, `LiveHub`): per lane session context, the agent, its driver
-  (`agent` while a tool call runs, 2 s linger), the current tab's state and the last frame (memory only). Views
-  are per device (one each) and name (room, agent); the newest context of that agent in the room is shown. The
+- **Hub** (`bridge-daemon/src/browser/live.rs`, `LiveHub`): per context (the room's shared one), its chat room,
+  the agents that used it, its driver (`agent` while a tool call runs, 2 s linger), the current tab's state and the
+  last frame (memory only). Views are per device (one each) and name (room, agent); the room's context is shown
+  for any agent that used it (each such agent has a `browser.state`, all with the same page and driver). The
   screencast of a context runs exactly while a view of it is open and the feature is in effect. Pacing per device:
   one frame in flight (next after the ack or 2 s), ≤ 4 fps (2–5), the newest wins, a frame the outbox refuses is
   tried again later (never queued); a view with a frame unacked for 30 s is closed. Rights (`room.read`, the

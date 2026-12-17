@@ -1153,7 +1153,8 @@ the driver state `human` for a later step, never set now).
   - `browser.view.open{roomId, agentId}` → `browser.state` (with the request id). The device's **one** view from
     now on (an earlier one ends); the last frame follows at once if there is one. `agent.not_invited` for an
     agent not in the room, `room.limit` beyond 64 open views. The phone names the agent, never a lane: the view
-    shows that agent's newest browser context in the room.
+    shows the room's browser context (one per chat room, shared by its agents since 2026-12-17) once that agent
+    used it, so the views and states of all its agents show the same page.
   - `browser.view.close{roomId, agentId}` → `browser.state`. Also ended by the device's last WebSocket closing,
     the loss of `view` (also read every tick while no frames flow), the feature going off, the emergency lock, or
     30 s with a frame not acked. When the Bridge ends a view itself, that device gets a last

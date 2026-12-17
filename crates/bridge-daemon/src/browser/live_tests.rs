@@ -47,9 +47,6 @@ impl ViewPort for Port {
     fn enabled(&self) -> bool {
         !self.off.load(Ordering::SeqCst)
     }
-    fn group_of(&self, lane: &str) -> Option<String> {
-        (lane.starts_with("lane-")).then(|| G.to_owned())
-    }
     fn may_view(&self, device: &str, group: &str) -> bool {
         group == G && self.viewers.lock().unwrap().contains(device)
     }
@@ -117,7 +114,7 @@ fn fx() -> Fx {
     port.viewers.lock().unwrap().insert("dev-a".into());
     hub.set_port(port.clone());
     let view = Arc::new(View::default());
-    hub.context_opened(LANE, SES, AG);
+    hub.context_opened(LANE, SES, Some(G), AG);
     hub.page_attached(LANE, SES, Some(view.clone() as Arc<dyn PageView>));
     Fx { hub, port, view }
 }
@@ -477,4 +474,34 @@ async fn the_action_overlay_is_scaled_and_cleaned() {
     let got = f.port.frames_to("dev-a");
     assert_eq!(got[0]["action"]["kind"], "fill");
     assert!(got[0]["action"].get("text").is_none());
+}
+
+/// A room's context is shared by its agents (owner decision 2026-12-17): a view of any agent
+/// that used it shows it, with the context's one driver state.
+#[tokio::test]
+async fn a_shared_context_shows_for_every_agent_that_used_it() {
+    let f = fx();
+    let states = |f: &Fx| -> Vec<String> {
+        f.hub
+            .states_for(G)
+            .iter()
+            .map(|s| s["agentId"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(states(&f), [AG]);
+    // Not used by agent-2 yet: nothing to show for it.
+    assert_eq!(f.hub.open("dev-a", G, "agent-2").unwrap()["state"], "off");
+    assert!(!f.hub.streaming_for_test(LANE, SES));
+    f.hub.agent_joined(LANE, SES, "agent-2");
+    f.hub.agent_joined(LANE, SES, "agent-2");
+    assert_eq!(states(&f), [AG, "agent-2"]);
+    // The view of agent-2 that was open now streams the same context.
+    assert!(f.hub.streaming_for_test(LANE, SES));
+    f.hub.driver(LANE, SES, Driver::Agent);
+    for s in f.hub.states_for(G) {
+        assert_eq!(s["state"], "agent", "{s}");
+    }
+    f.hub.context_closed(LANE, SES);
+    assert!(states(&f).is_empty());
+    assert!(!f.hub.streaming_for_test(LANE, SES));
 }

@@ -2,7 +2,8 @@
 //! §13.10, capability `browser.view.v1`, gate `browser_live_view`).
 //!
 //! * **`browser.state`** `{v, roomId, agentId, state: off|idle|agent|human|loading, origin?,
-//!   title?, tabs}` for each (chat room, agent) with a browser context: sent when it changes to
+//!   title?, tabs}` for each (chat room, agent) that used the room's browser context (one per
+//!   room, shared by its agents: every agent of it shows the same page): sent when it changes to
 //!   the devices that asked for it (`activity.watch{…, browser:true}`) and are viewers of the
 //!   room now, and to a device with the view open. `origin` is the origin only (no path, no
 //!   query); `title` at most [`MAX_TITLE_CHARS`] characters, cleaned, value-scanned.
@@ -101,8 +102,6 @@ impl ViewLimits {
 pub trait ViewPort: Send + Sync {
     /// `browser_live_view` is in effect.
     fn enabled(&self) -> bool;
-    /// The chat room of a lane.
-    fn group_of(&self, lane: &str) -> Option<String>;
     /// `device` is, now, a viewer (`view` + `room.read`) of the chat room.
     fn may_view(&self, device: &str, group: &str) -> bool;
     /// The devices that asked for `browser.state` of the chat room and are viewers now.
@@ -113,6 +112,9 @@ pub trait ViewPort: Send + Sync {
     fn online(&self, device: &str) -> bool;
 }
 
+/// A context's id as the manager gives it: `(chat room, n)` for a room's shared context,
+/// `(lane, session#n)` for a lane of no room. `n` is new for each context, so a late call of a
+/// closed one never reaches its successor.
 type Key = (String, String);
 
 struct Frame {
@@ -133,7 +135,9 @@ struct Act {
 
 struct LaneSt {
     group: Option<String>,
-    agent: String,
+    /// The agents that used the context (a room's context is shared by its agents): a view
+    /// of any of them shows it.
+    agents: Vec<String>,
     order: u64,
     driver: Driver,
     agent_until: Option<Instant>,
@@ -142,6 +146,16 @@ struct LaneSt {
     streaming: bool,
     frame: Option<Arc<Frame>>,
     act: Option<Arc<Act>>,
+}
+
+impl LaneSt {
+    /// (chat room, agent) of each agent of the context; none without a room.
+    fn pairs(&self) -> Vec<(String, String)> {
+        let Some(g) = &self.group else {
+            return Vec::new();
+        };
+        self.agents.iter().map(|a| (g.clone(), a.clone())).collect()
+    }
 }
 
 struct ViewSt {
@@ -172,11 +186,14 @@ struct HubSt {
 }
 
 impl HubSt {
-    /// The context a view of (group, agent) shows: the newest of that agent in the room.
+    /// The context a view of (group, agent) shows: the newest the agent used in the room (the
+    /// room's one shared context).
     fn lane_for(&self, group: &str, agent: &str) -> Option<&Key> {
         self.lanes
             .iter()
-            .filter(|(_, l)| l.group.as_deref() == Some(group) && l.agent == agent)
+            .filter(|(_, l)| {
+                l.group.as_deref() == Some(group) && l.agents.iter().any(|a| a == agent)
+            })
             .max_by_key(|(_, l)| l.order)
             .map(|(k, _)| k)
     }
@@ -270,9 +287,10 @@ impl LiveHub {
 
     // ------------------------------------------------------------------ the manager's side
 
-    /// A context was made for a lane session (`agent` from its token).
-    pub fn context_opened(&self, lane: &str, session: &str, agent: &str) {
-        let group = self.port.get().and_then(|p| p.group_of(lane));
+    /// A context was made (`group`: its chat room, `None` for a lane of no room, which is not
+    /// viewable; `agent` from the caller's token).
+    pub fn context_opened(&self, lane: &str, session: &str, group: Option<&str>, agent: &str) {
+        let group = group.map(str::to_owned);
         {
             let mut s = self.lock();
             s.next_order += 1;
@@ -281,7 +299,7 @@ impl LiveHub {
                 (lane.to_owned(), session.to_owned()),
                 LaneSt {
                     group: group.clone(),
-                    agent: agent.to_owned(),
+                    agents: vec![agent.to_owned()],
                     order,
                     driver: Driver::None,
                     agent_until: None,
@@ -299,21 +317,42 @@ impl LiveHub {
         }
     }
 
-    /// The context closed (its page goes with it): `off` unless another of the agent's remains.
+    /// Another agent uses the context (a room's shared one): its view shows it from now on.
+    pub fn agent_joined(&self, lane: &str, session: &str, agent: &str) {
+        let pair = {
+            let mut s = self.lock();
+            let Some(l) = s.lanes.get_mut(&(lane.to_owned(), session.to_owned())) else {
+                return;
+            };
+            if l.agents.iter().any(|a| a == agent) {
+                return;
+            }
+            l.agents.push(agent.to_owned());
+            l.group.clone().map(|g| (g, agent.to_owned()))
+        };
+        if let Some((g, a)) = pair {
+            self.publish(&g, &a);
+            // A view of this agent opened before may show it now.
+            self.sync_streaming();
+            self.pump(Instant::now());
+        }
+    }
+
+    /// The context closed (its page goes with it): `off` for each of its agents unless another
+    /// context of the agent remains.
     pub fn context_closed(&self, lane: &str, session: &str) {
         let gone = self
             .lock()
             .lanes
             .remove(&(lane.to_owned(), session.to_owned()));
-        if let Some(LaneSt {
-            group: Some(g),
-            agent,
-            ..
-        }) = gone
-        {
-            self.publish(&g, &agent);
-            self.sync_streaming();
+        let pairs = gone.map(|l| l.pairs()).unwrap_or_default();
+        if pairs.is_empty() {
+            return;
         }
+        for (g, a) in pairs {
+            self.publish(&g, &a);
+        }
+        self.sync_streaming();
     }
 
     /// Every context closed (the emergency lock, the Bridge's exit).
@@ -325,7 +364,7 @@ impl LiveHub {
         };
         let pairs: HashSet<(String, String)> = gone
             .into_iter()
-            .filter_map(|l| l.group.map(|g| (g, l.agent)))
+            .flat_map(|l| l.pairs())
             .collect();
         for (g, a) in pairs {
             self.publish(&g, &a);
@@ -357,9 +396,9 @@ impl LiveHub {
             l.streaming = false;
             l.frame = None;
             l.page = PageState::default();
-            l.group.clone().map(|g| (g, l.agent.clone()))
+            l.pairs()
         };
-        if let Some((g, a)) = pair {
+        for (g, a) in pair {
             self.publish(&g, &a);
         }
     }
@@ -376,9 +415,9 @@ impl LiveHub {
                 l.agent_until = Some(Instant::now() + linger);
             }
             l.driver = driver;
-            l.group.clone().map(|g| (g, l.agent.clone()))
+            l.pairs()
         };
-        if let Some((g, a)) = pair {
+        for (g, a) in pair {
             self.publish(&g, &a);
         }
     }
@@ -431,9 +470,9 @@ impl LiveHub {
                 return;
             };
             l.page = st;
-            l.group.clone().map(|g| (g, l.agent.clone()))
+            l.pairs()
         };
-        if let Some((g, a)) = pair {
+        for (g, a) in pair {
             self.publish(&g, &a);
         }
     }
@@ -560,7 +599,7 @@ impl LiveHub {
             .lanes
             .values()
             .filter(|l| l.group.as_deref() == Some(group))
-            .map(|l| l.agent.as_str())
+            .flat_map(|l| l.agents.iter().map(String::as_str))
             .collect();
         let mut out: Vec<Value> = agents
             .into_iter()
@@ -796,9 +835,7 @@ impl LiveHub {
             for l in s.lanes.values_mut() {
                 if l.agent_until.is_some_and(|t| t <= now) {
                     l.agent_until = None;
-                    if let Some(g) = &l.group {
-                        pairs.push((g.clone(), l.agent.clone()));
-                    }
+                    pairs.extend(l.pairs());
                 }
             }
             let keep = !s.lanes.is_empty() || !s.views.is_empty();

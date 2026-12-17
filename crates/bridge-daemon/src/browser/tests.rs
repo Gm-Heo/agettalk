@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bridge_browser::redact::Redactor;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::engine::{
     BoxFut, Browser, ContextRules, Engine, EngineError, FillCheck, FillRefusal, FillTarget,
-    OpResult, Page,
+    OpResult, Page, PageState, PageView, ViewSink,
 };
 use super::manager::{BrowserManager, Driver, Limits};
 use crate::mcp::auth::Binding;
@@ -46,6 +47,10 @@ struct Counters {
     typed: Mutex<Vec<(String, bool)>>,
     /// The rules of the last page made.
     rules: Mutex<Option<ContextRules>>,
+    /// Page operations run.
+    runs: AtomicUsize,
+    /// The live-view sinks the pages were given, oldest first.
+    sinks: Mutex<Vec<Arc<dyn ViewSink>>>,
 }
 
 struct FakeEngine(Arc<Counters>);
@@ -109,6 +114,7 @@ impl Page for FakePage {
         use browser_tools::BrowserCall as C;
         let c = self.0.clone();
         Box::pin(async move {
+            c.runs.fetch_add(1, Ordering::SeqCst);
             let slow = *c.slow.lock().unwrap();
             if !slow.is_zero() {
                 tokio::time::sleep(slow).await;
@@ -134,6 +140,14 @@ impl Page for FakePage {
                 _ => OpResult::Done,
             })
         })
+    }
+    fn attach_view(
+        &mut self,
+        sink: Arc<dyn ViewSink>,
+        _redactor: Arc<Mutex<Redactor>>,
+    ) -> Option<Arc<dyn PageView>> {
+        self.0.sinks.lock().unwrap().push(sink);
+        None
     }
     fn close(self: Box<Self>) -> BoxFut<'static, ()> {
         self.0.closed_pages.fetch_add(1, Ordering::SeqCst);
@@ -439,12 +453,12 @@ async fn idle_contexts_close_then_the_browser_exits() {
     let start = Instant::now();
     fx.m.sweep(start + Duration::from_secs(60));
     assert_eq!(fx.m.context_count(), 1, "not idle yet");
-    fx.m.sweep(start + Duration::from_secs(5 * 60 + 1));
+    fx.m.sweep(start + Duration::from_secs(10 * 60 + 1));
     assert_eq!(fx.m.context_count(), 0);
     settle().await;
     assert_eq!(fx.c.closed_pages.load(Ordering::SeqCst), 1);
     assert!(fx.m.is_running(), "the browser waits a minute");
-    let t = start + Duration::from_secs(5 * 60 + 1);
+    let t = start + Duration::from_secs(10 * 60 + 1);
     fx.m.sweep(t + Duration::from_secs(30));
     assert!(fx.m.is_running());
     fx.m.sweep(t + Duration::from_secs(61));
@@ -850,4 +864,238 @@ mod fill {
         let o = call(&fx, "lane-1", "s1", Tool::BrowserFillCredential, fill_args("password")).await;
         assert_eq!(code(&o), Some("browser.cred_unknown_site"));
     }
+}
+
+// ---- One context per chat room (owner decision 2026-12-17) --------------------------------
+
+/// lane-1 and lane-2 are in room-a, lane-3 in room-b; other lanes in none.
+fn room_of(lane: &str) -> Option<String> {
+    match lane {
+        "lane-1" | "lane-2" => Some("room-a".into()),
+        "lane-3" => Some("room-b".into()),
+        _ => None,
+    }
+}
+
+/// `fx` with the room probes: a room may keep its context while one of its lane sessions is
+/// live and `off` (the browser switch) is not set.
+fn fx_rooms() -> (Fx, Arc<AtomicBool>) {
+    let fx = fx();
+    fx.live
+        .lock()
+        .unwrap()
+        .insert(("lane-3".into(), "s3".into()));
+    let l = fx.live.clone();
+    let off = Arc::new(AtomicBool::new(false));
+    let o = off.clone();
+    fx.m.set_room_probes(
+        Arc::new(|lane: &str| room_of(lane)),
+        Arc::new(move |room: &str| {
+            !o.load(Ordering::SeqCst)
+                && l.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(lane, _)| room_of(lane).as_deref() == Some(room))
+        }),
+    );
+    (fx, off)
+}
+
+fn drop_live(fx: &Fx, lane: &str, session: &str) {
+    fx.live
+        .lock()
+        .unwrap()
+        .remove(&(lane.to_owned(), session.to_owned()));
+}
+
+async fn call_as(fx: &Fx, lane: &str, session: &str, tool: Tool, args: Value) -> ToolOutcome {
+    let c = browser_tools::parse(tool, args).expect("valid arguments");
+    let m = fx.m.clone();
+    let b = binding(lane, session);
+    tokio::spawn(async move {
+        let tools: &dyn BrowserTools = &m;
+        tools.call(b, tool, c).await
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn agents_of_one_room_share_one_context() {
+    let (fx, _) = fx_rooms();
+    let o = call(
+        &fx,
+        "lane-1",
+        "s1",
+        Tool::BrowserNavigate,
+        json!({ "url": "https://example.com/" }),
+    )
+    .await;
+    assert!(!o.is_error, "{o:?}");
+    *fx.c.page_text.lock().unwrap() = format!("hello {SECRET}");
+    let o = call(&fx, "lane-2", "s2", Tool::BrowserSnapshot, json!({})).await;
+    assert!(!o.is_error);
+    // The same context and page.
+    assert_eq!(fx.m.context_count(), 1);
+    assert_eq!(fx.c.pages.load(Ordering::SeqCst), 1);
+    // A value filled through one lane is masked for every agent of the room.
+    fx.m.add_filled_value("lane-1", "s1", SECRET);
+    let o = call(&fx, "lane-2", "s2", Tool::BrowserSnapshot, json!({})).await;
+    assert!(!o.text.contains(SECRET) && o.text.contains("[가림]"), "{}", o.text);
+    // The driver is the room's: the owner driving blocks every agent of it.
+    assert!(fx.m.set_driver("lane-1", "s1", Driver::Human));
+    let o = call(&fx, "lane-2", "s2", Tool::BrowserSnapshot, json!({})).await;
+    assert_eq!(code(&o), Some("browser.human_driving"));
+    assert!(fx.m.set_driver("lane-2", "s2", Driver::None));
+    // `browser_close` by one agent closes the room's browser.
+    let o = call(&fx, "lane-2", "s2", Tool::BrowserClose, json!({})).await;
+    assert!(!o.is_error);
+    assert_eq!(fx.m.context_count(), 0);
+}
+
+#[tokio::test]
+async fn rooms_never_share_a_context() {
+    let (fx, _) = fx_rooms();
+    call(&fx, "lane-1", "s1", Tool::BrowserSnapshot, json!({})).await;
+    call(&fx, "lane-3", "s3", Tool::BrowserSnapshot, json!({})).await;
+    assert_eq!(fx.m.context_count(), 2);
+    assert_eq!(fx.c.pages.load(Ordering::SeqCst), 2);
+    fx.m.add_filled_value("lane-1", "s1", SECRET);
+    *fx.c.page_text.lock().unwrap() = SECRET.into();
+    let o = call(&fx, "lane-3", "s3", Tool::BrowserSnapshot, json!({})).await;
+    assert!(o.text.contains(SECRET), "room-b knows nothing of room-a's fill");
+}
+
+#[tokio::test]
+async fn one_lane_ending_keeps_the_room_context_the_last_closes_it() {
+    let (fx, _) = fx_rooms();
+    call(&fx, "lane-1", "s1", Tool::BrowserSnapshot, json!({})).await;
+    call(&fx, "lane-2", "s2", Tool::BrowserSnapshot, json!({})).await;
+    drop_live(&fx, "lane-1", "s1");
+    fx.m.ended(&[("lane-1".into(), "s1".into())]);
+    settle().await;
+    assert_eq!(fx.m.context_count(), 1, "lane-2 still uses it");
+    assert_eq!(fx.c.closed_pages.load(Ordering::SeqCst), 0);
+    let o = call(&fx, "lane-1", "s1", Tool::BrowserSnapshot, json!({})).await;
+    assert_eq!(code(&o), Some("browser.session_ended"));
+    let o = call(&fx, "lane-2", "s2", Tool::BrowserSnapshot, json!({})).await;
+    assert!(!o.is_error);
+    assert_eq!(fx.c.pages.load(Ordering::SeqCst), 1, "the same page");
+    // The last lane of the room ends: its context goes; the browser stays for idle.
+    drop_live(&fx, "lane-2", "s2");
+    fx.m.ended(&[("lane-2".into(), "s2".into())]);
+    settle().await;
+    assert_eq!(fx.m.context_count(), 0);
+    assert_eq!(fx.c.closed_pages.load(Ordering::SeqCst), 1);
+    assert_eq!(fx.c.kills.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_lane_without_its_token_never_acts_on_the_room_context() {
+    let (fx, _) = fx_rooms();
+    call(&fx, "lane-2", "s2", Tool::BrowserSnapshot, json!({})).await;
+    *fx.c.slow.lock().unwrap() = Duration::from_millis(300);
+    // lane-1's call runs while its token goes: its result is withheld.
+    let running = {
+        let fx_m = fx.m.clone();
+        tokio::spawn(async move {
+            let tools: &dyn BrowserTools = &fx_m;
+            let c = browser_tools::parse(Tool::BrowserSnapshot, json!({})).unwrap();
+            tools
+                .call(binding("lane-1", "s1"), Tool::BrowserSnapshot, c)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // lane-1's second call waits in the queue behind it.
+    let queued = {
+        let fx_m = fx.m.clone();
+        tokio::spawn(async move {
+            let tools: &dyn BrowserTools = &fx_m;
+            let c = browser_tools::parse(Tool::BrowserClick, json!({ "ref": "n1" })).unwrap();
+            tools
+                .call(binding("lane-1", "s1"), Tool::BrowserClick, c)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop_live(&fx, "lane-1", "s1");
+    assert_eq!(
+        code(&running.await.unwrap()),
+        Some("browser.session_ended")
+    );
+    assert_eq!(code(&queued.await.unwrap()), Some("browser.session_ended"));
+    *fx.c.slow.lock().unwrap() = Duration::ZERO;
+    // Nor can it close the room's browser.
+    let o = call_as(&fx, "lane-1", "s1", Tool::BrowserClose, json!({})).await;
+    assert_eq!(code(&o), Some("browser.session_ended"));
+    assert_eq!(fx.m.context_count(), 1);
+    let o = call(&fx, "lane-2", "s2", Tool::BrowserSnapshot, json!({})).await;
+    assert!(!o.is_error);
+}
+
+#[tokio::test]
+async fn device_revocation_and_the_switch_close_the_room_context() {
+    let (fx, off) = fx_rooms();
+    call(&fx, "lane-1", "s1", Tool::BrowserSnapshot, json!({})).await;
+    call(&fx, "lane-3", "s3", Tool::BrowserSnapshot, json!({})).await;
+    // A device revocation closes every context, even when it started none of the lanes.
+    fx.m.device_revoked(&[]);
+    assert_eq!(fx.m.context_count(), 0);
+    // The browser switch off (no room may keep one): the next tick closes it.
+    call(&fx, "lane-1", "s1", Tool::BrowserSnapshot, json!({})).await;
+    assert_eq!(fx.m.context_count(), 1);
+    fx.m.sweep(Instant::now());
+    assert_eq!(fx.m.context_count(), 1);
+    off.store(true, Ordering::SeqCst);
+    fx.m.sweep(Instant::now());
+    assert_eq!(fx.m.context_count(), 0);
+}
+
+#[tokio::test]
+async fn a_token_that_goes_while_the_browser_starts_does_not_act() {
+    let (fx, _) = fx_rooms();
+    *fx.c.launch_slow.lock().unwrap() = Duration::from_millis(300);
+    let starting = {
+        let m = fx.m.clone();
+        tokio::spawn(async move {
+            let tools: &dyn BrowserTools = &m;
+            let c = browser_tools::parse(Tool::BrowserClick, json!({ "ref": "n1" })).unwrap();
+            tools
+                .call(binding("lane-1", "s1"), Tool::BrowserClick, c)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop_live(&fx, "lane-1", "s1");
+    assert_eq!(
+        code(&starting.await.unwrap()),
+        Some("browser.session_ended")
+    );
+    assert_eq!(fx.c.runs.load(Ordering::SeqCst), 0, "nothing was done");
+    // The page stays for the room's other agents.
+    let o = call(&fx, "lane-2", "s2", Tool::BrowserSnapshot, json!({})).await;
+    assert!(!o.is_error, "{o:?}");
+    assert_eq!(fx.c.pages.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_closed_context_never_touches_its_successor_in_the_live_view() {
+    let (fx, _) = fx_rooms();
+    call(&fx, "lane-1", "s1", Tool::BrowserSnapshot, json!({})).await;
+    call(&fx, "lane-1", "s1", Tool::BrowserClose, json!({})).await;
+    call(&fx, "lane-1", "s1", Tool::BrowserSnapshot, json!({})).await;
+    let sinks = fx.c.sinks.lock().unwrap().clone();
+    assert_eq!(sinks.len(), 2);
+    let state = |url: &str| PageState {
+        loading: false,
+        url: url.into(),
+        title: String::new(),
+        tabs: 1,
+    };
+    sinks[1].page_state(state("https://new.example/"));
+    sinks[0].page_state(state("https://old.example/"));
+    let states = fx.m.live_hub().states_for("room-a");
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert_eq!(states[0]["origin"], "https://new.example");
 }
