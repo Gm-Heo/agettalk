@@ -133,6 +133,9 @@ pub(crate) struct OrchStartup {
     /// **Tests only**: an agent browser (a fake engine) whatever the build gate.
     #[cfg(test)]
     pub(crate) browser_for_test: Option<Arc<BrowserManager>>,
+    /// **Tests only**: a desktop VM (a fake helper) whatever the build gate.
+    #[cfg(test)]
+    pub(crate) desktop_for_test: Option<Arc<crate::desktop::DesktopManager>>,
 }
 
 /// A `delegation.approve` challenge: the task, the device, the binding it was issued for (used
@@ -221,6 +224,8 @@ pub(crate) struct OrchWire {
     browser: Option<Arc<BrowserManager>>,
     /// The store's saved logins.
     site_store: Option<Arc<dyn SiteStore>>,
+    /// The agent desktop VM, when its build gate is on (Windows only).
+    desktop: Option<Arc<crate::desktop::DesktopManager>>,
     /// **Tests only**: the live view counts as in effect (its build gate is off in this build).
     #[cfg(test)]
     live_view_forced: AtomicBool,
@@ -286,6 +291,25 @@ impl OrchWire {
             }
         }
         caps
+    }
+}
+
+/// The desktop VM's manager while `mcp_desktop` is built in (Windows only: the helper is a
+/// Windows service).
+#[cfg_attr(test, allow(dead_code))]
+fn desktop_manager() -> Option<Arc<crate::desktop::DesktopManager>> {
+    if !bridge_rooms::features::build_enabled(Feature::McpDesktop) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        Some(crate::desktop::DesktopManager::new(Arc::new(
+            crate::desktop::HelperClient,
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -396,10 +420,27 @@ impl Live {
             gate.clone(),
             backend,
             Arc::new(LogAudit),
-            locked,
+            locked.clone(),
         );
+        // The agent desktop VM: built only while its build gate is on (Windows: the helper's
+        // pipe); inert until a run token of an `mcp.desktop` profile calls a tool.
+        // Tests never reach the real helper.
+        #[cfg(not(test))]
+        let desktop = desktop_manager();
+        #[cfg(test)]
+        let desktop = s.desktop_for_test.clone();
+        if let Some(d) = &desktop {
+            d.live_hub().set_port(Arc::new(browser_view::DesktopViewPort {
+                live: weak.clone(),
+            }));
+            // Checked again right before an agent's call reaches the VM.
+            d.set_lock_probe(locked.clone());
+        }
         if let Some(m) = &browser {
             state = state.with_browser(Arc::new(m.clone()));
+        }
+        if let Some(d) = &desktop {
+            state = state.with_desktop(Arc::new(d.clone()));
         }
         let state = Arc::new(state);
         let Some(runtime) = McpRuntime::new(registry.clone(), gate.clone(), cred.clone(), state)
@@ -426,6 +467,7 @@ impl Live {
             stopped: AtomicBool::new(false),
             browser,
             site_store: s.browser_store,
+            desktop,
             #[cfg(test)]
             live_view_forced: AtomicBool::new(false),
         });

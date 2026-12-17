@@ -294,6 +294,7 @@ class RoomRepository extends ChangeNotifier {
       supportsBrowserView: s.hello.supportsBrowserView,
       supportsBrowserCredential: s.hello.supportsBrowserCredential,
       supportsBrowserControl: s.hello.supportsBrowserControl,
+      supportsDesktopView: s.hello.supportsDesktopView,
       bridgeId: s.hello.bridgeId,
     );
     // 이 휴대폰의 승인 키를 PC 가 승인했는지 묻는다(§10.3). 키가 없으면 보내지 않는다.

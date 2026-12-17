@@ -16,6 +16,7 @@
 pub mod auth;
 pub mod backend;
 pub mod browser_tools;
+pub mod desktop_tools;
 pub mod gate;
 pub mod http;
 pub mod jsonrpc;
@@ -46,6 +47,7 @@ use crate::server::PeerIp;
 
 pub use auth::{AuthFailClass, Binding, IssueError, Token, TokenRegistry};
 pub use browser_tools::{BrowserCall, BrowserTools};
+pub use desktop_tools::{DesktopCall, DesktopTools};
 pub use tools::{DisabledBackend, FeatureGate, Tool, ToolBackend, ToolOutcome};
 
 /// Body bytes at most (PROTOCOL §13.4).
@@ -243,6 +245,9 @@ pub struct McpState {
     /// The agent browser (`crate::browser`); `None`: the browser tools answer
     /// `feature.disabled`.
     pub(crate) browser: Option<Arc<dyn BrowserTools>>,
+    /// The agent desktop VM (`crate::desktop`); `None`: the desktop tools answer
+    /// `feature.disabled`.
+    pub(crate) desktop: Option<Arc<dyn DesktopTools>>,
     audit: Arc<dyn McpAudit>,
     locked: LockProbe,
     gate: AuditGate,
@@ -270,6 +275,7 @@ impl McpState {
             features,
             backend,
             browser: None,
+            desktop: None,
             audit,
             locked,
             gate: AuditGate::default(),
@@ -280,6 +286,13 @@ impl McpState {
     #[must_use]
     pub fn with_browser(mut self, browser: Arc<dyn BrowserTools>) -> Self {
         self.browser = Some(browser);
+        self
+    }
+
+    /// With the desktop VM's tools.
+    #[must_use]
+    pub fn with_desktop(mut self, desktop: Arc<dyn DesktopTools>) -> Self {
+        self.desktop = Some(desktop);
         self
     }
 

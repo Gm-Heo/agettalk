@@ -461,6 +461,13 @@ class _AiTalkScreenState extends State<AiTalkScreen> {
                   ),
                 ),
               ),
+            if (g != null && talk.desktopViewVisible)
+              IconButton(
+                key: const ValueKey('talk-open-desktop-vm'),
+                tooltip: '데스크톱 VM 화면',
+                icon: const Icon(Icons.desktop_windows_outlined),
+                onPressed: () => _openBrowser(talkDesktopAgentId),
+              ),
             if (g != null && talk.supportsBrowserCredential)
               IconButton(
                 key: const ValueKey('talk-open-browser-approvals'),

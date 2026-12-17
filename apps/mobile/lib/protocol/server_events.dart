@@ -104,6 +104,13 @@ class HelloPayload {
 
   bool get supportsBrowserControl =>
       supportsBrowserView && capabilities.contains(capBrowserControl);
+
+  /// 에이전트 데스크톱 VM 화면 보기·조작(설계 agent-desktop-vm.md §8). 브라우저 보기와 같은 `browser.*` 를 가짜
+  /// 에이전트 `desktop-vm` 으로 쓴다(`browser.view.v1`·`browser.control.v1` 필요). 알릴 때만 "VM 화면" 버튼을 보인다.
+  static const String capDesktopView = 'desktop.view.v1';
+
+  bool get supportsDesktopView =>
+      supportsBrowserControl && capabilities.contains(capDesktopView);
   bool get supportsBrowserCredential =>
       supportsAiGroup && capabilities.contains(capBrowserCredential);
 

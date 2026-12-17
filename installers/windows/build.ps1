@@ -3,7 +3,8 @@
   Builds the agettalk Windows installer (docs/BUILDING.md, "Windows installer").
 
 .DESCRIPTION
-  1. cargo build --release --locked for agettalk-bridge, agettalk-admin and agettalk-desktop,
+  1. cargo build --release --locked for agettalk-bridge, agettalk-admin, agettalk-desktop
+     and agettalk-vm-helper (the desktop VM helper, installed later from the GUI),
      into $env:CARGO_TARGET_DIR (or <repo>\target if it is not set), and checks that no
      test-hooks feature is in the release dependency tree.
   2. Quick smoke check: agettalk-admin --help (skip with -SkipTests). The daemon and the GUI are
@@ -57,7 +58,7 @@ $VersionN = '{0}.{1}.{2}.0' -f $v.Groups[1].Value, $v.Groups[2].Value, $v.Groups
 
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
 $BinDir = Join-Path $TargetDir 'release'
-$Packages = @('-p', 'bridge-daemon', '-p', 'bridge-admin-cli', '-p', 'agettalk-desktop')
+$Packages = @('-p', 'bridge-daemon', '-p', 'bridge-admin-cli', '-p', 'agettalk-desktop', '-p', 'bridge-vm')
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw 'cargo를 찾을 수 없습니다. Rust(rustup)를 설치하고 PATH를 확인하세요 (docs/BUILDING.md).'
@@ -66,7 +67,16 @@ Write-Host "agettalk $Version ($VersionN), target: $TargetDir, output: $OutDir"
 Push-Location $Root
 try {
     if (-not $SkipCargoBuild) {
-        Invoke-Native 'cargo' (@('build', '--release', '--locked') + $CargoArgs + $Packages)
+        # The helper first: its SHA-256 is built into the GUI, which refuses to install any other
+        # helper file (docs/design/agent-desktop-vm.md, section 6).
+        Invoke-Native 'cargo' (@('build', '--release', '--locked') + $CargoArgs + @('-p', 'bridge-vm'))
+        $helperExe = Join-Path $BinDir 'agettalk-vm-helper.exe'
+        $env:AGETTALK_VM_HELPER_SHA256 = (Get-FileHash -LiteralPath $helperExe -Algorithm SHA256).Hash.ToLower()
+        try {
+            # Without bridge-vm: a build with other packages may unify features differently and
+            # relink the helper, which would change its hash.
+            Invoke-Native 'cargo' (@('build', '--release', '--locked') + $CargoArgs + @('-p', 'bridge-daemon', '-p', 'bridge-admin-cli', '-p', 'agettalk-desktop'))
+        } finally { Remove-Item Env:\AGETTALK_VM_HELPER_SHA256 -ErrorAction SilentlyContinue }
     }
     # A release must not contain test-hooks (docs/RELEASING.md section 3).
     $old = $ErrorActionPreference
@@ -78,9 +88,16 @@ try {
     if ($tree -match 'test-hooks') { throw '출시 의존성 트리에 test-hooks가 켜져 있습니다. 배포하지 마세요.' }
 } finally { Pop-Location }
 
-foreach ($exe in 'agettalk-bridge.exe', 'agettalk-admin.exe', 'agettalk-desktop.exe') {
+foreach ($exe in 'agettalk-bridge.exe', 'agettalk-admin.exe', 'agettalk-desktop.exe', 'agettalk-vm-helper.exe') {
     if (-not (Test-Path -LiteralPath (Join-Path $BinDir $exe))) { throw "실행 파일이 없습니다: $BinDir\$exe" }
 }
+# The GUI must carry the hash of the helper that goes into the installer (also with -SkipCargoBuild).
+$helperHash = (Get-FileHash -LiteralPath (Join-Path $BinDir 'agettalk-vm-helper.exe') -Algorithm SHA256).Hash.ToLower()
+$guiText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $BinDir 'agettalk-desktop.exe')))
+if ($guiText.IndexOf($helperHash, [StringComparison]::Ordinal) -lt 0) {
+    throw 'agettalk-desktop.exe에 이 agettalk-vm-helper.exe의 SHA-256이 들어 있지 않습니다. -SkipCargoBuild 없이 다시 빌드하세요.'
+}
+Remove-Variable guiText
 if (-not $SkipTests) {
     # `--help` returns before anything is opened or sent.
     $old = $ErrorActionPreference

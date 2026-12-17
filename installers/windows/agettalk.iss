@@ -76,6 +76,10 @@ Name: "desktopicon"; Description: "바탕 화면에 관리 GUI 바로 가기 만
 Source: "{#BinDir}\agettalk-bridge.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\agettalk-admin.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\agettalk-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+; The desktop VM helper (docs/design/agent-desktop-vm.md). Never run from here: the admin GUI's
+; "도우미 설치" copies it, with one administrator prompt, into the admin-only
+; %ProgramFiles%\agettalk-vm-helper and registers the service there. Nothing is done at install.
+Source: "{#BinDir}\agettalk-vm-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "AFTER-INSTALL-ko.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
@@ -199,9 +203,27 @@ begin
     Result := 'agettalk 프로그램이 실행 중입니다. 모두 종료한 뒤 다시 설치하세요.';
 end;
 
+{ The desktop VM helper is a Windows service in %ProgramFiles%\agettalk-vm-helper, installed by the
+  admin GUI with an administrator prompt; this per-user uninstaller does not remove it. When it is
+  there, the owner is told to remove the VM and the helper in the GUI first (or go on and keep them). }
+function VmHelperInstalled(): Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\sc.exe'), 'query AgettalkVmHelper', '', SW_HIDE,
+    ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
 function InitializeUninstall(): Boolean;
 begin
   Result := WaitUntilClosed();
+  if Result and VmHelperInstalled() then
+    Result := SuppressibleMsgBox(
+      '데스크톱 VM 도우미(Windows 서비스 AgettalkVmHelper)가 설치되어 있습니다.' + #13#10 +
+      '이 제거 프로그램은 도우미와 VM을 지우지 않습니다.' + #13#10#13#10 +
+      '지우려면 [취소]를 누르고 agettalk 관리의 "데스크톱 VM" 화면에서 VM 삭제와 도우미 제거를 먼저 하세요.' + #13#10 +
+      '그대로 두고 프로그램만 제거하려면 [확인]을 누르세요.',
+      mbConfirmation, MB_OKCANCEL, IDCANCEL) = IDOK;
 end;
 
 { Windows Firewall rule (owner decision 2026-12-07): the app makes one rule named AGETTALK-Bridge

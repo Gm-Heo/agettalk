@@ -59,6 +59,10 @@ impl McpProfileFlags for ExecMcpProfiles {
     fn browser_on(&self, profile_id: &str) -> bool {
         self.access(profile_id).is_some_and(|m| m.browser)
     }
+
+    fn desktop_on(&self, profile_id: &str) -> bool {
+        self.access(profile_id).is_some_and(|m| m.desktop)
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +135,7 @@ mod tests {
                 on: true,
                 rw: false,
                 browser: false,
+                desktop: false,
             }),
             Some(McpAccess::RW),
             Some(McpAccess::RW),
@@ -150,6 +155,7 @@ mod tests {
                     on: m.on,
                     rw: m.rw,
                     browser: m.browser,
+                    desktop: m.desktop,
                 });
                 r.digest = exec_profile_digest_ext(id, p.spec(), &content).unwrap();
                 (id.clone(), r)

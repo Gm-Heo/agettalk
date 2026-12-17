@@ -4801,10 +4801,12 @@ pub fn ai_participant_lines(p: &AiParticipantView) -> Vec<String> {
 /// An agent's MCP permission: off, on, or on with the agent browser (`rw` has no effect: there
 /// is no read-only mode).
 pub fn ai_mcp_text(m: bridge_admin::proto::AiMcpAccess) -> &'static str {
-    match (m.on, m.browser) {
-        (false, _) => "꺼짐",
-        (true, false) => "켜짐",
-        (true, true) => "켜짐(브라우저 포함)",
+    match (m.on, m.browser, m.desktop) {
+        (false, _, _) => "꺼짐",
+        (true, false, false) => "켜짐",
+        (true, true, false) => "켜짐(브라우저 포함)",
+        (true, false, true) => "켜짐(데스크톱 VM 포함)",
+        (true, true, true) => "켜짐(브라우저·데스크톱 VM 포함)",
     }
 }
 
@@ -4819,6 +4821,11 @@ pub const AI_BROWSER_ON_LABEL: &str = "브라우저 사용";
 pub const AI_BROWSER_ON_BUTTON: &str = "브라우저 켜기…";
 pub const AI_BROWSER_SWITCHES_OFF: &str = "브라우저 사용은 켜져 있지만 필요한 기능 스위치가 꺼져 있습니다. ‘브라우저 켜기…’로 다시 저장하면 확인 화면에서 함께 켭니다.";
 pub const AI_BROWSER_NOTE: &str = "켜면 이 에이전트가 Bridge의 브라우저로 웹 페이지를 열고, 저장된 로그인으로 로그인할 수 있습니다(값은 에이전트에게 보이지 않습니다). 확인 화면에서 ‘재승인’을 입력하면 필요한 기능 스위치(MCP 서버, 에이전트 브라우저, 로그인 정보 입력, 화면 보기)도 함께 켜집니다. 원격 조작은 켜지지 않습니다. MCP를 켜야 쓸 수 있습니다.";
+pub const AI_DESKTOP_ON_LABEL: &str = "데스크톱 VM 사용";
+/// One click: MCP and the desktop VM on (a reviewed change that also turns on its switches).
+pub const AI_DESKTOP_ON_BUTTON: &str = "데스크톱 VM 켜기…";
+pub const AI_DESKTOP_SWITCHES_OFF: &str = "데스크톱 VM 사용은 켜져 있지만 필요한 기능 스위치가 꺼져 있습니다. ‘데스크톱 VM 켜기…’로 다시 저장하면 확인 화면에서 함께 켭니다.";
+pub const AI_DESKTOP_NOTE: &str = "켜면 이 에이전트가 이 PC의 에이전트 데스크톱 VM(Windows 11) 화면을 보고 마우스·키보드로 조작할 수 있습니다. 브라우저를 막는 사이트(예: Google 로그인)는 VM 안의 브라우저로 합니다. VM은 모든 에이전트가 함께 쓰고 한 번에 한 에이전트만 조작합니다. 한글 입력은 아직 안 됩니다. 확인 화면에서 ‘재승인’을 입력하면 필요한 기능 스위치(MCP 서버, 에이전트 데스크톱 VM, 데스크톱 VM 화면 보기·조작)도 함께 켜집니다. VM 설치와 도우미 설치는 ‘에이전트 데스크톱 VM’ 화면에서 합니다. MCP를 켜야 쓸 수 있습니다.";
 pub const AI_MCP_NOTE: &str = "MCP를 켜면 승인 범위가 넓어지므로 확인 화면에서 ‘재승인’ 입력이 필요합니다. 끄는 것은 확인 문구 없이 바로 적용됩니다. MCP를 켠 에이전트는 프로젝트 폴더에 쓸 수 있습니다. 쓰기를 막는 것은 CLI 자체의 승인 요청(휴대폰으로 전달)이고, 같은 폴더에 두 에이전트가 동시에 쓰지 않도록 쓰기 잠금이 있습니다.";
 
 // The agent area of the AI CLI profile screen.
@@ -5243,6 +5250,8 @@ pub fn mcp_feature_name(f: McpFeature) -> &'static str {
         McpFeature::BrowserCredentials => "브라우저 로그인 정보 입력",
         McpFeature::BrowserLiveView => "브라우저 화면 보기",
         McpFeature::BrowserRemoteControl => "브라우저 원격 조작",
+        McpFeature::McpDesktop => "에이전트 데스크톱 VM",
+        McpFeature::DesktopLiveView => "데스크톱 VM 화면 보기·조작",
         McpFeature::PhoneAttach => "휴대폰 첨부",
     }
 }

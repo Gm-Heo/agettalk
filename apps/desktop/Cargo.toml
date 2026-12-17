@@ -16,6 +16,10 @@ path = "src/main.rs"
 [dependencies]
 admin-view = { path = "../../crates/admin-view" }
 bridge-admin.workspace = true
+# The desktop VM screen talks to the VM helper service directly (docs/design/agent-desktop-vm.md).
+bridge-vm = { path = "../../crates/bridge-vm" }
+# Wiping the VM password and product key fields. Already in the workspace.
+zeroize.workspace = true
 # Each worker runs its own current-thread runtime (design section 2).
 tokio.workspace = true
 # Pinned here, not in the root, because only the GUI uses them. Approved downloads (section 8).

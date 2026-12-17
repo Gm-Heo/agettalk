@@ -32,6 +32,9 @@ bridge-pty = { path = "../bridge-pty" }
 # The agent browser (design agent-browser.md): system Edge over a CDP pipe, its URL policy and
 # value scan. Workspace crate; inert unless `mcp_browser` and an execution profile allow it.
 bridge-browser = { path = "../bridge-browser" }
+# The agent desktop VM (design agent-desktop-vm.md): the helper's pipe client and its closed
+# command set. Workspace crate; inert unless `mcp_desktop` and an execution profile allow it.
+bridge-vm = { path = "../bridge-vm" }
 tokio.workspace = true
 tokio-util.workspace = true
 tokio-rustls.workspace = true

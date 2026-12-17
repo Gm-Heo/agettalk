@@ -163,6 +163,9 @@ class AiTalkController {
   /// 보이고 `browser.control.*` 를 보낸다.
   bool supportsBrowserControl = false;
 
+  /// 연결된 Bridge 가 `desktop.view.v1`(에이전트 데스크톱 VM 보기·조작)을 알린다. 그때만 "VM 화면" 버튼을 보인다.
+  bool supportsDesktopView = false;
+
   // ---- 에이전트 브라우저 (§13.9·§13.10, ai_talk_browser.dart)
 
   /// 에이전트마다 마지막 `browser.state`(off 는 지운다). 메모리에만, 연결·잠금 때 지운다.
@@ -845,6 +848,7 @@ class AiTalkController {
     bool supportsBrowserView = false,
     bool supportsBrowserCredential = false,
     bool supportsBrowserControl = false,
+    bool supportsDesktopView = false,
     String? bridgeId,
   }) {
     _link = link;
@@ -858,6 +862,7 @@ class AiTalkController {
     this.supportsBrowserView = this.supportsActivity && supportsBrowserView;
     this.supportsBrowserCredential = supportsGroup && supportsBrowserCredential;
     this.supportsBrowserControl = this.supportsBrowserView && supportsBrowserControl;
+    this.supportsDesktopView = this.supportsBrowserControl && supportsDesktopView;
     // `feature.disabled` 는 그 연결의 것이다(PC 에서 다시 켰을 수 있다).
     orchDisabled = false;
     schedDisabled = false;

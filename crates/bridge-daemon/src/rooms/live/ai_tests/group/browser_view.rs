@@ -310,3 +310,141 @@ async fn remote_control_commands_follow_the_view() {
     assert_eq!(r.payload["active"], false);
     assert_eq!(r.sequence, None, "never stored");
 }
+
+/// The VM helper for the desktop routing: a screen for every `screen`, every input done.
+#[derive(Default)]
+struct VmFake {
+    inputs: std::sync::Mutex<Vec<bridge_vm::proto::DesktopInput>>,
+}
+
+impl crate::desktop::VmClient for VmFake {
+    fn call(
+        &self,
+        req: &bridge_vm::proto::Request,
+    ) -> Result<bridge_vm::proto::Response, crate::desktop::CallError> {
+        use base64::Engine as _;
+        use bridge_vm::proto::{Request, Response, Screen};
+        Ok(match req {
+            Request::Screen { max_width, .. } => Response::Screen(Box::new(Screen {
+                w: (*max_width).min(640),
+                h: 480,
+                guest_w: 1280,
+                guest_h: 960,
+                jpeg: base64::engine::general_purpose::STANDARD.encode(jpeg()),
+            })),
+            Request::Input(i) => {
+                self.inputs.lock().unwrap().push(i.clone());
+                Response::Done
+            }
+            _ => Response::Done,
+        })
+    }
+}
+
+/// The desktop VM's view and control (pseudo agent `desktop-vm`) through the group's commands:
+/// its own switch, announced with the browser's events even with no agent browser, the room's
+/// `view` right, closed payloads, the emergency lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_desktop_view_follows_its_switch_the_rights_and_the_lock() {
+    use crate::desktop::{DesktopManager, VIEW_AGENT};
+    let g = group_rig().await;
+    let (_ga, mut rx) = g.r.live.register(A);
+    let gid = group(&g).await;
+    let vm = Arc::new(VmFake::default());
+    let m = DesktopManager::new(vm.clone());
+    let mut toggles = OwnerToggles::new();
+    toggles.set(Feature::McpServer, true);
+    assert!(
+        g.r.live
+            .enable_orchestration(crate::rooms::live::ai_rooms::OrchStartup {
+                toggles,
+                desktop_for_test: Some(m.clone()),
+                ..Default::default()
+            })
+            .await
+    );
+    let reference = json!({"roomId": gid, "agentId": VIEW_AGENT});
+
+    // Its switch off: not announced, refused.
+    assert!(!g.r.live.capabilities().contains(&"desktop.view.v1"));
+    assert!(!g.r.live.capabilities().contains(&"browser.view.v1"));
+    let r = gcmd(&g.r, &owner(A), "browser.view.open", reference.clone(), "c-off").await;
+    assert_eq!(code(&r), "feature.disabled");
+
+    // On, with no agent browser at all: the desktop's view brings the browser's events.
+    g.r.live.orch_wire().unwrap().force_live_view_for_test(true);
+    let caps = g.r.live.capabilities();
+    for c in ["desktop.view.v1", "browser.view.v1", "browser.control.v1"] {
+        assert!(caps.contains(&c), "{c}: {caps:?}");
+    }
+
+    // The room's `view` right; closed payloads.
+    let r = gcmd(&g.r, &owner(B), "browser.view.open", reference.clone(), "c-b").await;
+    assert_eq!(code(&r), "perm.denied");
+    let r = gcmd(&g.r, &owner(B), "browser.control.start", reference.clone(), "c-bs").await;
+    assert_eq!(code(&r), "perm.denied");
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "browser.view.open",
+        json!({"roomId": gid, "agentId": VIEW_AGENT, "laneId": "x"}),
+        "c-x",
+    )
+    .await;
+    assert_eq!(code(&r), "proto.invalid");
+
+    // Open: the state, then a frame of the VM (unstored).
+    let r = gcmd(&g.r, &owner(A), "browser.view.open", reference.clone(), "c-open").await;
+    assert_eq!(r.kind, "browser.state", "{:?}", r.payload);
+    assert_eq!(r.payload["agentId"], VIEW_AGENT);
+    let f = next(&mut rx, is_frame).await;
+    assert_eq!(f.sequence, None, "never stored");
+    assert_eq!(f.payload["agentId"], VIEW_AGENT);
+
+    // Control: the owner drives, an input reaches the VM (no answer).
+    let r = gcmd(&g.r, &owner(A), "browser.control.start", reference.clone(), "c-s").await;
+    assert_eq!(r.kind, "browser.control");
+    assert_eq!(r.payload["active"], true);
+    assert!(m.human_driving());
+    let mut input = gcmd_stream(
+        &g.r,
+        &owner(A),
+        "browser.control.input",
+        json!({"roomId": gid, "agentId": VIEW_AGENT, "kind": "tap", "x": 0.5, "y": 0.5}),
+        "c-in",
+    );
+    assert!(input.recv().await.is_none());
+    for _ in 0..100 {
+        if !vm.inputs.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(vm.inputs.lock().unwrap().len(), 1);
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "browser.control.input",
+        json!({"roomId": gid, "agentId": VIEW_AGENT, "kind": "tap", "x": 1.5, "y": 0.5}),
+        "c-bad",
+    )
+    .await;
+    assert_eq!(code(&r), "proto.invalid");
+
+    // The emergency lock: every command refused.
+    g.r.fake
+        .emergency
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = gcmd(&g.r, &owner(A), "browser.view.open", reference.clone(), "c-l1").await;
+    assert_eq!(code(&r), "emergency.locked");
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "browser.control.input",
+        json!({"roomId": gid, "agentId": VIEW_AGENT, "kind": "key", "key": "Enter"}),
+        "c-l2",
+    )
+    .await;
+    assert_eq!(code(&r), "emergency.locked");
+    assert_eq!(vm.inputs.lock().unwrap().len(), 1);
+}

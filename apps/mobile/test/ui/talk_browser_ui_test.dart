@@ -27,7 +27,7 @@ Future<void> flush(WidgetTester t, [int n = 4]) async {
 Uint8List jpeg() => browserJpeg(320, 200);
 
 class Ui {
-  Ui({bool view = true, bool control = false}) {
+  Ui({bool view = true, bool control = false, bool desktop = false}) {
     connector = FakeConnector(
       historyEpoch: epochA,
       aiGroup: true,
@@ -36,6 +36,7 @@ class Ui {
         if (view) 'browser.view.v1',
         'browser.credential.v1',
         if (control) 'browser.control.v1',
+        if (desktop) 'desktop.view.v1',
       ],
     );
     repo = RoomRepository(
@@ -202,6 +203,63 @@ void main() {
     await t.pumpWidget(h.app());
     await flush(t);
     expect(find.byKey(const ValueKey('talk-browser-strip')), findsNothing);
+    expect(find.byKey(const ValueKey('talk-open-desktop-vm')), findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('desktop.view.v1: the VM button opens the VM''s view under its pseudo agent', (t) async {
+    phone(t);
+    // Without the capability: no button (browser view and control alone are not enough).
+    final old = Ui(control: true);
+    await old.online(t);
+    await t.pumpWidget(old.app());
+    await flush(t);
+    expect(find.byKey(const ValueKey('talk-open-desktop-vm')), findsNothing);
+    await t.pumpWidget(const SizedBox());
+
+    final h = Ui(control: true, desktop: true);
+    await h.online(t);
+    await t.pumpWidget(h.app());
+    await flush(t);
+    final button = find.byKey(const ValueKey('talk-open-desktop-vm'));
+    expect(button, findsOneWidget);
+    await t.tap(button);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    expect(find.byKey(const ValueKey('talk-browser-sheet')), findsOneWidget);
+    final open = h.bridge.last('browser.view.open');
+    expect(h.bridge.payload(open), {'roomId': talkGroup, 'agentId': 'desktop-vm'});
+    await h.ev(t, 'browser.state', {
+      'v': 1,
+      'roomId': talkGroup,
+      'agentId': 'desktop-vm',
+      'state': 'idle',
+      'title': 'Windows 11 VM',
+      'tabs': 1,
+    }, crid: h.bridge.crid(open));
+    expect(find.textContaining('데스크톱 VM'), findsWidgets);
+    final vmRow = find.byKey(const ValueKey('talk-browser-row-desktop-vm'));
+    expect(h.repo.talks.room(talkGroup)!.browserState('desktop-vm'), isNotNull);
+    await t.tapAt(const Offset(20, 40));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    final close = h.bridge.last('browser.view.close');
+    expect(h.bridge.ofType('browser.view.close').length, 1);
+    // The VM's state only comes while its view is open: its row goes with the view, and the
+    // close's answer does not bring it back.
+    await t.pump();
+    expect(h.repo.talks.room(talkGroup)!.browserState('desktop-vm'), isNull);
+    expect(vmRow, findsNothing);
+    await h.ev(t, 'browser.state', {
+      'v': 1,
+      'roomId': talkGroup,
+      'agentId': 'desktop-vm',
+      'state': 'idle',
+      'title': 'Windows 11 VM',
+      'tabs': 1,
+    }, crid: h.bridge.crid(close));
+    expect(vmRow, findsNothing);
+    expect(h.repo.talks.room(talkGroup)!.browserState('desktop-vm'), isNull);
     await t.pumpWidget(const SizedBox());
   });
 

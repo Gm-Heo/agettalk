@@ -2188,6 +2188,21 @@ impl ConfigTarget {
         Self::ai_model_set_with(&form, keep)
     }
 
+    /// The desktop VM on for this agent in one step (with MCP), as [`Self::ai_browser_on`].
+    pub fn ai_desktop_on(
+        view: &AiParticipantView,
+        listed_in: Option<InstanceId>,
+    ) -> Result<Self, Vec<String>> {
+        let mut form = ModelForm::new(view, listed_in);
+        form.mcp_on = true;
+        if !form.browser_allowed() {
+            return Err(vec![text::AI_DESKTOP_NOTE.to_owned()]);
+        }
+        let keep = form.desktop_on;
+        form.desktop_on = true;
+        Self::ai_model_set_with(&form, keep)
+    }
+
     // -------------------------------------------------------------- P3g2: MCP connection
 
     /// Turn a feature of `status` (read in run `run`) on or off. A feature that this build does

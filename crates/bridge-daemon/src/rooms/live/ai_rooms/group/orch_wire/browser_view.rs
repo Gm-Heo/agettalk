@@ -121,6 +121,50 @@ impl ViewPort for GroupViewPort {
     }
 }
 
+/// The desktop VM's live view (`crate::desktop`): the rooms' rights and outbox as for the
+/// browser, its own switch (`desktop_live_view`), and no `browser.state` to watchers (only to a
+/// device with its view open, so an old phone never gets the pseudo agent).
+pub(crate) struct DesktopViewPort {
+    pub(crate) live: Weak<Live>,
+}
+
+impl DesktopViewPort {
+    fn rooms(&self) -> GroupViewPort {
+        GroupViewPort {
+            live: self.live.clone(),
+        }
+    }
+}
+
+impl ViewPort for DesktopViewPort {
+    fn enabled(&self) -> bool {
+        self.live.upgrade().is_some_and(|l| {
+            !l.backend.emergency_locked() && l.orch_wire().is_some_and(|w| w.desktop_view_on())
+        })
+    }
+
+    fn may_view(&self, device: &str, group: &str) -> bool {
+        self.rooms().may_view(device, group)
+    }
+
+    fn state_watchers(&self, _group: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn send(&self, device: &str, kind: &'static str, group: &str, payload: Value) -> bool {
+        self.rooms().send(device, kind, group, payload)
+    }
+
+    fn online(&self, device: &str) -> bool {
+        self.rooms().online(device)
+    }
+
+    fn control_changed(&self, device: &str, group: &str, agent: &str, started: bool, reason: &str) {
+        self.rooms()
+            .control_changed(device, group, agent, started, reason);
+    }
+}
+
 /// A `browser.control.input` as the engine takes it; `None`: not well formed (points are
 /// fractions 0..=1 of the frame, scroll deltas within ±5 views, text 1..=1000 characters with no
 /// control character, the three keys only; no field of another kind).
@@ -181,6 +225,20 @@ impl OrchWire {
         self.gate.effective(Feature::BrowserLiveView)
     }
 
+    /// The agent desktop VM, when its build gate is on.
+    pub(crate) fn desktop(&self) -> Option<&Arc<crate::desktop::DesktopManager>> {
+        self.desktop.as_ref()
+    }
+
+    /// `desktop_live_view` is in effect.
+    pub(crate) fn desktop_view_on(&self) -> bool {
+        #[cfg(test)]
+        if self.live_view_forced.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.gate.effective(Feature::DesktopLiveView)
+    }
+
     /// **Tests only**: the live view counts as in effect (`on`) whatever its gates.
     #[cfg(test)]
     pub(crate) fn force_live_view_for_test(&self, on: bool) {
@@ -197,6 +255,14 @@ impl OrchWire {
         if self.browser.is_some() && self.live_view_on() {
             caps.push(VIEW_CAPABILITY);
             caps.push(CONTROL_CAPABILITY);
+        }
+        // The desktop VM's view and control use the same events (pseudo agent `desktop-vm`).
+        if self.desktop.is_some() && self.desktop_view_on() {
+            caps.push(crate::desktop::VIEW_CAPABILITY);
+            if !caps.contains(&VIEW_CAPABILITY) {
+                caps.push(VIEW_CAPABILITY);
+                caps.push(CONTROL_CAPABILITY);
+            }
         }
         caps
     }
@@ -221,6 +287,10 @@ impl AiLive {
         if let Some(h) = self.view_hub() {
             let d = device.to_owned();
             self.runtime.spawn(async move { h.device_gone(&d) });
+        }
+        if let Some(m) = self.group.orch.get().and_then(|w| w.desktop().cloned()) {
+            let d = device.to_owned();
+            self.runtime.spawn(async move { m.device_gone(&d) });
         }
     }
 
@@ -286,6 +356,20 @@ impl AiLive {
         let Some(w) = self.group.orch.get() else {
             return refuse(RoomError::NotImplemented.code());
         };
+        // The desktop VM (pseudo agent `desktop-vm`): its own hub, switch and control.
+        if frame.payload.get("agentId").and_then(Value::as_str) == Some(crate::desktop::VIEW_AGENT) {
+            let Some(m) = w.desktop().cloned() else {
+                return refuse(RoomError::NotImplemented.code());
+            };
+            if !w.desktop_view_on() {
+                return refuse("feature.disabled");
+            }
+            if live.backend.emergency_locked() {
+                return refuse("emergency.locked");
+            }
+            let room = room.to_owned();
+            return desktop_view_command(&m, device, &room, kind, frame.payload, c);
+        }
         let Some(hub) = w.browser().map(|b| b.live_hub().clone()) else {
             return refuse(RoomError::NotImplemented.code());
         };
@@ -361,4 +445,68 @@ impl AiLive {
         let _ = tx.try_send(ai_event(STATE_EVENT, &room, c, p));
         Ok(super::super::seq::AiStream { events: rx })
     }
+}
+
+/// `browser.view.*` and `browser.control.*` on the desktop VM's pseudo agent (the caller checked
+/// the room's rights, the switch and the lock). The view shows the room's desktop context, made
+/// on the first open.
+fn desktop_view_command(
+    m: &Arc<crate::desktop::DesktopManager>,
+    device: &str,
+    room: &str,
+    kind: &str,
+    payload: Value,
+    c: Option<&str>,
+) -> Result<super::super::seq::AiStream, Box<ServerEvent>> {
+    use crate::desktop::VIEW_AGENT;
+    let refuse = |code: &str| Err(Box::new(error(code, c)));
+    let hub = m.live_hub().clone();
+    let (tx, rx) = mpsc::channel(1);
+    match kind {
+        "browser.view.ack" => {
+            let Ok(x) = serde_json::from_value::<BrowserViewAck>(payload) else {
+                return refuse(RoomError::Invalid.code());
+            };
+            hub.ack(device, room, VIEW_AGENT, x.frame_id);
+        }
+        "browser.control.input" => {
+            // Never logged: the text may be a code the owner types.
+            let Ok(x) = serde_json::from_value::<BrowserControlInput>(payload) else {
+                return refuse(RoomError::Invalid.code());
+            };
+            let Some(i) = control_input_of(x) else {
+                return refuse(RoomError::Invalid.code());
+            };
+            if let Err(code) = hub.control_input(device, room, VIEW_AGENT, i) {
+                return refuse(code);
+            }
+        }
+        _ => {
+            if serde_json::from_value::<BrowserViewRef>(payload).is_err() {
+                return refuse(RoomError::Invalid.code());
+            }
+            let (event, p) = match kind {
+                "browser.view.open" => {
+                    m.ensure_room(room);
+                    match hub.open(device, room, VIEW_AGENT) {
+                        Some(p) => (STATE_EVENT, p),
+                        None => return refuse("room.limit"),
+                    }
+                }
+                "browser.view.close" => (STATE_EVENT, hub.close(device, room, VIEW_AGENT)),
+                "browser.control.start" => {
+                    if let Err(code) = m.control_start(device, room) {
+                        return refuse(code);
+                    }
+                    (CONTROL_EVENT, control_payload(room, VIEW_AGENT, true, None, None))
+                }
+                "browser.control.end" => {
+                    (CONTROL_EVENT, hub.control_end(device, room, VIEW_AGENT))
+                }
+                _ => return refuse(RoomError::NotImplemented.code()),
+            };
+            let _ = tx.try_send(ai_event(event, room, c, p));
+        }
+    }
+    Ok(super::super::seq::AiStream { events: rx })
 }

@@ -304,6 +304,12 @@ fn valid_args(t: Tool) -> Value {
             json!({"site":"site-00112233445566778899aabbccddeeff","field":"password"})
         }
         Tool::BrowserScreenshot | Tool::BrowserClose | Tool::BrowserListSites => json!({}),
+        Tool::DesktopScreenshot => json!({}),
+        Tool::DesktopClick => json!({"x":10,"y":20}),
+        Tool::DesktopType => json!({"text":"hello"}),
+        Tool::DesktopPressKey => json!({"key":"Ctrl+L"}),
+        Tool::DesktopScroll => json!({"x":10,"y":20,"notches":3}),
+        Tool::DesktopWait => json!({"ms":10}),
     }
 }
 
@@ -1008,11 +1014,23 @@ async fn sec_mcp_07_tools_list_follows_flags() {
     assert!(tool_names(&rpc(&fx, t.expose(), list.clone()).await).is_empty());
     fx.flags.set(feature::MCP_SERVER, true);
 
+    // The desktop off: its tools go, nothing else (and it stays off below).
+    fx.flags.set(feature::MCP_DESKTOP, false);
+    let no_desktop: Vec<String> = Tool::ALL
+        .iter()
+        .filter(|t| !t.is_desktop())
+        .map(|t| t.name().to_owned())
+        .collect();
+    assert_eq!(
+        tool_names(&rpc(&fx, t.expose(), list.clone()).await),
+        no_desktop
+    );
+
     // The browser off: its tools go, nothing else (and it stays off below).
     fx.flags.set(feature::MCP_BROWSER, false);
     let no_browser: Vec<String> = Tool::ALL
         .iter()
-        .filter(|t| !t.is_browser())
+        .filter(|t| !t.is_browser() && !t.is_desktop())
         .map(|t| t.name().to_owned())
         .collect();
     assert_eq!(
@@ -1247,11 +1265,22 @@ async fn initialize_ping_and_notifications_round_trip() {
     let no_fill = off["result"]["instructions"].as_str().expect("browser guidance");
     assert!(no_fill.contains("browser_navigate") && !no_fill.contains("browser_fill_credential"));
     fx.flags.set(feature::BROWSER_CREDENTIALS, true);
+    // The desktop VM's guidance: the VM for sites that reject the browser, 2FA codes from
+    // the owner in the chat, no Korean typing.
+    assert!(
+        no_fill.contains("desktop_screenshot") && no_fill.contains("Google") && no_fill.contains("2단계"),
+        "{no_fill}"
+    );
+    fx.flags.set(feature::MCP_DESKTOP, false);
+    let off = rpc(&fx, t.expose(), init(1)).await;
+    let no_desktop = off["result"]["instructions"].as_str().expect("browser guidance");
+    assert!(!no_desktop.contains("desktop_"), "{no_desktop}");
     // Neither: no instructions.
     fx.flags.set(feature::MCP_BROWSER, false);
     let off = rpc(&fx, t.expose(), init(1)).await;
     assert!(off["result"].get("instructions").is_none());
     fx.flags.set(feature::MCP_BROWSER, true);
+    fx.flags.set(feature::MCP_DESKTOP, true);
     fx.flags.set(feature::MCP_POST, true);
 
     let v = rpc(

@@ -95,6 +95,7 @@ fn wire_mcp(m: Option<McpAccess>) -> AiMcpAccess {
             on: true,
             rw: m.rw,
             browser: m.browser,
+            desktop: m.desktop,
         },
         _ => AiMcpAccess::OFF,
     }
@@ -107,6 +108,7 @@ fn mcp_of(m: AiMcpAccess) -> Option<McpAccess> {
         on: true,
         rw: m.rw,
         browser: m.browser,
+        desktop: m.desktop,
     })
 }
 
@@ -388,13 +390,15 @@ pub(super) fn requested_content(
     Ok(content)
 }
 
-/// An owner switch of the agent browser on the wire.
+/// An owner switch of the agent browser or the desktop VM on the wire.
 fn wire_feature(f: Feature) -> Option<McpFeature> {
     Some(match f {
         Feature::McpServer => McpFeature::McpServer,
         Feature::McpBrowser => McpFeature::McpBrowser,
         Feature::BrowserCredentials => McpFeature::BrowserCredentials,
         Feature::BrowserLiveView => McpFeature::BrowserLiveView,
+        Feature::McpDesktop => McpFeature::McpDesktop,
+        Feature::DesktopLiveView => McpFeature::DesktopLiveView,
         _ => return None,
     })
 }
@@ -477,13 +481,15 @@ fn exec_task_with(
 ///
 /// The save and the switch write run as one detached task: the session's change limit drops
 /// only the wait for the answer, never the switch write after a saved profile.
-fn browser_task(bridge: &BridgeHandle, change: ExecChange, id: &str) -> Task {
+/// The same one action for an agent with the desktop VM tools (`mcp.desktop`, its switches
+/// `mcp_server`, `mcp_desktop`, `desktop_live_view`), alone or together with the browser.
+fn browser_task(bridge: &BridgeHandle, change: ExecChange, id: &str, wanted: Vec<Feature>) -> Task {
     let bridge = bridge.shared();
     let id = id.to_owned();
     let task = tokio::spawn(async move {
         let env = bridge.mcp_reg_env();
         let locked = || bridge.is_emergency_locked();
-        browser_run(env.as_ref(), &locked, change, &id, |change, features_on| {
+        switches_run(env.as_ref(), &locked, &wanted, change, &id, |change, features_on| {
             exec_task_with(&bridge, change, features_on, |id| {
                 Some(ConfigDone::ExecProfileModelSaved(profile_ref(id)?))
             })
@@ -502,6 +508,7 @@ fn browser_task(bridge: &BridgeHandle, change: ExecChange, id: &str) -> Task {
 }
 
 /// [`browser_task`]'s steps, with the change's run (`exec`) and the lock given (tests).
+#[cfg(test)]
 pub(crate) async fn browser_run<F, Fut>(
     env: Option<&crate::admin::mcp_reg::McpRegEnv>,
     locked: &(dyn Fn() -> bool + Send + Sync),
@@ -513,10 +520,27 @@ where
     F: FnOnce(ExecChange, Vec<Feature>) -> Fut,
     Fut: Future<Output = CommandResult>,
 {
-    use crate::admin::mcp_reg::{browser_switches_digest, browser_switches_off, browser_switches_on};
+    let wanted = crate::admin::mcp_reg::needed_switches(true, false);
+    switches_run(env, locked, &wanted, change, id, exec).await
+}
+
+/// [`browser_run`] for any set of switches (`wanted`, in order).
+pub(crate) async fn switches_run<F, Fut>(
+    env: Option<&crate::admin::mcp_reg::McpRegEnv>,
+    locked: &(dyn Fn() -> bool + Send + Sync),
+    wanted: &[Feature],
+    change: ExecChange,
+    id: &str,
+    exec: F,
+) -> CommandResult
+where
+    F: FnOnce(ExecChange, Vec<Feature>) -> Fut,
+    Fut: Future<Output = CommandResult>,
+{
+    use crate::admin::mcp_reg::{browser_switches_digest, browser_switches_on, switches_off};
     // Without the orchestration wiring there is no switch (and no browser) to turn on.
     let (revision, off) = match env {
-        Some(env) => match browser_switches_off(env).await {
+        Some(env) => match switches_off(env, wanted).await {
             Ok(x) => x,
             Err(_) => return internal(),
         },
@@ -550,7 +574,7 @@ where
         return result;
     }
     // Those of the reviewed switches that are still off (read again; all of them if unknown).
-    let still: Vec<Feature> = match browser_switches_off(env).await {
+    let still: Vec<Feature> = match switches_off(env, wanted).await {
         Ok((_, now)) => off.iter().copied().filter(|f| now.contains(f)).collect(),
         Err(_) => off.clone(),
     };
@@ -718,22 +742,29 @@ pub(super) fn change(bridge: &BridgeHandle, cmd: &Command) -> Option<Task> {
             under_icon_lock(bridge, task)
         }
         Command::ExecProfileModelSet(m) => {
-            let prepared = (|| -> Result<(ExecChange, bool), ChangeError> {
+            let prepared = (|| -> Result<(ExecChange, Vec<Feature>), ChangeError> {
                 let expected = sha_bytes(&m.expected_digest)?;
                 let confirm = exec_confirm(&m.confirm)?;
                 let id = m.profile_id.as_str();
                 let (_, meta, _) = current(bridge, id)?;
                 let content = requested_content(m, &meta.adapter_kind)?;
-                // The browser on (newly or kept): its switches are checked and offered.
-                let browser = content.mcp.as_ref().is_some_and(|x| x.on && x.browser);
+                // The browser or the desktop VM on (newly or kept): their switches are checked
+                // and offered.
+                let flag = |f: fn(&McpAccess) -> bool| content.mcp.as_ref().is_some_and(|x| x.on && f(x));
+                let wanted = crate::admin::mcp_reg::needed_switches(
+                    flag(|x| x.browser),
+                    flag(|x| x.desktop),
+                );
                 Ok((
                     ExecChange::content(id.to_owned(), content, expected, confirm),
-                    browser,
+                    wanted,
                 ))
             })();
             match prepared {
-                Ok((change, true)) => browser_task(bridge, change, m.profile_id.as_str()),
-                Ok((change, false)) => exec_task(bridge, change, |id| {
+                Ok((change, wanted)) if !wanted.is_empty() => {
+                    browser_task(bridge, change, m.profile_id.as_str(), wanted)
+                }
+                Ok((change, _)) => exec_task(bridge, change, |id| {
                     Some(ConfigDone::ExecProfileModelSaved(profile_ref(id)?))
                 }),
                 Err(e) => refused(e),
@@ -852,11 +883,13 @@ mod tests {
                     on: true,
                     rw: false,
                     browser: false,
+                    desktop: false,
                 },
                 Some(McpAccess {
                     on: true,
                     rw: false,
                     browser: false,
+                    desktop: false,
                 }),
             ),
             (AiMcpAccess::RW, Some(McpAccess::RW)),
@@ -877,6 +910,7 @@ mod tests {
                 on: false,
                 rw: true,
                 browser: true,
+                desktop: false,
             })),
             AiMcpAccess::OFF
         );

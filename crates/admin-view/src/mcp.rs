@@ -96,6 +96,22 @@ pub fn browser_switches_off(status: Option<&McpStatusView>) -> bool {
     })
 }
 
+/// The owner switches an agent with the desktop VM needs (as [`BROWSER_SWITCHES`]).
+pub const DESKTOP_SWITCHES: [McpFeature; 3] = [
+    McpFeature::McpServer,
+    McpFeature::McpDesktop,
+    McpFeature::DesktopLiveView,
+];
+
+/// A switch the desktop VM needs is built and off in `status` (unknown status: `false`).
+pub fn desktop_switches_off(status: Option<&McpStatusView>) -> bool {
+    status.is_some_and(|s| {
+        DESKTOP_SWITCHES
+            .iter()
+            .any(|f| feature(s, *f).is_some_and(|v| v.built && !v.owner_on))
+    })
+}
+
 /// The port as typed: digits, 1024 or above.
 pub fn port_input(typed: &str) -> Result<u16, String> {
     let t = typed.trim();

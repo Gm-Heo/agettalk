@@ -218,6 +218,9 @@ pub struct ModelForm {
     /// the confirmed change switches it on, the daemon also turns on the owner switches it
     /// needs, listed in the review).
     pub browser_on: bool,
+    /// "데스크톱 VM 사용": the desktop VM's tools (needs MCP; as the browser: the confirmed change
+    /// also turns on the owner switches it needs, listed in the review).
+    pub desktop_on: bool,
     pub listed_in: Option<InstanceId>,
 }
 
@@ -244,6 +247,7 @@ impl ModelForm {
                 .unwrap_or_default(),
             mcp_on: view.mcp.on,
             browser_on: view.mcp.on && view.mcp.browser,
+            desktop_on: view.mcp.on && view.mcp.desktop,
             listed_in,
         }
     }
@@ -260,6 +264,7 @@ impl ModelForm {
         };
         AiMcpAccess {
             browser: self.browser_on,
+            desktop: self.desktop_on,
             ..base
         }
     }

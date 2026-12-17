@@ -1010,6 +1010,7 @@ pub const MODEL_PLACEHOLDER: &str = "{model}";
 const AGENT_CONTENT_DOMAIN: &[u8] = b"agettalk-exec-agent-v1";
 const MCP_CONTENT_DOMAIN: &[u8] = b"agettalk-exec-mcp-v1";
 const BROWSER_CONTENT_DOMAIN: &[u8] = b"agettalk-exec-browser-v1";
+const DESKTOP_CONTENT_DOMAIN: &[u8] = b"agettalk-exec-desktop-v1";
 
 /// A model name (the rule shared with bridge-storage, bridge-admin and admin-view): 1 to
 /// [`MAX_MODEL_BYTES`] bytes, the first an ASCII letter or digit, the rest
@@ -1095,6 +1096,10 @@ pub struct McpAccess {
     /// tokens may also get the browser tools (while the `mcp_browser` feature is in effect).
     /// Needs `on`. Inside the digest only when set, so every profile without it keeps its digest.
     pub browser: bool,
+    /// `mcp.desktop` (design `agent-desktop-vm.md`, owner 2026-12-17): the agent's lane tokens
+    /// may also get the desktop VM tools (while `mcp_desktop` is in effect). Needs `on`. Inside
+    /// the digest only when set, like `browser`.
+    pub desktop: bool,
 }
 
 impl McpAccess {
@@ -1103,12 +1108,14 @@ impl McpAccess {
         on: true,
         rw: true,
         browser: false,
+        desktop: false,
     };
     /// On, with the browser tools.
     pub const RW_BROWSER: McpAccess = McpAccess {
         on: true,
         rw: true,
         browser: true,
+        desktop: false,
     };
 }
 
@@ -1122,6 +1129,31 @@ pub fn mcp_level(mcp: Option<McpAccess>) -> u8 {
         Some(m) if m.on => 1,
         // Not a valid form ([`check_agent_content`]); counted as off.
         Some(_) => 0,
+    }
+}
+
+/// `after` allows nothing that `before` did not: MCP not switched on, and neither the browser
+/// nor the desktop added (a change that keeps or lowers these is tightening; anything else is
+/// reviewed with `재승인`). `rw` does not count (see [`McpAccess`]).
+pub fn mcp_within(after: Option<McpAccess>, before: Option<McpAccess>) -> bool {
+    let flags = |m: Option<McpAccess>| match m {
+        Some(m) if m.on => (true, m.browser, m.desktop),
+        _ => (false, false, false),
+    };
+    let (a, b) = (flags(after), flags(before));
+    (!a.0 || b.0) && (!a.1 || b.1) && (!a.2 || b.2)
+}
+
+/// The MCP permission as one audit word: `off`, `on`, `browser`, `desktop`, `browser-desktop`.
+pub fn mcp_word(mcp: Option<McpAccess>) -> &'static str {
+    match mcp {
+        Some(m) if m.on => match (m.browser, m.desktop) {
+            (false, false) => "on",
+            (true, false) => "browser",
+            (false, true) => "desktop",
+            (true, true) => "browser-desktop",
+        },
+        _ => "off",
     }
 }
 
@@ -1154,6 +1186,11 @@ impl ExecAgentContent {
     pub fn browser_on(&self) -> bool {
         mcp_level(self.mcp) >= 2
     }
+
+    /// `mcp:on` with `desktop` (the desktop VM tools may be given to its lane tokens).
+    pub fn desktop_on(&self) -> bool {
+        self.mcp.is_some_and(|m| m.on && m.desktop)
+    }
 }
 
 /// [`validate_model`], [`check_model_args`], a template whenever a model is set, and an `mcp`
@@ -1181,7 +1218,8 @@ pub fn check_agent_content(c: &ExecAgentContent) -> Result<(), RoomError> {
 /// modelArgs: LP(0x00), or LP(0x01) ‖ LP(u32be(count)) ‖ LP(arg)…`, and, **only when `mcp` is
 /// set**, `‖ LP("agettalk-exec-mcp-v1") ‖ LP(on? 1 : 0) ‖ LP(rw? 1 : 0)`, then, **only when
 /// `browser` is set**, `‖ LP("agettalk-exec-browser-v1") ‖ LP(1)`. So content without `mcp` keeps
-/// the digest it had before `mcp` existed, and `mcp` without `browser` the one before `browser`.
+/// the digest it had before `mcp` existed, and `mcp` without `browser` the one before `browser`. Then, **only when `desktop` is set**,
+/// `‖ LP("agettalk-exec-desktop-v1") ‖ LP(1)`.
 pub fn exec_profile_digest_ext(
     id: &str,
     spec: &ExecProfileSpec,
@@ -1216,6 +1254,11 @@ pub fn exec_profile_digest_ext(
         // Only when on: a profile without the browser keeps its digest.
         if m.browser {
             push_lp(&mut out, BROWSER_CONTENT_DOMAIN)?;
+            push_lp(&mut out, &[1])?;
+        }
+        // Likewise the desktop VM: a profile without it keeps its digest.
+        if m.desktop {
+            push_lp(&mut out, DESKTOP_CONTENT_DOMAIN)?;
             push_lp(&mut out, &[1])?;
         }
     }
@@ -2929,6 +2972,7 @@ pub(crate) mod tests {
                 on: true,
                 rw: false,
                 browser: false,
+                desktop: false,
             }),
             ..ExecAgentContent::default()
         };
@@ -2987,11 +3031,13 @@ pub(crate) mod tests {
                 on: false,
                 rw: true,
                 browser: false,
+                desktop: false,
             },
             McpAccess {
                 on: false,
                 rw: false,
                 browser: false,
+                desktop: false,
             },
         ] {
             let c = ExecAgentContent {
@@ -3010,6 +3056,7 @@ pub(crate) mod tests {
                 on: false,
                 rw: true,
                 browser: false,
+                desktop: false,
             })),
             0
         );
@@ -3051,11 +3098,56 @@ pub(crate) mod tests {
                 on: false,
                 rw: false,
                 browser: true,
+                desktop: false,
             }),
             ..ExecAgentContent::default()
         };
         assert_eq!(check_agent_content(&bad), Err(RoomError::Invalid));
         assert_eq!(mcp_level(bad.mcp), 0);
+    }
+
+    /// `mcp.desktop`: inside the digest after the browser's piece, only when set; adding it is
+    /// never tightening.
+    #[test]
+    fn mcp_desktop_is_inside_the_digest_only_when_set() {
+        let spec = win_spec();
+        let ext = |c: &ExecAgentContent| exec_profile_digest_ext("exec-1", &spec, c).unwrap();
+        let with = |browser, desktop| ExecAgentContent {
+            mcp: Some(McpAccess {
+                on: true,
+                rw: true,
+                browser,
+                desktop,
+            }),
+            ..ExecAgentContent::default()
+        };
+        let mut m = digest_input("exec-1", &spec).unwrap();
+        lp(&mut m, b"agettalk-exec-agent-v1");
+        lp(&mut m, b"choices");
+        lp(&mut m, &[0]);
+        lp(&mut m, &[0]);
+        lp(&mut m, b"agettalk-exec-mcp-v1");
+        lp(&mut m, &[1]);
+        lp(&mut m, &[1]);
+        let mut d = m.clone();
+        lp(&mut d, b"agettalk-exec-desktop-v1");
+        lp(&mut d, &[1]);
+        assert_eq!(ext(&with(false, true)), sha256(&d));
+        lp(&mut m, b"agettalk-exec-browser-v1");
+        lp(&mut m, &[1]);
+        lp(&mut m, b"agettalk-exec-desktop-v1");
+        lp(&mut m, &[1]);
+        assert_eq!(ext(&with(true, true)), sha256(&m));
+        assert!(with(false, true).desktop_on() && !with(true, false).desktop_on());
+        // Tightening only when nothing is added.
+        let (b, dk, both) = (with(true, false).mcp, with(false, true).mcp, with(true, true).mcp);
+        assert!(!mcp_within(dk, b) && !mcp_within(b, dk));
+        assert!(mcp_within(b, both) && mcp_within(dk, both) && mcp_within(None, dk));
+        assert!(!mcp_within(dk, None));
+        assert_eq!(
+            [mcp_word(None), mcp_word(b), mcp_word(dk), mcp_word(both)],
+            ["off", "browser", "desktop", "browser-desktop"]
+        );
     }
 
     #[test]

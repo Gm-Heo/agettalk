@@ -1,0 +1,53 @@
+[package]
+name = "bridge-vm"
+description = "AGETTALK desktop VM (docs/design/agent-desktop-vm.md): the VM helper service, its pipe protocol and the PC admin side"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+# The privileged helper: a Windows service (LocalSystem) installed from the admin GUI with one
+# administrator prompt. It is built on every OS so that the pure parts are tested everywhere, but
+# it only does something on Windows.
+[[bin]]
+name = "agettalk-vm-helper"
+path = "src/bin/agettalk-vm-helper.rs"
+
+# All already in Cargo.lock as workspace dependencies: nothing new is downloaded.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+# PowerShell's -EncodedCommand, the answer file's password encoding.
+base64.workspace = true
+# SHA-256 of the helper program before the elevated copy checks it again.
+sha2.workspace = true
+hex.workspace = true
+# The "make a password" button.
+getrandom.workspace = true
+# The screen's JPEG (`desktop.rs`): the small encoder of the agent browser. Workspace crate.
+bridge-browser = { path = "../bridge-browser" }
+
+[target.'cfg(windows)'.dependencies]
+# Pipes: the helper's pipe and its client; Authorization: SDDL; Services: the service itself;
+# Threading/Security: tokens; Shell: the administrator prompt (ShellExecuteExW "runas", which needs
+# the Registry types); SystemInformation: GetSystemDirectoryW; Registry: the helper's owner value.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[lints]
+workspace = true

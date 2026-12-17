@@ -9777,6 +9777,8 @@ fn the_mcp_wire_names_are_the_daemon_names() {
             "browser_credentials",
             "browser_live_view",
             "browser_remote_control",
+            "mcp_desktop",
+            "desktop_live_view",
             "phone_attach",
         ]
     );

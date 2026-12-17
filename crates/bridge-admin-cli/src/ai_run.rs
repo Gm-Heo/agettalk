@@ -7,7 +7,7 @@
 //! - `ai agent set --profile <ID> [--handle <h>|--no-handle] [--kind <종류>]
 //!   [--icon preset:<id>|file:<PNG 절대 경로>|none]`: outside the digest, no new approval.
 //! - `ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <a>]...
-//!   [--cwd-policy choices|root] [--mcp off|on|browser]`: inside the digest; reviewed with `재승인`
+//!   [--cwd-policy choices|root] [--mcp off|on|browser|desktop|browser-desktop]`: inside the digest; reviewed with `재승인`
 //!   unless it only narrows. Without `--mcp` the listed permission is sent back unchanged.
 //! - `ai models <종류>`: the built-in, **unverified** model table.
 //! - `ai projects`: the project folders under the root, names only.
@@ -43,7 +43,7 @@ AI 대화 그룹(PC 전용):
                              에이전트 정보 바꾸기. 승인·세션은 그대로. 아이콘 파일은 32 KiB 이하
                              정사각형 PNG만, Bridge가 한 번 읽고 경로는 저장하지 않음
   ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <인자>]...
-               [--cwd-policy choices|root] [--mcp off|on|browser]
+               [--cwd-policy choices|root] [--mcp off|on|browser|desktop|browser-desktop]
                              모델, 작업 폴더 방식, MCP 권한(off 끔·on 켬·browser 브라우저까지).
                              browser로 켜면 필요한 기능 스위치(MCP 서버·에이전트 브라우저·
                              로그인 정보 입력·화면 보기)도 같은 ‘재승인’으로 함께 켜짐.
@@ -96,7 +96,7 @@ pub enum AiCmd {
 
 const ROOT_SET_USAGE: &str = "ai root set <절대 경로> [--confirm <문구> --review <sha256:…>]";
 const AGENT_SET_USAGE: &str = "ai agent set --profile <ID> [--handle <핸들>|--no-handle] [--kind <종류>] [--icon preset:<id>|file:<경로>|none]";
-const MODEL_SET_USAGE: &str = "ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <인자>]... [--cwd-policy choices|root] [--mcp off|on|browser] [--confirm <문구> --review <sha256:…>]";
+const MODEL_SET_USAGE: &str = "ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <인자>]... [--cwd-policy choices|root] [--mcp off|on|browser|desktop|browser-desktop] [--confirm <문구> --review <sha256:…>]";
 
 fn set_once<V>(slot: &mut Option<V>, value: V, flag: &str) -> Result<(), String> {
     if slot.is_some() {
@@ -241,16 +241,27 @@ fn mcp_arg(s: &str) -> Option<AiMcpAccess> {
         "on" | "rw" | "ro" => Some(AiMcpAccess::RW),
         // MCP with the agent browser tools (design agent-browser.md; reviewed with 재승인).
         "browser" => Some(AiMcpAccess::RW_BROWSER),
+        // MCP with the desktop VM tools (design agent-desktop-vm.md; reviewed with 재승인).
+        "desktop" => Some(AiMcpAccess {
+            desktop: true,
+            ..AiMcpAccess::RW
+        }),
+        "browser-desktop" => Some(AiMcpAccess {
+            desktop: true,
+            ..AiMcpAccess::RW_BROWSER
+        }),
         _ => None,
     }
 }
 
 /// An MCP permission as shown: `off` or `on` (`rw` has no effect).
 fn mcp_text(m: &AiMcpAccess) -> &'static str {
-    match (m.on, m.browser) {
-        (false, _) => "off",
-        (true, false) => "on",
-        (true, true) => "browser",
+    match (m.on, m.browser, m.desktop) {
+        (false, _, _) => "off",
+        (true, false, false) => "on",
+        (true, true, false) => "browser",
+        (true, false, true) => "desktop",
+        (true, true, true) => "browser-desktop",
     }
 }
 
@@ -993,12 +1004,17 @@ mod tests {
         assert_eq!(mcp_arg("all"), None);
         assert_eq!(mcp_arg("browser"), Some(AiMcpAccess::RW_BROWSER));
         assert_eq!(mcp_text(&AiMcpAccess::RW_BROWSER), "browser");
+        let both = mcp_arg("browser-desktop").unwrap();
+        assert!(both.on && both.browser && both.desktop);
+        assert_eq!(mcp_text(&both), "browser-desktop");
+        assert_eq!(mcp_text(&mcp_arg("desktop").unwrap()), "desktop");
         assert_eq!(mcp_text(&AiMcpAccess::RW), "on");
         assert_eq!(
             mcp_text(&AiMcpAccess {
                 on: true,
                 rw: false,
                 browser: false,
+                desktop: false,
             }),
             "on"
         );

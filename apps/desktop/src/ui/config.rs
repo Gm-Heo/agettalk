@@ -2111,6 +2111,28 @@ fn ai_agents(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, fra
                             open(frame, target);
                         }
                     }
+                    // The desktop VM: the same one-step change (MCP, the desktop VM and its
+                    // switches, reviewed with 재승인).
+                    let desktop_on = view.mcp.on && view.mcp.desktop;
+                    let desktop_off =
+                        admin_view::mcp::desktop_switches_off(model.config.mcp.page.as_ref());
+                    if desktop_on && desktop_off {
+                        ui.label(theme::attention(ui, text::AI_DESKTOP_SWITCHES_OFF));
+                    }
+                    if (!desktop_on || desktop_off)
+                        && view.adapter_kind != bridge_admin::proto::AiAdapterKind::Generic
+                    {
+                        let checked = ConfigTarget::ai_desktop_on(view, list.instance);
+                        let desktop_on = ui.add_enabled(
+                            change && !locked && checked.is_ok(),
+                            theme::button(text::AI_DESKTOP_ON_BUTTON),
+                        );
+                        if desktop_on.clicked()
+                            && let Ok(target) = checked
+                        {
+                            open(frame, target);
+                        }
+                    }
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         let edit = ui.add(theme::button(text::AI_AGENT_EDIT_BUTTON));
@@ -2432,6 +2454,7 @@ fn ai_model_form(
     // switches it also turns on. Only with MCP on, for a CLI agent.
     if !form.mcp_on {
         form.browser_on = false;
+        form.desktop_on = false;
     }
     let allowed = form.browser_allowed();
     ui.add_enabled(
@@ -2439,6 +2462,11 @@ fn ai_model_form(
         Checkbox::new(&mut form.browser_on, text::AI_BROWSER_ON_LABEL),
     );
     ui.weak(text::AI_BROWSER_NOTE);
+    ui.add_enabled(
+        allowed,
+        Checkbox::new(&mut form.desktop_on, text::AI_DESKTOP_ON_LABEL),
+    );
+    ui.weak(text::AI_DESKTOP_NOTE);
     if form.args_editable() {
         lines_input(ui, text::AI_ARGS_GENERIC_LABEL, &mut form.args, 4);
     } else {

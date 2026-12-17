@@ -164,6 +164,9 @@ pub struct McpAccessRecord {
     /// written before it existed is written back byte for byte the same.
     #[serde(default, skip_serializing_if = "is_false")]
     pub browser: bool,
+    /// `mcp.desktop` (agent desktop VM tools, 2026-12-17). Left out when `false`, like `browser`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub desktop: bool,
 }
 
 // serde's `skip_serializing_if` passes a reference.
@@ -1074,6 +1077,7 @@ pub(crate) mod tests {
                 on: true,
                 rw: true,
                 browser,
+                desktop: false,
             }),
             ..plain.clone()
         };
@@ -1106,6 +1110,7 @@ pub(crate) mod tests {
                     on: true,
                     rw,
                     browser: false,
+                    desktop: false,
                 }),
                 ..plain.clone()
             };
@@ -1125,6 +1130,7 @@ pub(crate) mod tests {
                 on: true,
                 rw: true,
                 browser: false,
+                desktop: false,
             }),
             ..plain.clone()
         })
@@ -1150,16 +1156,19 @@ pub(crate) mod tests {
                 on: false,
                 rw: false,
                 browser: false,
+                desktop: false,
             },
             McpAccessRecord {
                 on: false,
                 rw: true,
                 browser: false,
+                desktop: false,
             },
             McpAccessRecord {
                 on: false,
                 rw: false,
                 browser: true,
+                desktop: false,
             },
         ] {
             let p = ExecProfileRecord {
@@ -1177,6 +1186,7 @@ pub(crate) mod tests {
                 on: true,
                 rw: true,
                 browser: false,
+                desktop: false,
             }),
             digest: [0x44; 32],
             ..plain.clone()

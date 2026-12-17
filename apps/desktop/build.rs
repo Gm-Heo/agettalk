@@ -3,6 +3,8 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // The VM helper's SHA-256 (src/desktop_vm.rs, set by installers/windows/build.ps1).
+    println!("cargo:rerun-if-env-changed=AGETTALK_VM_HELPER_SHA256");
     let res = "../../assets/windows/agettalk.res";
     println!("cargo:rerun-if-changed={res}");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

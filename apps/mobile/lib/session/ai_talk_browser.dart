@@ -21,6 +21,9 @@ abstract final class TalkBrowserCodes {
   static const String viewRate = 'browser.view_rate';
 }
 
+/// 에이전트 데스크톱 VM 의 가짜 에이전트 id: VM 화면은 `browser.*` 에서 이 id 로 열고 조작한다(`desktop.view.v1`).
+const String talkDesktopAgentId = 'desktop-vm';
+
 /// 기다리는 `browser.view.ack` 요청 수(답이 없으므로 오류 답만 맡으려 적게 기억한다).
 const int _maxAckCrids = 4;
 
@@ -40,6 +43,9 @@ extension AiTalkBrowser on AiTalkController {
 
   /// 실시간 보기를 쓸 수 있다(`browser.view.v1`).
   bool get browserViewVisible => supported && supportsBrowserView;
+
+  /// 에이전트 데스크톱 VM 화면 보기·조작을 쓸 수 있다(`desktop.view.v1`).
+  bool get desktopViewVisible => browserViewVisible && supportsDesktopView;
 
   /// 에이전트의 마지막 브라우저 상태. 없으면 null(닫힘이거나 모름).
   TalkBrowserState? browserState(String agentId) => _browserStates[agentId];
@@ -136,6 +142,8 @@ extension AiTalkBrowser on AiTalkController {
     final v = _browserView;
     if (v == null) return false;
     _browserView = null;
+    // VM 의 줄은 보기를 연 동안만 맞다(보기가 없으면 상태가 오지 않는다).
+    if (v.agentId == talkDesktopAgentId) _browserStates.remove(talkDesktopAgentId);
     _stopBrowserWatch();
     _forgetAcks();
     if (online && supported && group != null) {
@@ -402,7 +410,11 @@ extension AiTalkBrowser on AiTalkController {
   void _onBrowserState(TalkBrowserState s, String? crid) {
     final pend = _take(crid, const {MessageTypes.browserViewOpen, MessageTypes.browserViewClose});
     if (_locked) return;
-    if (s.mode == TalkBrowserMode.off) {
+    // VM 의 상태는 보기를 연 기기에만 온다: 보기가 닫힌 뒤의 것(닫기의 답)은 남기지 않는다(다시 오지
+    // 않으니 지난 줄이 그대로 남는다).
+    final desktopUnwatched =
+        s.agentId == talkDesktopAgentId && _browserView?.agentId != talkDesktopAgentId;
+    if (s.mode == TalkBrowserMode.off || desktopUnwatched) {
       _browserStates.remove(s.agentId);
     } else if (_browserStates.containsKey(s.agentId) ||
         _browserStates.length < TalkLimits.maxKnownAgents) {
