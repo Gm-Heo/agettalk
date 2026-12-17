@@ -564,6 +564,7 @@ impl Model {
                     saved.change,
                     ConfigDone::ExecProfileAgentSaved(_)
                         | ConfigDone::ExecProfileModelSaved(_)
+                        | ConfigDone::ExecProfileModelSavedSwitchesOff(_)
                         | ConfigDone::AiAgentIconSaved(_)
                 );
                 root = matches!(saved.change, ConfigDone::AiSettingsSaved(_));

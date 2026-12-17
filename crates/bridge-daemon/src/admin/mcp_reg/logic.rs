@@ -872,6 +872,92 @@ async fn feature_set(env: &McpRegEnv, world: &World, s: &McpFeatureSet) -> Comma
     }
 }
 
+/// The owner switches an agent with the browser needs (owner decision 2026-12-17: turning the
+/// browser on for an agent is one action). Never `browser_remote_control`.
+pub(crate) const BROWSER_SWITCHES: [Feature; 4] = [
+    Feature::McpServer,
+    Feature::McpBrowser,
+    Feature::BrowserCredentials,
+    Feature::BrowserLiveView,
+];
+
+/// Those of [`BROWSER_SWITCHES`] that are built and off now, in that order, with the switches'
+/// revision (what the profile review binds).
+pub(crate) async fn browser_switches_off(
+    env: &McpRegEnv,
+) -> Result<(u64, Vec<Feature>), StoreError> {
+    let snap = env.store.snapshot().await?;
+    let t = toggles(&snap);
+    let off = BROWSER_SWITCHES
+        .into_iter()
+        .filter(|f| (env.build)(*f) && !t.is_on(*f))
+        .collect();
+    Ok((features_revision(&snap), off))
+}
+
+/// The digest of [`browser_switches_off`]'s answer that a profile review binds.
+pub(crate) fn browser_switches_digest(revision: u64, off: &[Feature]) -> [u8; 32] {
+    let mut parts: Vec<&[u8]> = vec![b"browserSwitches"];
+    let rev = revision.to_string();
+    parts.push(rev.as_bytes());
+    parts.extend(off.iter().map(|f| f.as_str().as_bytes()));
+    digest(&parts)
+}
+
+/// Turn `wanted` on in one write with one audit entry (`feature=… on=1 profile=<id>`), the
+/// other switches as stored then. Only switches the owner confirmed are added; a switch changed
+/// meanwhile by another write is read again (one retry on a stale revision). The store applies
+/// the result to the live gate and the MCP listener (`OpsMcpRegStore::features_set`). Nothing to
+/// do: `Ok(false)`.
+pub(crate) async fn browser_switches_on(
+    env: &McpRegEnv,
+    wanted: &[Feature],
+    profile_id: &str,
+) -> Result<bool, StoreError> {
+    if wanted.is_empty() {
+        return Ok(false);
+    }
+    for _ in 0..2 {
+        let snap = env.store.snapshot().await?;
+        let revision = features_revision(&snap);
+        let mut on: BTreeMap<String, bool> = snap
+            .features
+            .as_ref()
+            .map(|f| {
+                f.owner_toggles
+                    .iter()
+                    .filter(|(_, v)| **v)
+                    .map(|(k, _)| (k.clone(), true))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing: Vec<Feature> = wanted
+            .iter()
+            .copied()
+            .filter(|f| (env.build)(*f) && !on.contains_key(f.as_str()))
+            .collect();
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        let mut detail = String::new();
+        for f in &missing {
+            on.insert(f.as_str().to_owned(), true);
+            detail.push_str(&format!("feature={} ", f.as_str()));
+        }
+        detail.push_str(&format!("on=1 profile={profile_id}"));
+        let audit = McpAudit {
+            event: McpAuditEvent::FeatureChanged,
+            detail,
+        };
+        match env.store.features_set(revision, on, audit).await {
+            Ok(_) => return Ok(true),
+            Err(StoreError::Conflict) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(StoreError::Conflict)
+}
+
 /// The lowest port the endpoint may use (as the network settings).
 const MIN_PORT: u16 = 1024;
 

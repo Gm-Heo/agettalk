@@ -3671,10 +3671,32 @@ strict_struct! {
         pub model_args: Option<Bounded<ModelArg, AI_MODEL_ARGS_MAX>> = "modelArgs",
         pub old_mcp: AiMcpAccess = "oldMcp",
         pub mcp: AiMcpAccess = "mcp",
-        /// Always `true`: the profile's AI sessions end and its approvals are void.
+        /// `true`: the profile's AI sessions end and its approvals are void. `false` only for a
+        /// review that changes no value and only turns switches on (`featuresOn`, 2026-12-17).
         pub sessions_end: bool = "sessionsEnd",
+        /// The owner switches that the confirmed change also turns on (owner decision
+        /// 2026-12-17: switching the agent browser on is one action): when `mcp.browser` goes
+        /// on, or is kept on while a switch it needs is off, those of `mcp_server`, `mcp_browser`,
+        /// `browser_credentials` and
+        /// `browser_live_view` that are off now (never `browser_remote_control`). Bound by
+        /// `review` together with the switches' revision: a switch changed before the
+        /// confirmation is a new review. The switches are global (every agent's). Empty otherwise.
+        pub features_on: Bounded<McpFeature, EXEC_FEATURES_ON_MAX> = "featuresOn",
         pub word: ConfirmText = "word",
         pub review: Sha256Hex = "review",
+    }
+}
+
+/// Most entries of [`ExecModelReview::features_on`].
+pub const EXEC_FEATURES_ON_MAX: usize = 4;
+
+strict_struct! {
+    /// [`ConfigDone::ExecProfileModelSavedSwitchesOff`]: the saved profile and the switches
+    /// that are still off.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ExecModelSwitchesOff {
+        pub profile_id: ExecProfileId = "profileId",
+        pub features_off: Bounded<McpFeature, EXEC_FEATURES_ON_MAX> = "featuresOff",
     }
 }
 
@@ -7688,6 +7710,10 @@ strict_enum! {
         ExecProfileModelSaved(ExecProfileRef) = "execProfileModelSaved",
         AiAgentIconSaved(AiAgentIconSaved) = "aiAgentIconSaved",
         AiAgentIconCleared(ExecProfileRef) = "aiAgentIconCleared",
+        /// The agent's content is saved (as `execProfileModelSaved`), but the owner switches its
+        /// review listed were **not** turned on (store error, a conflict twice, or the emergency
+        /// lock came on). The owner turns them on in the MCP screen or saves again (2026-12-17).
+        ExecProfileModelSavedSwitchesOff(ExecModelSwitchesOff) = "execProfileModelSavedSwitchesOff",
         /// The owner's feature toggle is saved (its audit entry in the same commit).
         McpFeatureSaved(McpFeatureSaved) = "mcpFeatureSaved",
         McpPortSaved(McpPortSaved) = "mcpPortSaved",
@@ -8120,6 +8146,9 @@ impl ConfigCmd {
             ConfigDone::ExecProfileModelSaved(_) => matches!(self, Self::ExecProfileModelSet(_)),
             ConfigDone::AiAgentIconSaved(_) => matches!(self, Self::AiAgentIconSet(_)),
             ConfigDone::AiAgentIconCleared(_) => matches!(self, Self::AiAgentIconClear(_)),
+            ConfigDone::ExecProfileModelSavedSwitchesOff(_) => {
+                matches!(self, Self::ExecProfileModelSet(_))
+            }
             ConfigDone::McpFeatureSaved(_) => matches!(self, Self::McpFeatureSet(_)),
             ConfigDone::McpPortSaved(_) => matches!(self, Self::McpPortSet(_)),
             ConfigDone::CliVerifiedSaved(_) => matches!(self, Self::CliVerifiedSet(_)),
@@ -13316,7 +13345,8 @@ strict_struct! {
 }
 
 strict_struct! {
-    /// One remembered phone approval (revocable here and on the phone).
+    /// One remembered phone approval of an earlier build. Not used any more (owner decision
+    /// 2026-12-17: a fill needs no approval); listed and revocable for compatibility only.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct BrowserApprovalView {
         pub approval_id: BrowserApprovalId = "approvalId",
@@ -13341,7 +13371,9 @@ strict_struct! {
 
 strict_struct! {
     /// Save a new login. `tosChecked` must be `true` (the owner confirmed that the site's terms
-    /// allow an automated login).
+    /// allow an automated login). `allowedAgents` is ignored by the daemon and the PC sends it
+    /// empty (owner decision 2026-12-17: every agent with the browser may use every saved login);
+    /// kept on the wire for compatibility.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct BrowserSiteAdd {
         pub label: SiteLabel = "label",

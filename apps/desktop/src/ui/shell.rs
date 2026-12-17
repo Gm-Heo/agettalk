@@ -53,7 +53,7 @@ pub enum Screen {
     Mcp,
     /// The AI agents' schedules: list, pause, resume, delete; never approve (P4e).
     Schedules,
-    /// The agent browser's saved logins and remembered approvals (step 5).
+    /// The agent browser's saved logins (step 5).
     BrowserSites,
     SshKeys,
     HostKeys,

@@ -806,16 +806,7 @@ fn network_and_permission_commands_parse() {
             granted: true
         }
     );
-    let browser = ok(&["device", "permission", id, "browser.credential", "on"]);
-    assert!(matches!(
-        browser,
-        Cmd::Permission {
-            permission: bridge_admin::proto::GrantablePermission::BrowserCredential,
-            granted: true,
-            ..
-        }
-    ));
-    assert!(needs_console(&browser));
+    // `browser.credential` is not offered any more (owner decision 2026-12-17): see `bad`.
     assert!(needs_console(&grant));
     let take = ok(&["device", "permission", id, "room.create", "off"]);
     assert!(!needs_console(&take));
@@ -843,6 +834,7 @@ fn network_and_permission_commands_parse() {
         &["network", "show", "--lan"],
         &["device", "permission", id, "room.create"],
         &["device", "permission", id, "room.read", "on"],
+        &["device", "permission", id, "browser.credential", "on"],
         &["device", "permission", id, "room.create", "yes"],
         &[
             "device",

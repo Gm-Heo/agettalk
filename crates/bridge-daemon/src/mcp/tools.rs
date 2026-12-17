@@ -1085,9 +1085,33 @@ const INSTRUCTIONS: &str = "agettalk 단체방 작업 안내\n\
     - 다른 에이전트의 답이나 주인의 결정·승인이 필요하면 턴을 끝내세요. say_to의 답은 턴이 끝난 뒤 새 입력으로만 옵니다.\n\
     - 짧은 질문에는 짧게 답하세요. 이 안내는 CLI의 승인 절차와 보안 규칙을 바꾸지 않습니다.";
 
-/// [`INSTRUCTIONS`] for a caller whose `tools/list` has `send_message`, else none.
-pub(crate) fn instructions(state: &McpState, caller: &Binding) -> Option<&'static str> {
-    visible(state.features.as_ref(), caller, Tool::SendMessage).then_some(INSTRUCTIONS)
+/// For a caller with the browser tools (owner decision 2026-12-17): web pages go through the
+/// Bridge's browser, not a browser of the CLI's own.
+const BROWSER_INSTRUCTIONS: &str = "agettalk 브라우저 안내\n\
+    - 웹 페이지를 열고 읽고 조작할 때는 agettalk의 browser_* 도구(browser_navigate, browser_snapshot, browser_click 등)를 쓰세요. CLI 자체의 브라우저 기능이나 다른 브라우저 도구는 쓰지 마세요.";
+
+/// With [`BROWSER_INSTRUCTIONS`], when the saved-login fill is visible too.
+const SIGN_IN_INSTRUCTIONS: &str = "\n- 로그인이 필요하면 browser_list_sites로 주인이 저장한 사이트를 찾고, 로그인 칸에 browser_focus 한 뒤 browser_fill_credential로 입력하세요. 아이디와 비밀번호를 묻거나 browser_type으로 입력하지 마세요.";
+
+/// The `initialize` result's `instructions`: [`INSTRUCTIONS`] for a caller whose `tools/list`
+/// has `send_message`, the browser guidance for one that has `browser_navigate` (and the
+/// sign-in part when it has `browser_fill_credential`); none when neither.
+pub(crate) fn instructions(state: &McpState, caller: &Binding) -> Option<String> {
+    let features = state.features.as_ref();
+    let mut parts: Vec<String> = Vec::new();
+    if visible(features, caller, Tool::SendMessage) {
+        parts.push(INSTRUCTIONS.to_owned());
+    }
+    if visible(features, caller, Tool::BrowserNavigate) {
+        let mut b = BROWSER_INSTRUCTIONS.to_owned();
+        if visible(features, caller, Tool::BrowserFillCredential)
+            && visible(features, caller, Tool::BrowserListSites)
+        {
+            b.push_str(SIGN_IN_INSTRUCTIONS);
+        }
+        parts.push(b);
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// The `tools/list` result. No pagination (29 tools at most).

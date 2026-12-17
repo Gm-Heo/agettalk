@@ -100,6 +100,7 @@ fn model_review(profile: char, word: &str) -> ExecModelReview {
         old_mcp: bridge_admin::proto::AiMcpAccess::OFF,
         mcp: bridge_admin::proto::AiMcpAccess::RW,
         sessions_end: true,
+        features_on: Bounded::new(Vec::new()).unwrap(),
         word: ConfirmText::new(word).unwrap(),
         review: sha('f'),
     }
@@ -731,7 +732,9 @@ fn the_ai_screens_read_their_lists_and_nothing_else() {
 
     let mut lists = ConfigLists::default();
     let due = lists.due(ConfigScreen::ExecProfiles, Some(inst(1)));
-    assert_eq!(due.len(), 3);
+    // And the MCP status: whether the browser's switches are on (owner decision 2026-12-17).
+    assert_eq!(due.len(), 4);
+    assert!(matches!(due[3].command(), Some(Command::McpStatus(_))));
     assert!(matches!(due[0], ConfigList::ExecProfiles { .. }));
     assert_eq!(due[1], ConfigList::AiParticipants);
     assert_eq!(
@@ -1212,4 +1215,69 @@ fn mcp_on_is_one_click_for_an_agent_with_mcp_off() {
     on.mcp = AiMcpAccess::RW;
     assert!(ConfigTarget::ai_mcp_on(&on, Some(inst(1))).is_err());
     assert!(text::AI_MCP_ON_BUTTON.contains("MCP 켜기"));
+}
+
+/// "브라우저 사용" (owner decision 2026-12-17): the box is sent as `mcp.browser`, never dropped,
+/// only with MCP on; a CLI agent only. The daemon's review lists the switches it turns on too.
+#[test]
+fn the_browser_box_is_sent_with_mcp() {
+    use bridge_admin::proto::{AiMcpAccess, McpFeature};
+    let t0 = Instant::now();
+    let mut a = agent('1', Some("one"), AiAdapterKind::Claude);
+    a.mcp = AiMcpAccess::RW;
+    let mut f = ModelForm::new(&a, Some(inst(1)));
+    assert!(!f.browser_on && f.browser_allowed());
+    f.browser_on = true;
+    assert_eq!(f.mcp(), AiMcpAccess::RW_BROWSER);
+    match open(ConfigTarget::ai_model_set(&f).unwrap(), t0).confirm() {
+        Some(ConfigChange::ExecProfileModelSet(m)) => assert_eq!(m.mcp, AiMcpAccess::RW_BROWSER),
+        other => panic!("{other:?}"),
+    }
+    // Listed with the browser: kept as listed; MCP off sends no browser.
+    a.mcp = AiMcpAccess::RW_BROWSER;
+    let mut g = ModelForm::new(&a, Some(inst(1)));
+    assert!(g.browser_on);
+    assert_eq!(g.mcp(), AiMcpAccess::RW_BROWSER);
+    g.browser_on = false;
+    assert_eq!(g.mcp(), AiMcpAccess::RW);
+    g.mcp_on = false;
+    g.browser_on = true;
+    assert_eq!(g.mcp(), AiMcpAccess::OFF);
+    assert!(!g.browser_allowed());
+    let generic = agent('3', Some("three"), AiAdapterKind::Generic);
+    assert!(!ModelForm::new(&generic, Some(inst(1))).browser_allowed());
+    // The review says which switches come on.
+    let mut r = model_review('1', EXEC_REAPPROVE_WORD);
+    assert!(text::ai_model_review_features_on(&r).is_none());
+    r.features_on = Bounded::new(vec![McpFeature::McpServer, McpFeature::McpBrowser]).unwrap();
+    let lines = text::ai_model_review_lines(&r);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("함께 켜지는 기능 스위치") && l.contains("mcp_browser")),
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|l| l.contains("모든 에이전트")), "{lines:?}");
+    // The browser already on: "브라우저 켜기…" still sends (Bridge reviews the switches still
+    // off); a plain unchanged form is still refused.
+    let kept = ConfigTarget::ai_browser_on(&a, Some(inst(1))).unwrap();
+    match open(kept, t0).confirm() {
+        Some(ConfigChange::ExecProfileModelSet(m)) => assert_eq!(m.mcp, AiMcpAccess::RW_BROWSER),
+        other => panic!("{other:?}"),
+    }
+    assert!(ConfigTarget::ai_model_set(&ModelForm::new(&a, Some(inst(1)))).is_err());
+    // Saved, but the switches stayed off: said so.
+    let done = text::config_saved(&bridge_admin::proto::ConfigSaved {
+        save: bridge_admin::proto::ConfigSave::Saved,
+        change: bridge_admin::proto::ConfigDone::ExecProfileModelSavedSwitchesOff(
+        bridge_admin::proto::ExecModelSwitchesOff {
+            profile_id: a.profile_id.clone(),
+            features_off: Bounded::new(vec![McpFeature::BrowserCredentials]).unwrap(),
+        },
+        ),
+    });
+    assert!(
+        done.contains("프로필은 저장됨, 기능 스위치는 켜지지 않음") && done.contains("MCP 화면"),
+        "{done}"
+    );
 }

@@ -112,7 +112,8 @@ pub enum Cmd {
     ExecProfile(ExecProfileCmd),
     /// The network settings (S8, the GUI's network screen).
     Network(NetworkCmd),
-    /// Give (`granted`) or take `room.create` or `browser.credential` of a paired device (S8,
+    /// Give (`granted`) or take `room.create` of a paired device (S8; `browser.credential` is not
+    /// offered any more, owner decision 2026-12-17; as on
     /// the GUI's device list).
     Permission {
         device: DeviceId,
@@ -195,19 +196,17 @@ pub const USAGE: &str = "\
                              바꾸면 ‘인터넷 접속’을 직접 입력해야 함(대화형 확인).
                              (Windows) 저장 뒤 Windows의 netsh.exe에만 관리자 권한을 한 번
                              물어 방화벽 규칙을 맞춤
-  device permission <기기 ID> room.create|browser.credential on|off
-                             방 만들기·로그인 승인 권한 주기(yes 입력 필요, 대화형
+  device permission <기기 ID> room.create on|off
+                             방 만들기 권한 주기(yes 입력 필요, 대화형
                              확인)·빼기
-  browser-site list          에이전트 브라우저의 저장된 로그인과 기억된 휴대폰 승인(값은 안 보임)
-  browser-site add --label <이름> --origin <https 주소>... --agent <프로필 ID>...
+  browser-site list          에이전트 브라우저의 저장된 로그인(값은 안 보임)
+  browser-site add --label <이름> --origin <https 주소>...
                    [--also-allow <주소>...] [--headed] --tos-checked
-                             로그인 저장. 사용자 이름·비밀번호는 가려서 입력, ‘로그인 저장’ 입력
+                             로그인 저장(브라우저 사용이 켜진 에이전트 누구나 사용). 사용자 이름·비밀번호는 가려서 입력, ‘로그인 저장’ 입력
   browser-site edit <사이트 ID> [같은 옵션] [--new-username] [--new-password]
                              주지 않은 옵션은 그대로. 값은 요청할 때만 가려서 입력
   browser-site remove <사이트 ID>
-                             로그인과 그 승인을 삭제. ‘로그인 삭제’ 입력
-  browser-site revoke <승인 ID>
-                             기억된 휴대폰 승인 취소
+                             로그인을 삭제. ‘로그인 삭제’ 입력
   activity                   AI 방(상태·시작 시각·승인 대기)과 거부된 연결(시각·이유·주소).
                              출력·메시지·프로세스 번호는 보이지 않음
   cli end-all                실행 중인 AI CLI를 모두 종료(긴급 차단과 별개). ‘모두 종료’ 입력 필요
@@ -385,20 +384,16 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "device",
             "permission",
             id,
-            which @ ("room.create" | "browser.credential"),
+            "room.create",
             on @ ("on" | "off"),
         ] => Cmd::Permission {
             device: DeviceId::parse(id).map_err(|_| "기기 ID는 소문자 UUID 형식이어야 합니다")?,
-            permission: if *which == "room.create" {
-                GrantablePermission::RoomCreate
-            } else {
-                GrantablePermission::BrowserCredential
-            },
+            permission: GrantablePermission::RoomCreate,
             granted: *on == "on",
         },
         ["device", ..] => {
             return Err(
-                "device permission <기기 ID> room.create|browser.credential on|off".to_owned(),
+                "device permission <기기 ID> room.create on|off".to_owned(),
             );
         }
         #[cfg(target_os = "linux")]

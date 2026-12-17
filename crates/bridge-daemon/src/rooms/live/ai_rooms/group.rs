@@ -61,6 +61,8 @@ mod images;
 pub(super) mod attach;
 mod talk_ex;
 pub(crate) use orch_wire::OrchStartup;
+#[cfg(test)]
+pub(crate) use orch_wire::SiteStore;
 pub(crate) use activity::ACTIVITY_CAPABILITY;
 
 /// How often lanes' activity estimates and the same-folder waits are looked at.

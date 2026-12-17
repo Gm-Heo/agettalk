@@ -312,7 +312,8 @@ The AI group in the menu gains `저장된 로그인` (`Screen::BrowserSites`, sh
 - **Form** (no value in it): name, origins (one per line, https only, `*.domain` for subdomains, no wildcard over a public suffix; checked with `bridge_browser::origin`), origins allowed after a fill, agents, headed, and the terms checkbox. Punycode hosts are shown in both forms; mixed scripts get a look-alike warning; every wildcard gets a subdomain warning.
 - **Dialog**: the user name and the password are typed there, masked (`Expect::SiteSecret`, a new widget id per dialog, wiped when it closes); then `로그인 저장` typed. An edit asks for a value only when "새로 입력" is ticked and is bound to the listed revision. Removing needs `로그인 삭제`; revoking a remembered phone approval is the button only.
 - Saving loosens (refused during the emergency lock); removing and revoking narrow.
-- The device list gains "로그인 승인 권한 주기/빼기" for `browser.credential` (default not granted), with its own warning and `yes` prompt.
+- **Owner decision 2026-12-17** (agent-browser.md §7.1): no agents in the form (any agent with the browser may use any saved login), no remembered-approval list or revoke, and no "로그인 승인 권한" on the device list; the CLI has `browser-site list|add|edit|remove` (`--agent` accepted and ignored) and `device permission <id> room.create` only. The agent form has a "브라우저 사용" box and the agent card a "브라우저 켜기…" button; the review lists the switches turned on with it.
+- (Earlier) The device list gained "로그인 승인 권한 주기/빼기" for `browser.credential` (default not granted), with its own warning and `yes` prompt.
 - CLI: `agettalk-admin browser-site list|add|edit|remove|revoke` and `device permission <id> browser.credential on|off`, through the same dialog.
 
 ### 3.10 Actions allowed per connection state

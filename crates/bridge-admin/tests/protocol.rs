@@ -8960,12 +8960,25 @@ fn ai_answers() -> Vec<(&'static str, &'static str, String)> {
         (
             "execProfileModelSet",
             "execModelReview",
-            ai(r#"{"execModelReview":{"profileId":"<EXEC>","name":"Claude","oldCwdPolicy":"choices","oldModel":null,"oldModelArgs":null,"cwdPolicy":"root","model":"sonnet","modelArgs":["--model","{model}"],"oldMcp":{"on":false,"rw":false},"mcp":{"on":true,"rw":true},"sessionsEnd":true,"word":"재승인","review":"<REVIEW>"}}"#),
+            ai(r#"{"execModelReview":{"profileId":"<EXEC>","name":"Claude","oldCwdPolicy":"choices","oldModel":null,"oldModelArgs":null,"cwdPolicy":"root","model":"sonnet","modelArgs":["--model","{model}"],"oldMcp":{"on":false,"rw":false},"mcp":{"on":true,"rw":true},"sessionsEnd":true,"featuresOn":[],"word":"재승인","review":"<REVIEW>"}}"#),
+        ),
+        (
+            "execProfileModelSet",
+            "execModelReview",
+            ai(r#"{"execModelReview":{"profileId":"<EXEC>","name":"Claude","oldCwdPolicy":"choices","oldModel":null,"oldModelArgs":null,"cwdPolicy":"choices","model":null,"modelArgs":null,"oldMcp":{"on":true,"rw":true},"mcp":{"on":true,"rw":true,"browser":true},"sessionsEnd":true,"featuresOn":["mcp_server","mcp_browser","browser_credentials","browser_live_view"],"word":"재승인","review":"<REVIEW>"}}"#),
         ),
         (
             "execProfileModelSet",
             "configSaved",
             saved("execProfileModelSaved", &ai(r#"{"profileId":"<EXEC>"}"#)),
+        ),
+        (
+            "execProfileModelSet",
+            "configSaved",
+            saved(
+                "execProfileModelSavedSwitchesOff",
+                &ai(r#"{"profileId":"<EXEC>","featuresOff":["mcp_browser","browser_credentials"]}"#),
+            ),
         ),
         (
             "aiModelCatalogGet",

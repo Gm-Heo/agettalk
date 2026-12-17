@@ -114,12 +114,6 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
                 .iter()
                 .any(|p| p.known() == Some(Permission::RoomCreate));
             ui.weak(text::room_create_line(room_create));
-            let browser_cred = device
-                .permissions
-                .as_slice()
-                .iter()
-                .any(|p| p.known() == Some(Permission::BrowserCredential));
-            ui.weak(text::browser_credential_line(browser_cred));
             // Its newest change isn't known to be on disk: the permission may come back at
             // the next start, so taking it is offered again.
             let unclear = model.permission_unclear(device.device_id, list.instance);
@@ -177,24 +171,6 @@ pub fn draw(ui: &mut Ui, model: &Model, now: Instant, frame: &mut Frame) {
                         .clicked()
                 {
                     frame.act(UiAction::OpenConfig(Box::new(target)));
-                }
-                // Give or take browser.credential (step 5): the same dialog, its own words.
-                if let Some(target) = ConfigTarget::permission_set(
-                    device,
-                    GrantablePermission::BrowserCredential,
-                    !browser_cred,
-                    list.instance,
-                ) {
-                    let label = if browser_cred {
-                        "로그인 승인 권한 빼기…"
-                    } else {
-                        "로그인 승인 권한 주기…"
-                    };
-                    let allowed =
-                        can_permission(!browser_cred) && (browser_cred || !vm.config_locked());
-                    if ui.add_enabled(allowed, theme::button(label)).clicked() {
-                        frame.act(UiAction::OpenConfig(Box::new(target)));
-                    }
                 }
             });
         });

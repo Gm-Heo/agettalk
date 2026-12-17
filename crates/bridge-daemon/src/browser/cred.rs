@@ -3,8 +3,8 @@
 //! [`FillPlan`] (the value and the lock to apply), then checks the live page itself.
 //!
 //! The product backend (`rooms::live::ai_rooms::group::orch_wire::browser_cred`) reads the
-//! store's sealed `browser_site` records and the remembered approvals, asks the owner's phone
-//! for a first-use approval (approve-v1 `browser.credential`) and writes the audit entries. The
+//! store's sealed `browser_site` records and writes the audit entries (owner decision 2026-12-17:
+//! no phone approval and no per-agent list: every agent whose profile has the browser). The
 //! tests use a fake.
 //!
 //! The value is in a [`Zeroizing`] buffer from the store to the CDP frame that types it (which
@@ -39,12 +39,6 @@ pub enum CredRefusal {
     Off,
     /// The emergency lock is on.
     Locked,
-    /// The owner was asked on the phone; try again after the answer.
-    ApprovalPending,
-    /// The owner refused this request.
-    Rejected,
-    /// Too many open requests.
-    Limit,
     /// The store could not be read.
     Unavailable,
 }
@@ -55,9 +49,6 @@ impl CredRefusal {
             Self::UnknownSite => "browser.cred_unknown_site",
             Self::Off => "feature.disabled",
             Self::Locked => "emergency.locked",
-            Self::ApprovalPending => "browser.cred_approval_pending",
-            Self::Rejected => "browser.cred_rejected",
-            Self::Limit => "browser.cred_limit",
             Self::Unavailable => "browser.cred_unavailable",
         }
     }
@@ -67,18 +58,12 @@ impl CredRefusal {
             Self::UnknownSite => "no saved login with that id for you (see browser_list_sites)",
             Self::Off => "saved logins are not available",
             Self::Locked => "the Bridge is locked",
-            Self::ApprovalPending => {
-                "the owner was asked on the phone to allow this login; try again after they \
-                 answer"
-            }
-            Self::Rejected => "the owner did not allow this login",
-            Self::Limit => "too many login requests are waiting",
             Self::Unavailable => "saved logins could not be read",
         }
     }
 }
 
-/// One approved fill: what to type and what the context may reach afterwards.
+/// One allowed fill: what to type and what the context may reach afterwards.
 pub struct FillPlan {
     pub site_id: String,
     pub sites: Vec<SitePattern>,
@@ -101,8 +86,8 @@ impl fmt::Debug for FillPlan {
     }
 }
 
-/// What the page is checked against before an approval is looked at or asked for (B6: the
-/// owner is not asked for a fill the page would refuse anyway).
+/// What the page is checked against before the values are read (B6: nothing is read for a fill
+/// the page would refuse anyway).
 #[derive(Debug, Clone)]
 pub struct PagePlan {
     pub sites: Vec<SitePattern>,
@@ -121,10 +106,10 @@ pub struct FillResult<'a> {
 }
 
 pub trait CredBackend: Send + Sync {
-    /// The sites `caller`'s agent may use.
+    /// The sites `caller`'s agent may use (every saved site, when its profile has the browser).
     fn list(&self, caller: Arc<Binding>) -> BoxFut<'_, Result<Vec<SiteSummary>, CredRefusal>>;
     /// Every check that is not about the page (C.3): the agent may use the site, the feature is
-    /// in effect, no lock, an approval holds (else the owner is asked and `ApprovalPending`).
+    /// in effect, no lock, the site exists.
     fn prepare(
         &self,
         caller: Arc<Binding>,
@@ -132,8 +117,7 @@ pub trait CredBackend: Send + Sync {
         field: CredField,
     ) -> BoxFut<'_, Result<FillPlan, CredRefusal>>;
     /// The site's origins for the page check, with every check of [`Self::prepare`] but the
-    /// approval (nothing is asked). By default [`Self::prepare`]'s, for a backend that never
-    /// asks.
+    /// reading of the values. By default [`Self::prepare`]'s.
     fn page_plan(
         &self,
         caller: Arc<Binding>,

@@ -21,7 +21,7 @@ use bridge_admin::proto::{
     ExecDetectors, ExecReadiness, ExecState, McpAdapter, NetworkSpec, OkResult, ProfileKind,
     RetentionSpec, SshKeyId,
 };
-use eframe::egui::{ComboBox, RichText, TextEdit, Ui};
+use eframe::egui::{Checkbox, ComboBox, RichText, TextEdit, Ui};
 
 use super::{Frame, Probe, UiAction, agent_icon, earlier_results, result_lines, theme};
 use crate::cli_detect::CliScan;
@@ -2086,6 +2086,31 @@ fn ai_agents(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, fra
                             open(frame, target);
                         }
                     }
+                    // The agent browser off: one click to the same reviewed change with MCP
+                    // and the browser on (owner decision 2026-12-17); the review lists the
+                    // switches it turns on too.
+                    // Also while the browser is on but a switch it needs is off: the same
+                    // button offers the switches again (a review that lists them).
+                    let browser_on = view.mcp.on && view.mcp.browser;
+                    let switches_off =
+                        admin_view::mcp::browser_switches_off(model.config.mcp.page.as_ref());
+                    if browser_on && switches_off {
+                        ui.label(theme::attention(ui, text::AI_BROWSER_SWITCHES_OFF));
+                    }
+                    if (!browser_on || switches_off)
+                        && view.adapter_kind != bridge_admin::proto::AiAdapterKind::Generic
+                    {
+                        let checked = ConfigTarget::ai_browser_on(view, list.instance);
+                        let browser_on = ui.add_enabled(
+                            change && !locked && checked.is_ok(),
+                            theme::button(text::AI_BROWSER_ON_BUTTON),
+                        );
+                        if browser_on.clicked()
+                            && let Ok(target) = checked
+                        {
+                            open(frame, target);
+                        }
+                    }
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         let edit = ui.add(theme::button(text::AI_AGENT_EDIT_BUTTON));
@@ -2403,6 +2428,17 @@ fn ai_model_form(
     let on = ui.checkbox(&mut form.mcp_on, text::AI_MCP_ON_LABEL);
     frame.probe(Probe::AiMcpOn, &on);
     ui.weak(text::AI_MCP_NOTE);
+    // The agent browser (owner decision 2026-12-17): one box; the daemon's review lists the
+    // switches it also turns on. Only with MCP on, for a CLI agent.
+    if !form.mcp_on {
+        form.browser_on = false;
+    }
+    let allowed = form.browser_allowed();
+    ui.add_enabled(
+        allowed,
+        Checkbox::new(&mut form.browser_on, text::AI_BROWSER_ON_LABEL),
+    );
+    ui.weak(text::AI_BROWSER_NOTE);
     if form.args_editable() {
         lines_input(ui, text::AI_ARGS_GENERIC_LABEL, &mut form.args, 4);
     } else {

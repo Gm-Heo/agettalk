@@ -1227,15 +1227,31 @@ async fn initialize_ping_and_notifications_round_trip() {
     assert_eq!(r["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     let guide = r["instructions"].as_str().expect("the keep-going guidance");
     assert!(guide.contains("send_message") && guide.contains("say_to"), "{guide}");
-    // Without the post tool there is no guidance naming it.
+    // The browser guidance (owner decision 2026-12-17) for a caller with the browser tools.
+    assert!(
+        guide.contains("browser_navigate")
+            && guide.contains("browser_list_sites")
+            && guide.contains("browser_fill_credential"),
+        "{guide}"
+    );
+    let init = |id: u32| json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+    // Without the post tool there is no guidance naming it; a browser lane still gets its own.
     fx.flags.set(feature::MCP_POST, false);
-    let off = rpc(
-        &fx,
-        t.expose(),
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
-    )
-    .await;
+    let off = rpc(&fx, t.expose(), init(1)).await;
+    let browser_only = off["result"]["instructions"].as_str().expect("browser guidance");
+    assert!(!browser_only.contains("send_message"), "{browser_only}");
+    assert!(browser_only.contains("browser_fill_credential"), "{browser_only}");
+    // Without the fill: the browser part only.
+    fx.flags.set(feature::BROWSER_CREDENTIALS, false);
+    let off = rpc(&fx, t.expose(), init(1)).await;
+    let no_fill = off["result"]["instructions"].as_str().expect("browser guidance");
+    assert!(no_fill.contains("browser_navigate") && !no_fill.contains("browser_fill_credential"));
+    fx.flags.set(feature::BROWSER_CREDENTIALS, true);
+    // Neither: no instructions.
+    fx.flags.set(feature::MCP_BROWSER, false);
+    let off = rpc(&fx, t.expose(), init(1)).await;
     assert!(off["result"].get("instructions").is_none());
+    fx.flags.set(feature::MCP_BROWSER, true);
     fx.flags.set(feature::MCP_POST, true);
 
     let v = rpc(

@@ -511,13 +511,6 @@ pub fn device(d: &Device) -> Vec<String> {
             "  {}",
             text::room_create_line(crate::settings_run::has_room_create(d))
         ),
-        format!(
-            "  {}",
-            text::browser_credential_line(crate::settings_run::has_permission(
-                d,
-                bridge_admin::proto::GrantablePermission::BrowserCredential
-            ))
-        ),
     ];
     if let Some(h) = text::hidden(&d.hidden) {
         lines.push(format!("  {h}"));

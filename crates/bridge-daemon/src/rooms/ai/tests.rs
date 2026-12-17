@@ -4276,3 +4276,55 @@ async fn continuous_output_is_reported_again_without_a_quiet() {
     }
     assert_eq!(outputs, 3, "at 0 s, 10 s and 20 s");
 }
+
+/// Owner decision 2026-12-17: a Claude lane whose token has the browser tools gets
+/// `--no-chrome` with its MCP arguments, first, then the session's `--resume=<id>`; the CLI
+/// reads them all as options (`--mcp-config=` is one element), and the resume is still found.
+#[test]
+fn no_chrome_comes_first_and_the_resume_still_follows() {
+    use bridge_rooms::talk::AdapterKind;
+    let t = bridge_storage::test_support::TestRoot::new();
+    let cwd = lane_cli_cwd();
+    let dir = t
+        .path()
+        .join("projects")
+        .join(reply::claude::slug(&cwd).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = "0b7f1c2a-3d4e-4f50-8a6b-7c8d9e0f1a2b";
+    std::fs::write(dir.join(format!("{id}.jsonl")), "").unwrap();
+    let mut p = profile(Readiness::UserConfirm);
+    p.adapter_kind = AdapterKind::Claude;
+    let mut plan = LaunchPlan {
+        profile_id: "p".into(),
+        spec: p.spec.clone(),
+        digest: p.digest,
+        cwd: cwd.clone(),
+        args: vec!["--model=x".into()],
+        env: vec![("CLAUDE_CONFIG_DIR".into(), t.path().into_os_string())],
+        mcp_env: None,
+        cwd_identity: None,
+        rows: 24,
+        cols: 80,
+    };
+    let mcp: Vec<String> = mcp_cred::lane_browser_args(mcp_cred::LaneCli::Claude)
+        .into_iter()
+        .chain(mcp_cred::lane_mcp_args(
+            mcp_cred::LaneCli::Claude,
+            "http://127.0.0.1:47100/mcp",
+        ))
+        .collect();
+    let remembered = reply::Remembered {
+        id: id.to_owned(),
+        log: None,
+    };
+    let (session, _) = with_bridge_args(&mut plan, &p, &mcp, Some(&remembered), "room");
+    assert!(session.resumed, "{:?}", plan.args);
+    assert_eq!(plan.args[0], "--no-chrome", "{:?}", plan.args);
+    assert!(plan.args[1].starts_with("--mcp-config="), "{:?}", plan.args);
+    assert_eq!(plan.args[2], format!("--resume={id}"), "{:?}", plan.args);
+    assert_eq!(plan.args[3], "--model=x", "{:?}", plan.args);
+    assert_eq!(
+        plan.args.iter().filter(|a| *a == "--no-chrome").count(),
+        1
+    );
+}

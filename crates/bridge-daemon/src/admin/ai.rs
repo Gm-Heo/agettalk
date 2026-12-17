@@ -33,11 +33,13 @@ use bridge_admin::proto::{
     AiParticipantView, AiParticipantsPage, AiProjectName, AiProjectsPage, AiRootForbidden,
     AiRootRefusal, AiRootRefused, AiRootReview, AiRootWarning, AiSettingsSaved, AiSettingsView,
     Bounded, Command, CommandResult, ConfigDone, ConfigSave, ConfigSaved, ConfirmText, DisplayName,
-    ExecModelReview, ExecPath, ExecProfileId, ExecProfileRef, ModelArg, ModelName, OkResult,
-    SafeU64,
+    ExecModelReview, ExecModelSwitchesOff, ExecPath, ExecProfileId, ExecProfileRef, McpFeature,
+    ModelArg, ModelName,
+    OkResult, SafeU64,
 };
 use bridge_os::chat_root::RootWarning;
 use bridge_rooms::exec_profile::{CwdPolicy, ExecAgentContent, McpAccess, model_info};
+use bridge_rooms::features::Feature;
 use bridge_rooms::talk::AdapterKind;
 use bridge_storage::exec_profiles::ExecAgentRecord;
 
@@ -386,9 +388,25 @@ pub(super) fn requested_content(
     Ok(content)
 }
 
-/// The review of an agent content change as its wire answer.
-fn model_review(r: &ExecReview) -> Option<ExecModelReview> {
+/// An owner switch of the agent browser on the wire.
+fn wire_feature(f: Feature) -> Option<McpFeature> {
+    Some(match f {
+        Feature::McpServer => McpFeature::McpServer,
+        Feature::McpBrowser => McpFeature::McpBrowser,
+        Feature::BrowserCredentials => McpFeature::BrowserCredentials,
+        Feature::BrowserLiveView => McpFeature::BrowserLiveView,
+        _ => return None,
+    })
+}
+
+/// The review of an agent content change as its wire answer. `features_on`: the owner
+/// switches the confirmed change also turns on (bound by the review's digest).
+fn model_review(r: &ExecReview, features_on: &[Feature]) -> Option<ExecModelReview> {
     let a = r.agent.as_ref()?;
+    let features_on = features_on
+        .iter()
+        .map(|f| wire_feature(*f))
+        .collect::<Option<Vec<_>>>()?;
     Some(ExecModelReview {
         profile_id: ExecProfileId::new(r.profile_id.clone()?).ok()?,
         name: DisplayName::new(r.spec.name.clone()).ok()?,
@@ -400,7 +418,9 @@ fn model_review(r: &ExecReview) -> Option<ExecModelReview> {
         model_args: wire_args(&a.new.model_args)?,
         old_mcp: wire_mcp(a.old.mcp),
         mcp: wire_mcp(a.new.mcp),
-        sessions_end: true,
+        // A review that keeps the content (only turning switches on) ends nothing.
+        sessions_end: a.old != a.new,
+        features_on: Bounded::new(features_on).ok()?,
         word: ConfirmText::new(r.word).ok()?,
         review: sha_text(&r.review)?,
     })
@@ -412,10 +432,20 @@ fn exec_task(
     change: ExecChange,
     done: impl FnOnce(&str) -> Option<ConfigDone> + Send + 'static,
 ) -> Task {
+    exec_task_with(bridge, change, Vec::new(), done)
+}
+
+/// [`exec_task`] for a change whose review lists `features_on`.
+fn exec_task_with(
+    bridge: &BridgeHandle,
+    change: ExecChange,
+    features_on: Vec<Feature>,
+    done: impl FnOnce(&str) -> Option<ConfigDone> + Send + 'static,
+) -> Task {
     let task = bridge.exec_change(change);
     Box::pin(async move {
         match task.await {
-            Ok(ExecDone::Review(r)) => match model_review(&r) {
+            Ok(ExecDone::Review(r)) => match model_review(&r, &features_on) {
                 Some(v) => CommandResult::Ok(OkResult::ExecModelReview(v)),
                 None => internal(),
             },
@@ -430,6 +460,121 @@ fn exec_task(
             Err(e) => change_error(&e),
         }
     })
+}
+
+
+/// `execProfileModelSet` whose content has the agent browser on (owner decision 2026-12-17: one
+/// action). While any owner switch the browser needs is off (`mcp_server`, `mcp_browser`,
+/// `browser_credentials`, `browser_live_view`; they are global, every agent's), the change is
+/// always reviewed (the word `재승인`), also when the profile already had the browser on, and
+/// the review lists them (`featuresOn`) and binds them with the switches' revision, so a switch
+/// that changed before the confirmation is a new review, never silently another set. Once the
+/// confirmed change is saved, exactly those switches are turned on: one audited write
+/// (`mcpFeatureChanged`), applied at once to the live gate and the MCP listener. No second
+/// confirmation. If they could not be turned on (store error, conflict, the emergency lock came
+/// on) the answer says so (`execProfileModelSavedSwitchesOff`), never a plain success.
+/// Switching the browser off turns no switch off.
+///
+/// The save and the switch write run as one detached task: the session's change limit drops
+/// only the wait for the answer, never the switch write after a saved profile.
+fn browser_task(bridge: &BridgeHandle, change: ExecChange, id: &str) -> Task {
+    let bridge = bridge.shared();
+    let id = id.to_owned();
+    let task = tokio::spawn(async move {
+        let env = bridge.mcp_reg_env();
+        let locked = || bridge.is_emergency_locked();
+        browser_run(env.as_ref(), &locked, change, &id, |change, features_on| {
+            exec_task_with(&bridge, change, features_on, |id| {
+                Some(ConfigDone::ExecProfileModelSaved(profile_ref(id)?))
+            })
+        })
+        .await
+    });
+    Box::pin(async move {
+        match task.await {
+            Ok(r) => r,
+            Err(e) => match e.try_into_panic() {
+                Ok(p) => std::panic::resume_unwind(p),
+                Err(_) => internal(),
+            },
+        }
+    })
+}
+
+/// [`browser_task`]'s steps, with the change's run (`exec`) and the lock given (tests).
+pub(crate) async fn browser_run<F, Fut>(
+    env: Option<&crate::admin::mcp_reg::McpRegEnv>,
+    locked: &(dyn Fn() -> bool + Send + Sync),
+    change: ExecChange,
+    id: &str,
+    exec: F,
+) -> CommandResult
+where
+    F: FnOnce(ExecChange, Vec<Feature>) -> Fut,
+    Fut: Future<Output = CommandResult>,
+{
+    use crate::admin::mcp_reg::{browser_switches_digest, browser_switches_off, browser_switches_on};
+    // Without the orchestration wiring there is no switch (and no browser) to turn on.
+    let (revision, off) = match env {
+        Some(env) => match browser_switches_off(env).await {
+            Ok(x) => x,
+            Err(_) => return internal(),
+        },
+        None => (0, Vec::new()),
+    };
+    let change = if off.is_empty() {
+        change
+    } else {
+        change.with_review_extra(browser_switches_digest(revision, &off))
+    };
+    let result = exec(change, off.clone()).await;
+    let (Some(env), CommandResult::Ok(OkResult::ConfigSaved(s))) = (env, &result) else {
+        return result;
+    };
+    if off.is_empty() {
+        return result;
+    }
+    let turned_on = if locked() {
+        tracing::warn!("the emergency lock came on: the agent browser's switches were not turned on");
+        false
+    } else {
+        match browser_switches_on(env, &off, id).await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::error!(error = ?e, "the agent browser's switches were not turned on");
+                false
+            }
+        }
+    };
+    if turned_on {
+        return result;
+    }
+    // Those of the reviewed switches that are still off (read again; all of them if unknown).
+    let still: Vec<Feature> = match browser_switches_off(env).await {
+        Ok((_, now)) => off.iter().copied().filter(|f| now.contains(f)).collect(),
+        Err(_) => off.clone(),
+    };
+    if still.is_empty() {
+        return result;
+    }
+    let Some(features_off) = still
+        .iter()
+        .map(|f| wire_feature(*f))
+        .collect::<Option<Vec<_>>>()
+        .and_then(|v| Bounded::new(v).ok())
+    else {
+        return result;
+    };
+    let Some(profile_id) = ExecProfileId::new(id.to_owned()).ok() else {
+        return result;
+    };
+    CommandResult::Ok(OkResult::ConfigSaved(ConfigSaved {
+        change: ConfigDone::ExecProfileModelSavedSwitchesOff(ExecModelSwitchesOff {
+            profile_id,
+            features_off,
+        }),
+        save: s.save,
+    }))
 }
 
 fn refused(e: ChangeError) -> Task {
@@ -573,21 +718,22 @@ pub(super) fn change(bridge: &BridgeHandle, cmd: &Command) -> Option<Task> {
             under_icon_lock(bridge, task)
         }
         Command::ExecProfileModelSet(m) => {
-            let prepared = (|| -> Result<ExecChange, ChangeError> {
+            let prepared = (|| -> Result<(ExecChange, bool), ChangeError> {
                 let expected = sha_bytes(&m.expected_digest)?;
                 let confirm = exec_confirm(&m.confirm)?;
                 let id = m.profile_id.as_str();
                 let (_, meta, _) = current(bridge, id)?;
                 let content = requested_content(m, &meta.adapter_kind)?;
-                Ok(ExecChange::content(
-                    id.to_owned(),
-                    content,
-                    expected,
-                    confirm,
+                // The browser on (newly or kept): its switches are checked and offered.
+                let browser = content.mcp.as_ref().is_some_and(|x| x.on && x.browser);
+                Ok((
+                    ExecChange::content(id.to_owned(), content, expected, confirm),
+                    browser,
                 ))
             })();
             match prepared {
-                Ok(change) => exec_task(bridge, change, |id| {
+                Ok((change, true)) => browser_task(bridge, change, m.profile_id.as_str()),
+                Ok((change, false)) => exec_task(bridge, change, |id| {
                     Some(ConfigDone::ExecProfileModelSaved(profile_ref(id)?))
                 }),
                 Err(e) => refused(e),

@@ -1165,3 +1165,28 @@ fn the_mcp_audit_events_have_korean_names() {
     unique.dedup();
     assert_eq!(unique.len(), 5, "{names:?}");
 }
+
+/// The browser's switches (owner decision 2026-12-17): off when one of the four is built and
+/// off; not built or unknown is not "off"; remote control never counts.
+#[test]
+fn the_browser_switches_off_are_seen() {
+    let all_on = |extra: Vec<McpFeatureView>| {
+        let mut v: Vec<McpFeatureView> = mcp::BROWSER_SWITCHES
+            .iter()
+            .map(|f| feature(*f, true, true, true))
+            .collect();
+        v.extend(extra);
+        status(v, Vec::new())
+    };
+    assert!(!mcp::browser_switches_off(None));
+    let on = all_on(vec![feature(McpFeature::BrowserRemoteControl, true, false, false)]);
+    assert!(!mcp::browser_switches_off(Some(&on)));
+    let mut off = all_on(Vec::new());
+    let mut v = off.features.as_slice().to_vec();
+    v[2].owner_on = false;
+    off.features = Bounded::new(v.clone()).unwrap();
+    assert!(mcp::browser_switches_off(Some(&off)));
+    v[2].built = false;
+    off.features = Bounded::new(v).unwrap();
+    assert!(!mcp::browser_switches_off(Some(&off)));
+}

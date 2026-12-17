@@ -1,7 +1,8 @@
 //! The "저장된 로그인" screen (design `agent-browser.md` step 5): the agent browser's saved
-//! logins, added, edited and removed on the PC only, and the phone approvals that remember them.
+//! logins, added, edited and removed on the PC only. Any agent whose profile has the browser may
+//! use any of them (owner decision 2026-12-17: no per-site agent list, no phone approval).
 //!
-//! What the owner types in the form (a name, origins, agents) is checked here with the same
+//! What the owner types in the form (a name, origins) is checked here with the same
 //! origin rules as the daemon (`bridge_browser::origin`): https only, `*.domain` for subdomains
 //! and never for a public suffix. A host with punycode labels is shown in both forms, with a
 //! stronger warning when its scripts look mixed. The user name and the password are never in the
@@ -9,8 +10,7 @@
 //! in its wiped buffers, and sent once. The PC never shows a stored value.
 
 use bridge_admin::proto::{
-    BROWSER_SITE_AGENTS_MAX, BROWSER_SITE_ORIGINS_MAX, BrowserApprovalView, BrowserSiteView,
-    ExecProfileId, SiteLabel, SiteOrigin,
+    BROWSER_SITE_ORIGINS_MAX, BrowserSiteView, SiteLabel, SiteOrigin,
 };
 use bridge_browser::origin::{HostWarning, Origin, Scheme, SitePattern, host_warning};
 
@@ -22,7 +22,6 @@ pub struct SiteForm {
     pub origins: String,
     /// One origin per line, allowed after a fill (an identity provider, a CDN).
     pub also_allow: String,
-    pub agents: Vec<ExecProfileId>,
     pub headed: bool,
     /// The owner checked that the site's terms allow an automated login.
     pub tos_checked: bool,
@@ -41,7 +40,6 @@ impl SiteForm {
             label: view.label.as_str().to_owned(),
             origins: lines(view.origins.as_slice()),
             also_allow: lines(view.also_allow_origins.as_slice()),
-            agents: view.allowed_agents.as_slice().to_vec(),
             headed: view.headed,
             tos_checked: false,
         }
@@ -55,7 +53,6 @@ pub struct SiteDraft {
     /// Normalised (ASCII, punycode).
     pub origins: Vec<SiteOrigin>,
     pub also_allow: Vec<SiteOrigin>,
-    pub agents: Vec<ExecProfileId>,
     pub headed: bool,
     /// One line per origin: the ASCII form, and the Unicode form next to it where it differs.
     pub shown: Vec<String>,
@@ -153,12 +150,6 @@ pub fn check(form: &SiteForm) -> Result<SiteDraft, Vec<String>> {
             "입력 뒤 허용할 주소는 {BROWSER_SITE_ORIGINS_MAX}개까지입니다."
         ));
     }
-    if form.agents.is_empty() {
-        problems.push("이 로그인을 쓸 에이전트를 하나 이상 고르세요.".to_owned());
-    }
-    if form.agents.len() > BROWSER_SITE_AGENTS_MAX {
-        problems.push(format!("에이전트는 {BROWSER_SITE_AGENTS_MAX}개까지입니다."));
-    }
     if !form.tos_checked {
         problems
             .push("이 사이트의 약관이 자동 로그인을 허용하는지 확인하고 체크하세요.".to_owned());
@@ -168,7 +159,6 @@ pub fn check(form: &SiteForm) -> Result<SiteDraft, Vec<String>> {
             label,
             origins,
             also_allow,
-            agents: form.agents.clone(),
             headed: form.headed,
             shown,
             warnings,
@@ -194,12 +184,7 @@ fn origin_problem(e: &bridge_browser::origin::OriginError) -> &'static str {
 }
 
 /// The dialog's lines for saving `draft` (an edit: `old` is the listed site).
-/// `agent_names`: what to show for each of `draft.agents` (the same order).
-pub fn save_lines(
-    draft: &SiteDraft,
-    old: Option<&BrowserSiteView>,
-    agent_names: &[String],
-) -> Vec<String> {
+pub fn save_lines(draft: &SiteDraft, old: Option<&BrowserSiteView>) -> Vec<String> {
     let mut out = vec![format!(
         "이름: {}",
         crate::text::safe_name(draft.label.as_str())
@@ -210,29 +195,15 @@ pub fn save_lines(
         out.push("입력 뒤에도 열 수 있는 주소:".to_owned());
         out.extend(draft.also_allow.iter().map(|o| format!("  {}", o.as_str())));
     }
-    out.push(format!(
-        "쓸 수 있는 에이전트: {}",
-        draft
-            .agents
-            .iter()
-            .enumerate()
-            .map(|(i, a)| agent_names
-                .get(i)
-                .map_or_else(|| a.as_str().to_owned(), |n| crate::text::safe_name(n)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    ));
+    out.push(
+        "브라우저 사용이 켜진 에이전트는 누구나 이 로그인을 쓸 수 있습니다(휴대폰 승인 없음)."
+            .to_owned(),
+    );
     if draft.headed {
         out.push("이 사이트는 창을 띄워 엽니다(headed).".to_owned());
     }
     if let Some(old) = old {
         out.push(format!("판 {} → {}", old.revision, old.revision + 1));
-        out.push(
-            "주소나 에이전트를 바꾸면 기억된 휴대폰 승인은 취소되고 다음에 다시 승인해야 합니다."
-                .to_owned(),
-        );
-    } else {
-        out.push("처음 쓸 때 휴대폰에서 승인해야 합니다(최대 30일 기억).".to_owned());
     }
     out.push(
         "사용자 이름과 비밀번호는 PC에서도 다시 보이지 않고, 백업에도 들어가지 않습니다."
@@ -248,19 +219,7 @@ pub fn remove_lines(view: &BrowserSiteView) -> Vec<String> {
             crate::text::safe_name(view.label.as_str()),
             view.site_id.as_str()
         ),
-        "저장된 사용자 이름·비밀번호와 이 로그인의 휴대폰 승인이 함께 지워집니다.".to_owned(),
-    ]
-}
-
-pub fn revoke_lines(view: &BrowserApprovalView) -> Vec<String> {
-    vec![
-        format!(
-            "승인 취소: {} (사이트 {}, 에이전트 {})",
-            view.approval_id.as_str(),
-            view.site_id.as_str(),
-            view.agent_id.as_str()
-        ),
-        "다음에 이 에이전트가 로그인하려면 휴대폰에서 다시 승인해야 합니다.".to_owned(),
+        "저장된 사용자 이름·비밀번호가 함께 지워집니다.".to_owned(),
     ]
 }
 
@@ -273,7 +232,6 @@ mod tests {
             label: "Bank".into(),
             origins: origins.into(),
             also_allow: String::new(),
-            agents: vec![ExecProfileId::new("exec-0123456789abcdef0123456789abcdef").unwrap()],
             headed: false,
             tos_checked: true,
         }
