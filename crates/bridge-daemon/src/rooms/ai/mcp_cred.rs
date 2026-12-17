@@ -74,6 +74,13 @@ pub trait LaneSessionsEnded: Send + Sync {
     fn ended(&self, sessions: &[(String, String)]);
     /// Every lane session ended. `emergency`: the emergency lock (T74) is the reason.
     fn ended_all(&self, emergency: bool);
+    /// A device was revoked; these `(lane room, session)` pairs (the lanes it started, maybe
+    /// none) lost their token. Called on every device revocation. Default: [`Self::ended`].
+    fn device_revoked(&self, sessions: &[(String, String)]) {
+        if !sessions.is_empty() {
+            self.ended(sessions);
+        }
+    }
 }
 
 /// Every profile `mcp:off`.
@@ -217,6 +224,8 @@ struct Live {
     agent_id: String,
     profile_id: String,
     started_by: String,
+    /// Its token has a browser tool.
+    browser: bool,
 }
 
 #[derive(Default)]
@@ -281,6 +290,17 @@ impl McpCred {
         if let (Some(h), false) = (self.ended.get(), sessions.is_empty()) {
             h.ended(sessions);
         }
+    }
+
+    /// The lane rooms whose live session's token has a browser tool (the agent browser keeps a
+    /// chat room's shared context while one of its lanes is here).
+    pub fn live_browser_lanes(&self) -> Vec<String> {
+        self.lock()
+            .live
+            .iter()
+            .filter(|(_, l)| l.browser)
+            .map(|(r, _)| r.clone())
+            .collect()
     }
 
     fn tell_ended_all(&self, emergency: bool) {
@@ -408,6 +428,7 @@ impl McpCred {
                 agent_id: scope.agent_id.clone(),
                 profile_id: start.profile_id.to_owned(),
                 started_by: start.started_by.to_owned(),
+                browser,
             },
         );
         Some(McpSession {
@@ -488,6 +509,13 @@ impl McpCred {
     }
 
     fn revoke_where(&self, f: impl Fn(&str, &Live) -> bool) -> usize {
+        let pairs = self.revoke_where_quiet(f);
+        self.tell_ended(&pairs);
+        pairs.len()
+    }
+
+    /// The tokens `f` picks go; nobody is told yet (the caller tells, lock released).
+    fn revoke_where_quiet(&self, f: impl Fn(&str, &Live) -> bool) -> Vec<(String, String)> {
         let mut s = self.lock();
         let gone: Vec<(String, Live)> = s
             .live
@@ -500,10 +528,7 @@ impl McpCred {
             self.registry.revoke_session(room, &l.session_id);
         }
         drop(s);
-        let pairs: Vec<(String, String)> =
-            gone.into_iter().map(|(r, l)| (r, l.session_id)).collect();
-        self.tell_ended(&pairs);
-        pairs.len()
+        gone.into_iter().map(|(r, l)| (r, l.session_id)).collect()
     }
 
     /// Root change, room deletion, group removal: the tokens of these lanes.
@@ -523,9 +548,14 @@ impl McpCred {
         n
     }
 
-    /// A revoked device: the tokens of the lanes it started.
+    /// A revoked device: the tokens of the lanes it started. The hook is told even when it
+    /// started none (`LaneSessionsEnded::device_revoked`).
     pub fn revoke_device(&self, device_id: &str) -> usize {
-        self.revoke_where(|_, l| l.started_by == device_id)
+        let pairs = self.revoke_where_quiet(|_, l| l.started_by == device_id);
+        if let Some(h) = self.ended.get() {
+            h.device_revoked(&pairs);
+        }
+        pairs.len()
     }
 
     /// Every lane token (every AI process ends, shutdown).
@@ -1178,6 +1208,10 @@ mod tests {
         let _s = c.issue(start("l2", "s4", "a"), &scope("a", "p")).unwrap();
         assert_eq!(c.revoke_profile("a"), 1);
         assert_eq!(take(), ["l2/s4"]);
+        // A device revocation (by default: the lanes it started end).
+        let _s = c.issue(start("l3", "s5", "a"), &scope("a", "p")).unwrap();
+        assert_eq!(c.revoke_device("dev-1"), 1);
+        assert_eq!(take(), ["l3/s5"]);
         c.revoke_all();
         assert_eq!(take(), ["all:false"]);
         c.on_emergency_lock();

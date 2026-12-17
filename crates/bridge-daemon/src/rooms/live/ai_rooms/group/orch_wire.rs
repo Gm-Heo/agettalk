@@ -358,6 +358,29 @@ impl Live {
             m.set_live_probe(Arc::new(move |lane: &str, session: &str| {
                 c.upgrade().is_some_and(|c| c.is_live(lane, session))
             }));
+            // One context per chat room, shared by its agents; kept while a lane of the room
+            // whose token has the browser tools is live and the browser switches are on.
+            let rooms_of = weak.clone();
+            let rooms_live = weak.clone();
+            let c = Arc::downgrade(&cred);
+            let g = gate.clone();
+            m.set_room_probes(
+                Arc::new(move |lane: &str| browser_view::group_of_lane(&rooms_of, lane)),
+                Arc::new(move |room: &str| {
+                    use crate::mcp::tools::{FeatureGate as _, feature};
+                    if !(g.enabled(feature::MCP_SERVER) && g.enabled(feature::MCP_BROWSER)) {
+                        return false;
+                    }
+                    let Some(c) = c.upgrade() else {
+                        return false;
+                    };
+                    // The cred's lock is released before the rooms' is taken.
+                    let lanes = c.live_browser_lanes();
+                    lanes.iter().any(|lane| {
+                        browser_view::group_of_lane(&rooms_live, lane).as_deref() == Some(room)
+                    })
+                }),
+            );
             cred.set_sessions_ended(m.clone());
             m.set_cred_backend(Arc::new(browser_cred::GroupCred {
                 live: weak.clone(),

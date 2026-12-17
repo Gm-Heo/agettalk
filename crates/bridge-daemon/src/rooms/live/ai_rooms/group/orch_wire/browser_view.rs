@@ -7,8 +7,8 @@
 //! * **Opt-in**: `browser.state` only to a device that asked (`activity.watch{…, browser:true}`,
 //!   only sent by a phone that saw `browser.view.v1`), frames only to the device that opened the
 //!   view. An old phone never gets either.
-//! * The phone names the agent (`agentId`), never a lane: the view shows that agent's newest
-//!   browser context in the room.
+//! * The phone names the agent (`agentId`), never a lane: the view shows the room's browser
+//!   context (one per room, shared by its agents) once that agent used it.
 //! * Its own budget (not the room frame budget): `open`/`close` [`VIEW_COMMANDS_PER_MINUTE`]
 //!   per device; `ack` is limited by the hub and not remembered for duplicates.
 
@@ -26,6 +26,13 @@ use crate::browser::live::{FRAME_EVENT, STATE_EVENT, VIEW_CAPABILITY, ViewPort};
 /// `browser.view.open` and `.close` per device per minute.
 pub(crate) const VIEW_COMMANDS_PER_MINUTE: usize = 60;
 
+/// The chat room of a lane (the agent browser keeps one context per chat room).
+pub(crate) fn group_of_lane(live: &Weak<Live>, lane: &str) -> Option<String> {
+    let l = live.upgrade()?;
+    let g = l.rooms.lock()?;
+    g.ai_rooms.get(lane)?.record.group_id.clone()
+}
+
 /// The rooms' side of the hub.
 pub(crate) struct GroupViewPort {
     pub(crate) live: Weak<Live>,
@@ -36,12 +43,6 @@ impl ViewPort for GroupViewPort {
         self.live.upgrade().is_some_and(|l| {
             !l.backend.emergency_locked() && l.orch_wire().is_some_and(|w| w.live_view_on())
         })
-    }
-
-    fn group_of(&self, lane: &str) -> Option<String> {
-        let l = self.live.upgrade()?;
-        let g = l.rooms.lock()?;
-        g.ai_rooms.get(lane)?.record.group_id.clone()
     }
 
     fn may_view(&self, device: &str, group: &str) -> bool {

@@ -1088,7 +1088,9 @@ const INSTRUCTIONS: &str = "agettalk 단체방 작업 안내\n\
 /// For a caller with the browser tools (owner decision 2026-12-17): web pages go through the
 /// Bridge's browser, not a browser of the CLI's own.
 const BROWSER_INSTRUCTIONS: &str = "agettalk 브라우저 안내\n\
-    - 웹 페이지를 열고 읽고 조작할 때는 agettalk의 browser_* 도구(browser_navigate, browser_snapshot, browser_click 등)를 쓰세요. CLI 자체의 브라우저 기능이나 다른 브라우저 도구는 쓰지 마세요.";
+    - 웹 페이지를 열고 읽고 조작할 때는 agettalk의 browser_* 도구(browser_navigate, browser_snapshot, browser_click 등)를 쓰세요. CLI 자체의 브라우저 기능이나 다른 브라우저 도구는 쓰지 마세요.\n\
+    - 이 브라우저는 같은 방의 다른 에이전트와 함께 씁니다(탭·쿠키·로그인 공유). 이동하기 전에 browser_tabs나 browser_snapshot으로 지금 상태를 확인하고, 이미 로그인된 페이지는 이어서 쓰세요.\n\
+    - 작업이 끝나도 browser_close를 부르지 마세요. 방 전체의 브라우저가 닫히고 모두 다시 로그인해야 합니다(10분 동안 쓰지 않으면 저절로 닫힙니다).";
 
 /// With [`BROWSER_INSTRUCTIONS`], when the saved-login fill is visible too.
 const SIGN_IN_INSTRUCTIONS: &str = "\n- 로그인이 필요하면 browser_list_sites로 주인이 저장한 사이트를 찾고, 로그인 칸에 browser_focus 한 뒤 browser_fill_credential로 입력하세요. 아이디와 비밀번호를 묻거나 browser_type으로 입력하지 마세요.";

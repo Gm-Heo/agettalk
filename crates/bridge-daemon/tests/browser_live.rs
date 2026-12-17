@@ -1087,9 +1087,6 @@ impl bridge_daemon::browser::live::ViewPort for LivePort {
     fn enabled(&self) -> bool {
         true
     }
-    fn group_of(&self, _lane: &str) -> Option<String> {
-        Some("g-live".into())
-    }
     fn may_view(&self, device: &str, group: &str) -> bool {
         device == "dev" && group == "g-live" && self.may.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1135,6 +1132,10 @@ async fn live_view_on_the_real_edge() {
         },
     );
     m.set_live_probe(Arc::new(|_, _| true));
+    m.set_room_probes(
+        Arc::new(|_: &str| Some("g-live".into())),
+        Arc::new(|_: &str| true),
+    );
     let port = Arc::new(LivePort {
         may: std::sync::atomic::AtomicBool::new(true),
         sent: Mutex::default(),

@@ -1,21 +1,31 @@
-//! The agent browser's lifetime and its per-lane contexts (design `agent-browser.md` §4).
+//! The agent browser's lifetime and its per-room contexts (design `agent-browser.md` §4).
 //!
 //! * **One browser** per Bridge, started on the first tool call that needs a page (never at the
 //!   Bridge's start), in a fresh `profile-<random>` folder under `<data>/browser`; folders left
 //!   by an earlier run are removed before each start. The start runs as its own task, so a slow
 //!   first start only makes that one call time out.
-//! * **One context per lane session** (`(lane room, session)` of the token's binding): its own
-//!   cookies and storage, in memory. Its calls run one at a time in arrival order (a FIFO
-//!   `tokio` mutex); `driver` says who acts (`Human` is for the live view, not built yet: an
-//!   agent call then answers `browser.human_driving`).
-//! * **Closed** when the lane session loses its token (`LaneSessionsEnded`: session end, room
-//!   deletion, profile/agent/device revocation, MCP off), after 5 minutes without a call, and on
-//!   `browser_close`. The browser exits 1 minute after its last context. The **emergency lock**
-//!   kills the browser at once and removes its profile folder. Bridge exit: the same
-//!   (`stop`); the browser's job object / parent-death signal covers a crash of the Bridge.
+//! * **One context per chat room** (owner decision 2026-12-17), shared by all its agents: the
+//!   same tabs, cookies and logins (one agent signs in, another goes on from that page). Rooms
+//!   never share. A lane of no room (the lane → room probe knows none) has its session's own.
+//!   Cookies and storage are in memory. Calls run one at a time in arrival order, whichever
+//!   agent made them (a FIFO `tokio` mutex); `driver` says who acts (`Human` is for the live
+//!   view, not built yet: an agent call then answers `browser.human_driving`).
+//! * Every call needs its own lane session's live token, looked at before, again once its turn
+//!   in the queue comes, and before a result is handed out: a session that lost its token never
+//!   acts on the room's context, even with a call queued before.
+//! * **Closed** when no lane session of the room that may use the browser keeps its token (one
+//!   session ending, a restart, a profile/agent revocation leave it to the others; checked on
+//!   `LaneSessionsEnded` and on every tick, so room deletion, MCP off and the `mcp_browser`
+//!   switch turned off close it too), after 10 minutes without a call, and on `browser_close`
+//!   (by any agent of the room). A **device revocation** closes every context (fail closed:
+//!   that device may have driven any agent of its rooms). The browser exits 1 minute after its
+//!   last context. The **emergency lock** kills the browser at once and removes its profile
+//!   folder. Bridge exit: the same (`stop`); the browser's job object / parent-death signal
+//!   covers a crash of the Bridge.
 //! * Every tool call ends within 8 s (`browser.timeout`), under the MCP call limit of 10 s.
 //! * Every page text (snapshot, title, URL, script result) is scanned for the values the
-//!   Bridge typed into the context (`Redactor`) and framed between nonce markers.
+//!   Bridge typed into the context (`Redactor`, per context: every agent of the room gets them
+//!   masked) and framed between nonce markers.
 //! * **Credential fill** (`browser_fill_credential`, step 5): the backend (`super::cred`) checks
 //!   the agent's browser permission, the feature and the lock and gives the value; the page is checked
 //!   (`Page::fill_check`); then, **before anything is typed**, the context is locked to the
@@ -64,7 +74,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             tool: Duration::from_secs(8),
-            context_idle: Duration::from_secs(5 * 60),
+            context_idle: Duration::from_secs(10 * 60),
             browser_idle: Duration::from_secs(60),
             tick: Duration::from_secs(15),
         }
@@ -83,10 +93,43 @@ pub enum Driver {
 
 /// Whether a lane session still has its token (`McpCred::is_live`).
 pub type LiveProbe = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// The chat room a lane belongs to (`None`: none).
+pub type RoomOfProbe = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Whether a chat room still has a live lane session that may use the browser.
+pub type RoomLiveProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-type Key = (String, String);
+/// Which context a call uses (owner decision 2026-12-17: the browser is shared per chat room).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Key {
+    /// A chat room's one context, shared by all its agents (same tabs, cookies, logins).
+    Room(String),
+    /// A lane of no chat room: its session's own context.
+    Lane(String, String),
+}
+
+impl Key {
+    /// The id in the live view's hub of its context number `seq`: never that of an earlier
+    /// context of the key, so what comes late from a closed one is ignored.
+    fn hub_id(&self, seq: u64) -> HubId {
+        match self {
+            Key::Room(g) => (g.clone(), seq.to_string()),
+            Key::Lane(l, s) => (l.clone(), format!("{s}#{seq}")),
+        }
+    }
+
+    fn room(&self) -> Option<&str> {
+        match self {
+            Key::Room(g) => Some(g),
+            Key::Lane(..) => None,
+        }
+    }
+}
+
+/// A context's id in the live view's hub.
+type HubId = (String, String);
 
 struct Ctx {
+    hub_id: HubId,
     queue: tokio::sync::Mutex<Option<(Box<dyn Page>, u64)>>,
     last_used: Mutex<Instant>,
     /// Calls waiting or running: never evicted while > 0.
@@ -102,8 +145,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Ctx {
-    fn new(now: Instant, owner: Arc<OwnerListed>) -> Self {
+    fn new(hub_id: HubId, now: Instant, owner: Arc<OwnerListed>) -> Self {
         Self {
+            hub_id,
             queue: tokio::sync::Mutex::new(None),
             last_used: Mutex::new(now),
             busy: AtomicUsize::new(0),
@@ -126,7 +170,7 @@ impl Drop for Busy<'_> {
     }
 }
 
-struct DriverReset<'a>(&'a Ctx, &'a LiveHub, &'a Key);
+struct DriverReset<'a>(&'a Ctx, &'a LiveHub);
 
 impl Drop for DriverReset<'_> {
     fn drop(&mut self) {
@@ -139,7 +183,8 @@ impl Drop for DriverReset<'_> {
             was
         };
         if reset {
-            self.1.driver(&self.2.0, &self.2.1, Driver::None);
+            let (a, b) = &self.0.hub_id;
+            self.1.driver(a, b, Driver::None);
         }
     }
 }
@@ -147,23 +192,26 @@ impl Drop for DriverReset<'_> {
 /// A context's live-view reports, to the hub (step 6).
 struct CtxSink {
     hub: Weak<LiveHub>,
-    key: Key,
+    id: HubId,
 }
 
 impl ViewSink for CtxSink {
     fn frame(&self, frame: ViewFrame) {
         if let Some(h) = self.hub.upgrade() {
-            h.frame(&self.key.0, &self.key.1, frame);
+            let (a, b) = &self.id;
+            h.frame(a, b, frame);
         }
     }
     fn page_state(&self, state: PageState) {
         if let Some(h) = self.hub.upgrade() {
-            h.page_state(&self.key.0, &self.key.1, state);
+            let (a, b) = &self.id;
+            h.page_state(a, b, state);
         }
     }
     fn action(&self, action: ViewAction) {
         if let Some(h) = self.hub.upgrade() {
-            h.action(&self.key.0, &self.key.1, action);
+            let (a, b) = &self.id;
+            h.action(a, b, action);
         }
     }
 }
@@ -201,10 +249,15 @@ pub struct BrowserManager {
     engine: Arc<dyn super::engine::Engine>,
     dir: PathBuf,
     live: OnceLock<LiveProbe>,
+    /// Lane → chat room, and whether a room may keep its context. Until set, every lane has
+    /// its own context (`Key::Lane`).
+    rooms: OnceLock<(RoomOfProbe, RoomLiveProbe)>,
+    me: Weak<BrowserManager>,
     limits: Limits,
     state: Mutex<State>,
     changed: Notify,
     next_launch: AtomicU64,
+    next_ctx: AtomicU64,
     rt: tokio::runtime::Handle,
     /// Origins the owner listed (http or a local address allowed); taken by contexts made
     /// from now on. None yet in the product (step 5 brings the list).
@@ -267,10 +320,12 @@ fn wipe_one(p: &Path) {
 impl BrowserManager {
     /// `dir`: `<data>/browser` (made on the first start). Call inside the runtime.
     pub fn new(engine: Arc<dyn super::engine::Engine>, dir: PathBuf, limits: Limits) -> Arc<Self> {
-        let m = Arc::new(Self {
+        let m = Arc::new_cyclic(|me| Self {
             engine,
             dir,
             live: OnceLock::new(),
+            rooms: OnceLock::new(),
+            me: me.clone(),
             limits,
             state: Mutex::new(State {
                 browser: Slot::None,
@@ -281,6 +336,7 @@ impl BrowserManager {
             }),
             changed: Notify::new(),
             next_launch: AtomicU64::new(1),
+            next_ctx: AtomicU64::new(1),
             rt: tokio::runtime::Handle::current(),
             owner: Mutex::new(Arc::new(OwnerListed::default())),
             cred: OnceLock::new(),
@@ -312,12 +368,52 @@ impl BrowserManager {
         let _ = self.live.set(probe);
     }
 
+    /// The chat rooms (once): `room_of` maps a lane to its room (one context per room, shared
+    /// by its agents); `room_live` says whether a room still has a live lane session that may
+    /// use the browser (its context closes when not). Until set, each lane session has its own.
+    pub fn set_room_probes(&self, room_of: RoomOfProbe, room_live: RoomLiveProbe) {
+        let _ = self.rooms.set((room_of, room_live));
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
     }
 
-    fn is_live(&self, key: &Key) -> bool {
-        self.live.get().is_some_and(|p| p(&key.0, &key.1))
+    /// Whether this lane session still has its token (fail closed until the probe is set).
+    fn is_live(&self, lane: &str, session: &str) -> bool {
+        self.live.get().is_some_and(|p| p(lane, session))
+    }
+
+    fn caller_live(&self, caller: &Binding) -> bool {
+        self.is_live(&caller.lane_room_id, &caller.session_id)
+    }
+
+    /// The context a lane session uses: its chat room's, or its own without a room.
+    fn key_of(&self, lane: &str, session: &str) -> Key {
+        match self.rooms.get().and_then(|(of, _)| of(lane)) {
+            Some(g) => Key::Room(g),
+            None => Key::Lane(lane.to_owned(), session.to_owned()),
+        }
+    }
+
+    /// Whether the context of `key` may stay: a lane's while its session is live, a room's
+    /// while one of its lane sessions that may use the browser is.
+    fn key_live(&self, key: &Key) -> bool {
+        match key {
+            Key::Lane(l, s) => self.is_live(l, s),
+            Key::Room(g) => self.rooms.get().is_some_and(|(_, live)| live(g)),
+        }
+    }
+
+    /// Close the contexts no live lane session may use any more. The probes run outside the
+    /// state lock (they take the rooms' and the tokens' locks).
+    fn close_orphans(&self, now: Instant) -> usize {
+        let keys: Vec<Key> = self.lock().contexts.keys().cloned().collect();
+        let dead: Vec<Key> = keys.into_iter().filter(|k| !self.key_live(k)).collect();
+        if dead.is_empty() {
+            return 0;
+        }
+        self.close_where(now, |k, _| dead.contains(k))
     }
 
     /// Whether a browser process is running (tests, status).
@@ -330,10 +426,11 @@ impl BrowserManager {
         self.lock().contexts.len()
     }
 
-    /// Remember a value the Bridge typed into this lane session's context: every page text of
-    /// the context is scanned for it from now on (the credential fill, step 5).
+    /// Remember a value the Bridge typed into the context this lane session uses (its room's,
+    /// shared): every page text of the context is scanned for it from now on, whichever agent
+    /// reads it (the credential fill, step 5).
     pub fn add_filled_value(&self, lane_room_id: &str, session_id: &str, value: &str) {
-        let key = (lane_room_id.to_owned(), session_id.to_owned());
+        let key = self.key_of(lane_room_id, session_id);
         if let Some(c) = self.lock().contexts.get(&key) {
             lock(&c.redactor).add_secret(value);
         }
@@ -345,9 +442,9 @@ impl BrowserManager {
         *lock(&self.owner) = Arc::new(owner);
     }
 
-    /// A credential was filled into this lane session's context (step 5): from now on every
-    /// request of the context must go to `sites` or `also_allow`, and `value` is masked in every
-    /// page text. `false`: no such context.
+    /// A credential was filled into the context this lane session uses (step 5; a room's is
+    /// shared): from now on every request of the context must go to `sites` or `also_allow`, and
+    /// `value` is masked in every page text. `false`: no such context.
     pub fn record_fill(
         &self,
         lane_room_id: &str,
@@ -356,7 +453,7 @@ impl BrowserManager {
         also_allow: Vec<bridge_browser::origin::Origin>,
         value: &str,
     ) -> bool {
-        let key = (lane_room_id.to_owned(), session_id.to_owned());
+        let key = self.key_of(lane_room_id, session_id);
         let Some(c) = self.lock().contexts.get(&key).cloned() else {
             return false;
         };
@@ -365,18 +462,16 @@ impl BrowserManager {
         true
     }
 
-    /// Who drives the context of this lane session (the live view's remote control is not
-    /// built yet: only its state exists).
+    /// Who drives the context this lane session uses (a room's is shared; the live view's
+    /// remote control is not built yet: only its state exists).
     pub fn set_driver(&self, lane_room_id: &str, session_id: &str, driver: Driver) -> bool {
-        let key = (lane_room_id.to_owned(), session_id.to_owned());
-        {
-            let s = self.lock();
-            let Some(c) = s.contexts.get(&key) else {
-                return false;
-            };
-            *lock(&c.driver) = driver;
-        }
-        self.view.driver(lane_room_id, session_id, driver);
+        let key = self.key_of(lane_room_id, session_id);
+        let Some(c) = self.lock().contexts.get(&key).cloned() else {
+            return false;
+        };
+        *lock(&c.driver) = driver;
+        let (a, b) = &c.hub_id;
+        self.view.driver(a, b, driver);
         true
     }
 
@@ -392,13 +487,27 @@ impl BrowserManager {
             let c = s
                 .contexts
                 .entry(key.clone())
-                .or_insert_with(|| Arc::new(Ctx::new(Instant::now(), lock(&self.owner).clone())))
+                .or_insert_with(|| {
+                    let seq = self.next_ctx.fetch_add(1, Ordering::Relaxed);
+                    Arc::new(Ctx::new(
+                        key.hub_id(seq),
+                        Instant::now(),
+                        lock(&self.owner).clone(),
+                    ))
+                })
                 .clone();
             c.busy.fetch_add(1, Ordering::SeqCst);
             (c, made)
         };
+        let (a, b) = &c.hub_id;
         if made {
-            self.view.context_opened(&key.0, &key.1, agent);
+            self.view.context_opened(a, b, key.room(), agent);
+            // Closed before the hub knew it: that close found nothing to remove.
+            if c.closed.load(Ordering::SeqCst) {
+                self.view.context_closed(a, b);
+            }
+        } else {
+            self.view.agent_joined(a, b, agent);
         }
         Some(c)
     }
@@ -421,9 +530,11 @@ impl BrowserManager {
             s.idle_since = Some(now);
         }
         drop(s);
-        for (k, c) in &gone {
-            self.view.context_closed(&k.0, &k.1);
+        for (_, c) in &gone {
+            // Marked first: `ctx_for` looks at it after telling the hub of a new context.
             c.closed.store(true, Ordering::SeqCst);
+            let (a, b) = &c.hub_id;
+            self.view.context_closed(a, b);
             let c = c.clone();
             self.rt.spawn(async move {
                 let page = c.queue.lock().await.take();
@@ -437,6 +548,9 @@ impl BrowserManager {
 
     /// The idle check (the ticker calls it with the current time).
     pub fn sweep(&self, now: Instant) {
+        // A backstop for the token hooks (and the browser switch turned off): a context no
+        // live lane session may use goes.
+        self.close_orphans(now);
         let idle = self.limits.context_idle;
         self.close_where(now, |_, c| {
             c.busy.load(Ordering::SeqCst) == 0
@@ -481,10 +595,10 @@ impl BrowserManager {
         };
         let gone: Vec<Arc<Ctx>> = s.contexts.drain().map(|(_, c)| c).collect();
         drop(s);
-        self.view.all_closed();
         for c in &gone {
             c.closed.store(true, Ordering::SeqCst);
         }
+        self.view.all_closed();
         if let Some(r) = running {
             r.browser.kill();
             let profile = r.profile;
@@ -662,12 +776,16 @@ impl BrowserManager {
         tool: Tool,
         call: BrowserCall,
     ) -> ToolOutcome {
-        let key: Key = (caller.lane_room_id.clone(), caller.session_id.clone());
+        let key = self.key_of(&caller.lane_room_id, &caller.session_id);
         // A kill after this point (emergency lock) is never followed by a start for this call.
         let since = self.lock().epoch;
         match &call {
             BrowserCall::ListSites => return self.list_sites(caller).await,
             BrowserCall::Close => {
+                // The room's shared context: only a live lane session closes it.
+                if !self.caller_live(caller) {
+                    return session_ended();
+                }
                 self.close_where(Instant::now(), |k, _| *k == key);
                 return ToolOutcome::ok("Browser closed.", Some(json!({ "closed": true })));
             }
@@ -702,7 +820,7 @@ impl BrowserManager {
             }
             _ => {}
         }
-        if !self.is_live(&key) {
+        if !self.caller_live(caller) {
             return session_ended();
         }
         let Some(ctx) = self.ctx_for(&key, &caller.agent_id) else {
@@ -710,9 +828,12 @@ impl BrowserManager {
         };
         let _busy = Busy(&ctx);
         let mut slot = ctx.queue.lock().await;
-        if ctx.closed.load(Ordering::SeqCst) {
+        // Looked at again in the queue: a room's context outlives one lane session, so a call
+        // queued before its session lost the token must not act on it.
+        if ctx.closed.load(Ordering::SeqCst) || !self.caller_live(caller) {
             return session_ended();
         }
+        let (id_a, id_b) = &ctx.hub_id;
         {
             let mut d = lock(&ctx.driver);
             if *d == Driver::Human {
@@ -723,8 +844,8 @@ impl BrowserManager {
             }
             *d = Driver::Agent;
         }
-        self.view.driver(&key.0, &key.1, Driver::Agent);
-        let _driver = DriverReset(&ctx, &self.view, &key);
+        self.view.driver(id_a, id_b, Driver::Agent);
+        let _driver = DriverReset(&ctx, &self.view);
         let stale = match (&*slot, self.current_epoch()) {
             (Some((_, e)), Some(now)) => *e != now,
             (Some(_), None) => true,
@@ -733,7 +854,7 @@ impl BrowserManager {
         if stale {
             // Its browser is gone; dropping the page frees nothing more.
             *slot = None;
-            self.view.page_detached(&key.0, &key.1);
+            self.view.page_detached(id_a, id_b);
         }
         if slot.is_none() {
             if ctx.closed.load(Ordering::SeqCst) {
@@ -755,15 +876,20 @@ impl BrowserManager {
             let mut page = page;
             let sink = Arc::new(CtxSink {
                 hub: Arc::downgrade(&self.view),
-                key: key.clone(),
+                id: ctx.hub_id.clone(),
             });
             let view = page.attach_view(sink, ctx.redactor.clone());
-            self.view.page_attached(&key.0, &key.1, view);
+            self.view.page_attached(id_a, id_b, view);
             *slot = Some((page, epoch));
         }
         let Some((page, _)) = slot.as_mut() else {
             return engine_error(&EngineError::Gone);
         };
+        // The browser's start and the new page are waited for: a token that went meanwhile
+        // does not act on the (shared) page, which stays for the others.
+        if !self.caller_live(caller) {
+            return session_ended();
+        }
         if let BrowserCall::FillCredential { site, field } = call {
             let o = self.fill(caller, &ctx, page.as_mut(), site, field).await;
             *lock(&ctx.last_used) = Instant::now();
@@ -773,9 +899,13 @@ impl BrowserManager {
         *lock(&ctx.last_used) = Instant::now();
         if matches!(result, Err(EngineError::Gone)) {
             *slot = None;
-            self.view.page_detached(&key.0, &key.1);
+            self.view.page_detached(id_a, id_b);
             // The connection is gone: kill the process now (the next call starts a fresh one).
             self.kill_dead_browser();
+        }
+        // Its token went while it ran: the shared page's content is not handed out.
+        if !self.caller_live(caller) {
+            return session_ended();
         }
         let redactor = lock(&ctx.redactor);
         outcome(tool, result, &redactor)
@@ -884,6 +1014,19 @@ impl BrowserManager {
                 return ToolOutcome::error(r.code(), r.text());
             }
         };
+        // A token that went meanwhile types nothing into the (shared) context.
+        if !self.caller_live(caller) {
+            b.finished(
+                caller,
+                FillResult {
+                    site_id: &plan.site_id,
+                    field,
+                    origin: None,
+                    refused: Some("browser.session_ended"),
+                },
+            );
+            return session_ended();
+        }
         // Locked and scanned before anything is typed: no request of the context can carry
         // the value to another origin, and no result shows it.
         let cut = ctx.rules.lock.fill(plan.sites.clone(), plan.also_allow.clone());
@@ -898,8 +1041,8 @@ impl BrowserManager {
         let typed = page.fill_type(target, plan.value).await;
         if typed.is_ok() {
             // The overlay says a login was filled; never any text of it.
-            self.view
-                .action(&caller.lane_room_id, &caller.session_id, ViewAction::Fill);
+            let (a, b) = &ctx.hub_id;
+            self.view.action(a, b, ViewAction::Fill);
         }
         let refused = typed.err();
         b.finished(
@@ -1087,10 +1230,32 @@ impl BrowserTools for Arc<BrowserManager> {
 }
 
 impl LaneSessionsEnded for BrowserManager {
+    /// A lane's own context goes with its session. A room's shared context stays while another
+    /// lane session of the room may use it; that is looked at on a task (the probes take the
+    /// rooms' locks, which the caller may hold). The ended sessions are refused at once anyway
+    /// (every call checks its token, queued ones included).
     fn ended(&self, sessions: &[(String, String)]) {
-        self.close_where(Instant::now(), |k, _| {
-            sessions.iter().any(|(l, s)| *l == k.0 && *s == k.1)
+        self.close_where(Instant::now(), |k, _| match k {
+            Key::Lane(kl, ks) => sessions.iter().any(|(l, s)| l == kl && s == ks),
+            Key::Room(_) => false,
         });
+        let rooms = self
+            .lock()
+            .contexts
+            .keys()
+            .any(|k| matches!(k, Key::Room(_)));
+        if rooms && let Some(me) = self.me.upgrade() {
+            self.rt.spawn(async move {
+                me.close_orphans(Instant::now());
+            });
+        }
+    }
+
+    /// Fail closed: commands from that device may have driven any agent of the rooms it could
+    /// write to, so every context goes (its logins too), not only those of the lanes it started.
+    /// The browser itself exits when idle, as after `ended_all(false)`.
+    fn device_revoked(&self, _sessions: &[(String, String)]) {
+        self.close_where(Instant::now(), |_, _| true);
     }
 
     fn ended_all(&self, emergency: bool) {
