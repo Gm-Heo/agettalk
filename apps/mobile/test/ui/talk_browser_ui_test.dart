@@ -27,12 +27,16 @@ Future<void> flush(WidgetTester t, [int n = 4]) async {
 Uint8List jpeg() => browserJpeg(320, 200);
 
 class Ui {
-  Ui({bool view = true}) {
+  Ui({bool view = true, bool control = false}) {
     connector = FakeConnector(
       historyEpoch: epochA,
       aiGroup: true,
       aiActivity: true,
-      extraCaps: [if (view) 'browser.view.v1', 'browser.credential.v1'],
+      extraCaps: [
+        if (view) 'browser.view.v1',
+        'browser.credential.v1',
+        if (control) 'browser.control.v1',
+      ],
     );
     repo = RoomRepository(
       bridgeId: fbBridgeId,
@@ -93,6 +97,7 @@ void phone(WidgetTester t) {
 }
 
 void main() {
+  controlUiTests();
   testWidgets('the work row shows the browser and opens a view-only sheet', (t) async {
     phone(t);
     final h = Ui();
@@ -243,5 +248,94 @@ void main() {
     expect(find.text('승인 요청 중'), findsOneWidget);
     expect(find.byKey(const ValueKey('talk-open-browser-approvals')), findsOneWidget);
     await t.pumpWidget(const SizedBox());
+  });
+}
+
+void controlUiTests() {
+  testWidgets('조작하기 → tap and drag on the picture, text and keys, 끝내기', (t) async {
+    phone(t);
+    final h = Ui(control: true);
+    await h.online(t);
+    await t.pumpWidget(h.app());
+    await flush(t);
+    await h.ev(t, 'browser.state', h.state('idle'));
+    await t.tap(find.byKey(const ValueKey('talk-browser-row-$agentClaude')));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    final open = h.bridge.last('browser.view.open');
+    await h.ev(t, 'browser.state', h.state('idle'), crid: h.bridge.crid(open));
+    await h.ev(t, 'browser.frame', {
+      'v': 1,
+      'roomId': talkGroup,
+      'agentId': agentClaude,
+      'frameId': 1,
+      'w': 320,
+      'h': 200,
+      'jpeg': base64.encode(jpeg()),
+      'masked': false,
+    });
+    // View only until asked: a tap on the picture sends nothing.
+    final picture = find.byKey(const ValueKey('talk-browser-frame'));
+    await t.tap(picture);
+    await flush(t);
+    expect(h.bridge.ofType('browser.control.input'), isEmpty);
+    expect(find.text('보기만'), findsOneWidget);
+
+    await t.tap(find.byKey(const ValueKey('talk-browser-control-start')));
+    await flush(t);
+    final start = h.bridge.last('browser.control.start');
+    await h.ev(t, 'browser.control', {
+      'v': 1,
+      'roomId': talkGroup,
+      'agentId': agentClaude,
+      'active': true,
+    }, crid: h.bridge.crid(start));
+    expect(find.byKey(const ValueKey('talk-browser-controlling')), findsOneWidget);
+
+    // A tap at the picture's centre is (0.5, 0.5) of the page's view.
+    await t.tap(picture);
+    await flush(t);
+    final tap = h.bridge.payload(h.bridge.last('browser.control.input'));
+    expect(tap['kind'], 'tap');
+    expect((tap['x']! as num).toDouble(), closeTo(0.5, 0.01));
+    expect((tap['y']! as num).toDouble(), closeTo(0.5, 0.01));
+
+    // Dragging up scrolls the page down (the sheet stays).
+    await t.drag(picture, const Offset(0, -60));
+    await t.pump(const Duration(milliseconds: 200));
+    final scroll = h.bridge.ofType('browser.control.input').map(h.bridge.payload).last;
+    expect(scroll['kind'], 'scroll');
+    expect((scroll['dy']! as num).toDouble(), greaterThan(0));
+    expect(find.byKey(const ValueKey('talk-browser-sheet')), findsOneWidget);
+
+    // Text (Korean) and keys.
+    await t.enterText(find.byKey(const ValueKey('talk-browser-text')), '안녕하세요');
+    await t.tap(find.byKey(const ValueKey('talk-browser-text-send')));
+    await flush(t);
+    expect(h.bridge.payload(h.bridge.last('browser.control.input')), {
+      'roomId': talkGroup,
+      'agentId': agentClaude,
+      'kind': 'text',
+      'text': '안녕하세요',
+    });
+    // Refused while an agent's call runs: the note shows and the text comes back to the field.
+    await h.ev(t, 'error', {
+      'code': 'browser.agent_busy',
+      'message': 'x',
+    }, crid: h.bridge.crid(h.bridge.last('browser.control.input')));
+    expect(find.byKey(const ValueKey('talk-browser-control-note')), findsOneWidget);
+    expect(
+      t.widget<TextField>(find.byKey(const ValueKey('talk-browser-text'))).controller!.text,
+      '안녕하세요',
+    );
+    await t.tap(find.byKey(const ValueKey('talk-browser-key-Enter')));
+    await flush(t);
+    expect(h.bridge.payload(h.bridge.last('browser.control.input'))['key'], 'Enter');
+
+    await t.tap(find.byKey(const ValueKey('talk-browser-control-end')));
+    await flush(t);
+    expect(h.bridge.ofType('browser.control.end').length, 1);
+    expect(find.text('보기만'), findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-browser-control-start')), findsOneWidget);
   });
 }

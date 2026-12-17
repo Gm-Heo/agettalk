@@ -1335,6 +1335,7 @@ const Set<String> talkOnlyTypes = {
   MessageTypes.talkExchange,
   MessageTypes.browserState,
   MessageTypes.browserFrame,
+  MessageTypes.browserControl,
   MessageTypes.browserCredentialRequest,
   MessageTypes.browserCredentialUpdate,
   MessageTypes.browserCredentialApprovals,
@@ -1444,14 +1445,18 @@ abstract final class TalkCommands {
   }
 
   /// 같은 폴더 순서 대기를 풀고 그 에이전트에게 지금 보낸다(§12.2 `participant.next`).
-  static Envelope next(String roomId, String agentId, {String? project}) {
+  /// [groupMessageId] 가 있으면 그 메시지 하나만 지금 그 에이전트에게 쓴다(작업 중이어도, "바로
+  /// 전달"). Bridge 가 `ai.sendnow.v1` 을 알릴 때만 넣는다(옛 Bridge 는 그 필드를 거절한다).
+  static Envelope next(String roomId, String agentId, {String? project, String? groupMessageId}) {
     _id('roomId', roomId);
     _id('agentId', agentId);
     _proj(project);
+    if (groupMessageId != null) _id('groupMessageId', groupMessageId);
     return _cmd(MessageTypes.participantNext, {
       'roomId': roomId,
       'agentId': agentId,
       'project': ?project,
+      'groupMessageId': ?groupMessageId,
     });
   }
 

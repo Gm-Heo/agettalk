@@ -523,6 +523,8 @@ impl Live {
             // Only when the group is wired: the backend gives its store (PROTOCOL §12.1).
             if ai.group_wired() {
                 caps.push(group::GROUP_CAPABILITY);
+                // "바로 전달": `participant.next{groupMessageId}` (2026-12-17).
+                caps.push(group::SEND_NOW_CAPABILITY);
                 // `participant.activity` to a device that asks (`activity.watch`).
                 caps.push(group::ACTIVITY_CAPABILITY);
                 // `ai.orch.v1` / `ai.sched.v1` only while the orchestrator / scheduler exists and

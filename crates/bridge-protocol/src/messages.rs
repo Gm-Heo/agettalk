@@ -187,6 +187,51 @@ pub struct BrowserViewAck {
     pub frame_id: u64,
 }
 
+/// The owner's remote control of a viewed agent browser (PROTOCOL §13.10, capability
+/// `browser.control.v1`): `start`/`end` take `{roomId, agentId}` ([`BrowserViewRef`]), `input`
+/// a [`BrowserControlInput`]. Decoded like [`BROWSER_VIEW_COMMAND_TYPES`].
+pub const BROWSER_CONTROL_COMMAND_TYPES: [&str; 3] = [
+    "browser.control.start",
+    "browser.control.end",
+    "browser.control.input",
+];
+
+/// Text of one `browser.control.input{kind:"text"}` at most (characters).
+pub const MAX_CONTROL_TEXT_CHARS: usize = 1000;
+
+/// `browser.control.input {roomId, agentId, kind, x?, y?, dx?, dy?, text?, key?}`: `tap{x,y}`,
+/// `scroll{x,y,dx,dy}` (fractions of the shown frame; `dx`/`dy` positive scroll down/right),
+/// `text{text}`, `key{key: Enter|Backspace|Tab}`. `text` may be a password: never logged.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BrowserControlInput {
+    pub room_id: String,
+    pub agent_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub dx: Option<f64>,
+    #[serde(default)]
+    pub dy: Option<f64>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+impl std::fmt::Debug for BrowserControlInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserControlInput")
+            .field("room_id", &self.room_id)
+            .field("agent_id", &self.agent_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 /// `confirm.answer {roomId, cardId, answer}`: the owner picked `answer` (one of the card's
 /// options). The Bridge answers with an `agent.confirm` approve-v1 challenge for that answer;
 /// the card is answered only once that challenge is signed.
@@ -226,7 +271,9 @@ pub struct TaskResumeHeld {
 }
 
 /// An AI talk group command whose payload is decoded by the daemon (see
-/// [`GROUP_COMMAND_TYPES`], [`TASK_COMMAND_TYPES`]). No secret is ever in it.
+/// [`GROUP_COMMAND_TYPES`], [`TASK_COMMAND_TYPES`]). No stored secret is ever in it; the text of a
+/// `browser.control.input` may be something the owner types into a page (a password): never log
+/// a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupFrame {
     pub kind: String,

@@ -4,6 +4,8 @@
 ///   시트가 열린다(`browser.view.v1` 일 때만 보인다).
 /// - [showTalkBrowserViewSheet]: 실시간 보기(보기만). 열 때 `browser.view.open`, 닫기·앱이 뒤로 감·잠금·
 ///   연결 끊김에 닫는다. 프레임은 메모리에만, 그린 뒤 ack 한다. 누른 자리 고리·입력한 글을 잠깐 겹쳐 보인다.
+///   `browser.control.v1` 이면 "조작하기" 버튼: 누르면 화면을 눌러 클릭, 끌어 스크롤, 글 칸·엔터·지우기·탭,
+///   "끝내기". 시트를 닫으면(앱이 뒤로 감·잠금·연결 끊김 포함) 조작도 끝난다.
 /// - [TalkBrowserCredCard]: 저장된 로그인 사용 요청 카드(사이트 이름, 주소 Unicode·punycode, 에이전트,
 ///   기억 기간 이번 실행만·1일·7일·30일). 승인하면 그 기간의 `browser.credential` 서명 시트가 열린다.
 /// - [showTalkBrowserApprovalsSheet]: 기억한 승인 목록과 지우기.
@@ -38,6 +40,15 @@ String talkBrowserModeLabel(TalkBrowserMode m) => switch (m) {
   TalkBrowserMode.human => '브라우저 직접 조작 중',
   TalkBrowserMode.idle => '브라우저 열림',
   TalkBrowserMode.off => '브라우저 닫힘',
+};
+
+/// Bridge 가 직접 조작을 끝낸 까닭(`browser.control.reason`)을 사람 말로.
+String talkBrowserControlEndLabel(String reason) => switch (reason) {
+  'idle' => '한동안 입력이 없어 조작을 끝냈습니다',
+  'off' => '기능이 꺼져 조작을 끝냈습니다',
+  'closed' => '브라우저가 닫혀 조작을 끝냈습니다',
+  'view' => '화면이 닫혀 조작을 끝냈습니다',
+  _ => '조작이 끝났습니다',
 };
 
 /// 기억 기간을 사람 말로.
@@ -203,6 +214,15 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
   String? _openError;
   Timer? _overlay;
 
+  /// 직접 조작의 글 칸(비밀번호일 수 있다: 닫을 때 비운다, 추천·자동 고침 없음).
+  final TextEditingController _text = TextEditingController();
+  final FocusNode _textFocus = FocusNode();
+
+  /// 끌기를 모아 [_scrollEvery] 마다 한 번 보낸다(화면 비율).
+  double _scrollX = 0.5, _scrollY = 0.5, _scrollDx = 0, _scrollDy = 0;
+  Timer? _scrollTimer;
+  static const Duration _scrollEvery = Duration(milliseconds: 120);
+
   AiTalkController get talk => widget.talk;
 
   @override
@@ -259,7 +279,39 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
       _close();
       return;
     }
+    // 조작이 끝났다(Bridge 가 끝냄 포함): 키보드를 내리고 쓰던 글을 버린다.
+    if (!_controlling) {
+      _dropTyping();
+    } else {
+      // 거절된 글은 입력 칸에 돌려놓는다(그 사이 새로 쓴 글이 있으면 앞에 붙인다).
+      final back = talk.takeUnsentBrowserText();
+      if (back != null) {
+        final now = _text.text;
+        final t = now.isEmpty ? back : '$back$now';
+        _text.value = TextEditingValue(
+          text: t.length > BrowserLimits.maxControlTextChars ? back : t,
+          selection: TextSelection.collapsed(
+            offset: (t.length > BrowserLimits.maxControlTextChars ? back : t).length,
+          ),
+        );
+      }
+    }
     setState(() {});
+  }
+
+  /// 이 시트의 보기에서 지금 조작 중이다.
+  bool get _controlling {
+    final v = talk.browserView;
+    return v != null && identical(v, _mine) && v.controlling;
+  }
+
+  void _dropTyping() {
+    if (_textFocus.hasFocus) _textFocus.unfocus();
+    if (_text.text.isNotEmpty) _text.clear();
+    _scrollTimer?.cancel();
+    _scrollTimer = null;
+    _scrollDx = 0;
+    _scrollDy = 0;
   }
 
   void _close() {
@@ -269,13 +321,17 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
     closeSheetRoute(context, _route, false);
   }
 
-  /// 이 시트가 연 보기를 닫는다. 그리는 중·트리가 잠긴 때 알리지 않도록 지금 작업 뒤에 한다.
+  /// 이 시트가 연 보기를 닫는다(조작 중이면 먼저 끝낸다). 그리는 중·트리가 잠긴 때 알리지 않도록 지금 작업
+  /// 뒤에 한다.
   void _closeView() {
     final mine = _mine;
     _mine = null;
     if (mine == null) return;
     scheduleMicrotask(() {
-      if (identical(talk.browserView, mine)) talk.closeBrowserView();
+      if (!identical(talk.browserView, mine)) return;
+      talk
+        ..endBrowserControl()
+        ..closeBrowserView();
     });
   }
 
@@ -285,6 +341,11 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
     widget.changes.removeListener(_onChanged);
     _lock?.removeListener(_onLock);
     _overlay?.cancel();
+    _scrollTimer?.cancel();
+    _text
+      ..clear()
+      ..dispose();
+    _textFocus.dispose();
     _dropImage();
     _closeView();
     PrivacyChannel.releaseSecure();
@@ -380,11 +441,22 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
       });
     }
     final h = MediaQuery.sizeOf(context).height;
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    final controlling = mine != null && identical(mine, _mine) && mine.controlling;
+    final canControl =
+        talk.browserControlVisible &&
+        mine != null &&
+        identical(mine, _mine) &&
+        mine.opened &&
+        error == null &&
+        !(mine.stale) &&
+        mode != TalkBrowserMode.off &&
+        frame != null;
     return ConstrainedBox(
       key: const ValueKey('talk-browser-sheet'),
-      constraints: BoxConstraints(maxHeight: h * 0.85),
+      constraints: BoxConstraints(maxHeight: math.max(240, h * 0.85 - keyboard)),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(Space.x4, 0, Space.x4, Space.x4),
+        padding: EdgeInsets.fromLTRB(Space.x4, 0, Space.x4, Space.x4 + keyboard),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -407,9 +479,15 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
                     padding: EdgeInsets.only(left: Space.x2),
                     child: Tag('일부 가림', key: ValueKey('talk-browser-masked'), tone: Tone.warn),
                   ),
-                const Padding(
-                  padding: EdgeInsets.only(left: Space.x2),
-                  child: Tag('보기만'),
+                Padding(
+                  padding: const EdgeInsets.only(left: Space.x2),
+                  child: controlling
+                      ? const Tag(
+                          '조작 중',
+                          key: ValueKey('talk-browser-controlling'),
+                          tone: Tone.accent,
+                        )
+                      : const Tag('보기만'),
                 ),
               ],
             ),
@@ -437,12 +515,190 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
                 action,
                 error,
                 mine?.stale ?? false,
+                controlling,
               ),
             ),
+            if (talk.browserControlVisible && mine != null && identical(mine, _mine))
+              _controlBar(context, p, theme, mine, canControl: canControl),
           ],
         ),
       ),
     );
+  }
+
+  /// "조작하기" 버튼, 또는 조작 중의 글 칸·키·끝내기.
+  Widget _controlBar(
+    BuildContext context,
+    AppPalette p,
+    ThemeData theme,
+    TalkBrowserView v, {
+    required bool canControl,
+  }) {
+    final note = v.controlError != null
+        ? talkErrorLabel(v.controlError!)
+        : v.controlEnded != null && !v.controlling
+        ? talkBrowserControlEndLabel(v.controlEnded!)
+        : null;
+    final noteText = note == null
+        ? null
+        : Padding(
+            padding: const EdgeInsets.only(top: Space.x2),
+            child: Text(
+              note,
+              key: const ValueKey('talk-browser-control-note'),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: v.controlError != null ? p.danger : p.textMuted,
+              ),
+            ),
+          );
+    if (!v.controlling) {
+      return Padding(
+        padding: const EdgeInsets.only(top: Space.x3),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            OutlinedButton.icon(
+              key: const ValueKey('talk-browser-control-start'),
+              onPressed: canControl && !v.controlStarting ? _startControl : null,
+              icon: v.controlStarting
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.touch_app_outlined, size: 18),
+              label: Text(v.controlStarting ? '여는 중…' : '조작하기'),
+            ),
+            ?noteText,
+          ],
+        ),
+      );
+    }
+    Widget key(BrowserControlKey k, IconData icon, String label) => ActionChip(
+      key: ValueKey('talk-browser-key-${k.wire}'),
+      avatar: Icon(icon, size: 16),
+      label: Text(label),
+      visualDensity: VisualDensity.compact,
+      onPressed: () => talk.browserPressKey(k),
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: Space.x3),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const ValueKey('talk-browser-text'),
+                  controller: _text,
+                  focusNode: _textFocus,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  smartDashesType: SmartDashesType.disabled,
+                  smartQuotesType: SmartQuotesType.disabled,
+                  textInputAction: TextInputAction.send,
+                  maxLength: BrowserLimits.maxControlTextChars,
+                  decoration: const InputDecoration(
+                    hintText: '누른 칸에 넣을 글',
+                    isDense: true,
+                    counterText: '',
+                  ),
+                  onSubmitted: (_) => _sendText(keepFocus: true),
+                ),
+              ),
+              const SizedBox(width: Space.x2),
+              IconButton.filledTonal(
+                key: const ValueKey('talk-browser-text-send'),
+                tooltip: '보내기',
+                icon: const Icon(Icons.arrow_upward, size: 20),
+                onPressed: _sendText,
+              ),
+            ],
+          ),
+          const SizedBox(height: Space.x2),
+          Row(
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: Space.x2,
+                  runSpacing: Space.x1,
+                  children: [
+                    key(BrowserControlKey.enter, Icons.keyboard_return, '엔터'),
+                    key(BrowserControlKey.backspace, Icons.backspace_outlined, '지우기'),
+                    key(BrowserControlKey.tab, Icons.keyboard_tab, '탭'),
+                  ],
+                ),
+              ),
+              FilledButton.tonal(
+                key: const ValueKey('talk-browser-control-end'),
+                onPressed: _endControl,
+                child: const Text('끝내기'),
+              ),
+            ],
+          ),
+          ?noteText,
+        ],
+      ),
+    );
+  }
+
+  void _startControl() {
+    try {
+      talk.startBrowserControl();
+    } on Object {
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(const SnackBar(content: Text('지금은 조작할 수 없습니다')));
+    }
+  }
+
+  void _endControl() {
+    _dropTyping();
+    talk.endBrowserControl();
+  }
+
+  void _sendText({bool keepFocus = false}) {
+    final t = _text.text;
+    if (t.isEmpty) return;
+    try {
+      talk.browserTypeText(t);
+    } on ArgumentError {
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(const SnackBar(content: Text('줄바꿈 없이 1000자까지 보낼 수 있습니다')));
+      return;
+    }
+    _text.clear();
+    if (keepFocus) _textFocus.requestFocus();
+  }
+
+  /// [pos] 를 그림 크기 [size] 의 비율(0..1)로.
+  static (double, double) _frac(Offset pos, Size size) =>
+      ((pos.dx / size.width).clamp(0.0, 1.0), (pos.dy / size.height).clamp(0.0, 1.0));
+
+  void _dragStart(Offset pos, Size size) {
+    _flushScroll();
+    final (x, y) = _frac(pos, size);
+    _scrollX = x;
+    _scrollY = y;
+  }
+
+  /// 손가락이 움직인 만큼 반대로 스크롤(내용이 손가락을 따라온다).
+  void _dragUpdate(Offset delta, Size size) {
+    _scrollDx -= delta.dx / size.width;
+    _scrollDy -= delta.dy / size.height;
+    _scrollTimer ??= Timer(_scrollEvery, _flushScroll);
+  }
+
+  void _flushScroll() {
+    _scrollTimer?.cancel();
+    _scrollTimer = null;
+    final dx = _scrollDx.clamp(-5.0, 5.0), dy = _scrollDy.clamp(-5.0, 5.0);
+    _scrollDx = 0;
+    _scrollDy = 0;
+    if (!mounted || (dx.abs() < 0.002 && dy.abs() < 0.002)) return;
+    talk.browserScroll(_scrollX, _scrollY, dx, dy);
   }
 
   Widget _frameArea(
@@ -454,6 +710,7 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
     TalkBrowserAction? action,
     String? error,
     bool stale,
+    bool controlling,
   ) {
     Widget placeholder(String text, {bool spin = false, Key? key}) => Container(
       key: key,
@@ -506,42 +763,65 @@ class _TalkBrowserViewSheetState extends State<TalkBrowserViewSheet> with Widget
         final maxH = box.maxHeight.isFinite ? box.maxHeight : maxW / ratio;
         final w = math.min(maxW, maxH * ratio);
         final dpr = MediaQuery.devicePixelRatioOf(context);
-        return Center(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(Radii.control),
-            child: SizedBox(
-              width: w,
-              height: w / ratio,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  Image(
-                    key: const ValueKey('talk-browser-frame'),
-                    image: _imageFor(
-                      context,
-                      frame,
-                      math.max(1, math.min(frame.width, (w * dpr).round())),
-                    ),
-                    gaplessPlayback: true,
-                    fit: BoxFit.fill,
-                    filterQuality: FilterQuality.medium,
-                    excludeFromSemantics: true,
-                    errorBuilder: (context, _, _) => ColoredBox(color: p.surfaceAlt),
-                  ),
-                  if (action != null)
-                    _ActionOverlay(
-                      key: const ValueKey('talk-browser-action'),
-                      action: action,
-                      frameW: frame.width,
-                      frameH: frame.height,
-                    ),
-                  if (mode == TalkBrowserMode.loading)
-                    const Align(
-                      alignment: Alignment.topCenter,
-                      child: LinearProgressIndicator(minHeight: 2),
-                    ),
-                ],
+        final size = Size(w, w / ratio);
+        Widget picture = Stack(
+          fit: StackFit.expand,
+          children: [
+            Image(
+              key: const ValueKey('talk-browser-frame'),
+              image: _imageFor(
+                context,
+                frame,
+                math.max(1, math.min(frame.width, (w * dpr).round())),
               ),
+              gaplessPlayback: true,
+              fit: BoxFit.fill,
+              filterQuality: FilterQuality.medium,
+              excludeFromSemantics: true,
+              errorBuilder: (context, _, _) => ColoredBox(color: p.surfaceAlt),
+            ),
+            if (action != null)
+              _ActionOverlay(
+                key: const ValueKey('talk-browser-action'),
+                action: action,
+                frameW: frame.width,
+                frameH: frame.height,
+              ),
+            if (mode == TalkBrowserMode.loading)
+              const Align(
+                alignment: Alignment.topCenter,
+                child: LinearProgressIndicator(minHeight: 2),
+              ),
+          ],
+        );
+        if (controlling) {
+          // 누르기 = 클릭, 끌기 = 스크롤. 시트를 끌어 닫는 몸짓보다 먼저 받는다.
+          picture = GestureDetector(
+            key: const ValueKey('talk-browser-touch'),
+            behavior: HitTestBehavior.opaque,
+            onTapUp: (d) {
+              final (x, y) = _frac(d.localPosition, size);
+              talk.browserTap(x, y);
+            },
+            onVerticalDragStart: (d) => _dragStart(d.localPosition, size),
+            onVerticalDragUpdate: (d) => _dragUpdate(d.delta, size),
+            onVerticalDragEnd: (_) => _flushScroll(),
+            onHorizontalDragStart: (d) => _dragStart(d.localPosition, size),
+            onHorizontalDragUpdate: (d) => _dragUpdate(d.delta, size),
+            onHorizontalDragEnd: (_) => _flushScroll(),
+            child: picture,
+          );
+        }
+        return Center(
+          child: DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(Radii.control),
+              border: controlling ? Border.all(color: p.accent, width: 2) : null,
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(Radii.control),
+              child: SizedBox(width: size.width, height: size.height, child: picture),
             ),
           ),
         );

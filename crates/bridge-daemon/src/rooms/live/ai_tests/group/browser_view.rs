@@ -234,3 +234,79 @@ async fn the_live_view_reaches_only_who_asked_and_may_view() {
     assert_eq!(r.kind, "browser.state");
     assert!(!hub.streaming_for_test(&lane, "ses-1"));
 }
+
+/// Remote control's commands (PROTOCOL §13.10, `browser.control.v1`): announced with the view,
+/// the view's rights, only on the device's open view, closed input payloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_control_commands_follow_the_view() {
+    let g = group_rig().await;
+    let (_ga, mut rx) = g.r.live.register(A);
+    let gid = group(&g).await;
+    let (lane, _t) = start(&g, &mut rx, &gid, &g.a1).await;
+    let root = crate::rooms::tests::scratch_dir();
+    let m = BrowserManager::new(
+        Arc::new(NoEngine),
+        root.data().join("browser"),
+        Limits::default(),
+    );
+    let mut toggles = OwnerToggles::new();
+    toggles.set(Feature::McpServer, true);
+    assert!(
+        g.r.live
+            .enable_orchestration(crate::rooms::live::ai_rooms::OrchStartup {
+                toggles,
+                browser_for_test: Some(m.clone()),
+                ..Default::default()
+            })
+            .await
+    );
+    assert!(!g.r.live.capabilities().contains(&"browser.control.v1"));
+    g.r.live.orch_wire().unwrap().force_live_view_for_test(true);
+    assert!(g.r.live.capabilities().contains(&"browser.control.v1"));
+    let hub = m.live_hub().clone();
+    hub.context_opened(&lane, "ses-1", Some(gid.as_str()), &g.a1);
+    let reference = json!({"roomId": gid, "agentId": g.a1});
+
+    // No view open on this device: refused.
+    let r = gcmd(&g.r, &owner(A), "browser.control.start", reference.clone(), "c-s0").await;
+    assert_eq!(code(&r), "browser.not_viewing");
+    // Without `view` of the room: refused like the view.
+    let r = gcmd(&g.r, &owner(B), "browser.control.start", reference.clone(), "c-sb").await;
+    assert_eq!(code(&r), "perm.denied");
+    let r = gcmd(&g.r, &owner(A), "browser.view.open", reference.clone(), "c-open").await;
+    assert_eq!(r.kind, "browser.state");
+    // The hub has the context, the manager has no page for it: nothing to control.
+    let r = gcmd(&g.r, &owner(A), "browser.control.start", reference.clone(), "c-s1").await;
+    assert_eq!(code(&r), "browser.no_page");
+    assert!(!hub.controlled(&lane, "ses-1"));
+
+    // Inputs: closed, well-formed payloads only; none while not controlling.
+    for bad in [
+        json!({"roomId": gid, "agentId": g.a1, "kind": "tap", "x": 1.5, "y": 0.5}),
+        json!({"roomId": gid, "agentId": g.a1, "kind": "tap", "x": 0.5}),
+        json!({"roomId": gid, "agentId": g.a1, "kind": "tap", "x": 0.5, "y": 0.5, "text": "a"}),
+        json!({"roomId": gid, "agentId": g.a1, "kind": "text", "text": ""}),
+        json!({"roomId": gid, "agentId": g.a1, "kind": "text", "text": "a\nb"}),
+        json!({"roomId": gid, "agentId": g.a1, "kind": "key", "key": "KeyV"}),
+        json!({"roomId": gid, "agentId": g.a1, "kind": "scroll", "x": 0.5, "y": 0.5, "dy": 9}),
+        json!({"roomId": gid, "agentId": g.a1, "kind": "drag", "x": 0.5, "y": 0.5}),
+        json!({"roomId": gid, "agentId": g.a1, "kind": "tap", "x": 0.5, "y": 0.5, "lane": "x"}),
+    ] {
+        let r = gcmd(&g.r, &owner(A), "browser.control.input", bad.clone(), "c-bad").await;
+        assert_eq!(code(&r), "proto.invalid", "{bad}");
+    }
+    let r = gcmd(
+        &g.r,
+        &owner(A),
+        "browser.control.input",
+        json!({"roomId": gid, "agentId": g.a1, "kind": "text", "text": "안녕하세요"}),
+        "c-in",
+    )
+    .await;
+    assert_eq!(code(&r), "browser.not_controlling");
+    // `end` without control: answered all the same.
+    let r = gcmd(&g.r, &owner(A), "browser.control.end", reference.clone(), "c-end").await;
+    assert_eq!(r.kind, "browser.control");
+    assert_eq!(r.payload["active"], false);
+    assert_eq!(r.sequence, None, "never stored");
+}

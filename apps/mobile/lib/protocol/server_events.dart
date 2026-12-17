@@ -83,6 +83,12 @@ class HelloPayload {
 
   bool get supportsAiActivity => supportsAiGroup && capabilities.contains(capAiActivity);
 
+  /// 기다리는 메시지 하나를 지금 전달(`participant.next{groupMessageId}`, PROTOCOL.md §12.2,
+  /// `ai.group.v1` 필요). 알리지 않는 Bridge 에는 그 필드를 보내지 않는다(버튼을 보이지 않는다).
+  static const String capAiSendNow = 'ai.sendnow.v1';
+
+  bool get supportsAiSendNow => supportsAiGroup && capabilities.contains(capAiSendNow);
+
   /// 에이전트 브라우저 실시간 보기(PROTOCOL.md §13.10, `ai.activity.v1` 필요). 기능이 켜져 있을 때만 알린다.
   /// 이것을 알리지 않는 Bridge 에는 `browser.view.*`·`activity.watch{browser}` 를 보내지 않는다.
   static const String capBrowserView = 'browser.view.v1';
@@ -91,6 +97,13 @@ class HelloPayload {
   static const String capBrowserCredential = 'browser.credential.v1';
 
   bool get supportsBrowserView => supportsAiActivity && capabilities.contains(capBrowserView);
+
+  /// 보고 있는 에이전트 브라우저를 휴대폰에서 직접 조작(PROTOCOL.md §13.10, `browser.view.v1` 필요). 알리지
+  /// 않는 Bridge 에는 `browser.control.*` 를 보내지 않는다("조작하기" 버튼을 보이지 않는다).
+  static const String capBrowserControl = 'browser.control.v1';
+
+  bool get supportsBrowserControl =>
+      supportsBrowserView && capabilities.contains(capBrowserControl);
   bool get supportsBrowserCredential =>
       supportsAiGroup && capabilities.contains(capBrowserCredential);
 

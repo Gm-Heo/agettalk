@@ -1901,6 +1901,7 @@ pub fn audit_event(e: &Label<AuditEvent>) -> &'static str {
             "attachPlaced" => "휴대폰 첨부를 방 폴더에 저장",
             "browserCredentialFill" => "에이전트 브라우저에 저장된 로그인 입력",
             "browserCredentialApproval" => "저장된 로그인 사용 승인·취소",
+            "browserRemoteControl" => "휴대폰에서 에이전트 브라우저 직접 조작 시작·끝",
             _ => "알 수 없는 사건",
         },
     }

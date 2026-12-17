@@ -618,9 +618,12 @@ fn handle_text(state: &BridgeState, principal: &DevicePrincipal, bytes: &[u8]) -
     // remembered for duplicates: their offset makes a repeat harmless (acknowledged, never
     // written twice), and they would fill the window every other command needs.
     // The live view's acks (a few a second, `browser.view.ack`) likewise: a repeat only acks a
-    // frame again.
+    // frame again. The remote control's inputs (`browser.control.input`, up to 20 a second) too:
+    // a phone never sends one again.
     let part = matches!(&cmd.command, ClientCommand::Group(f)
-        if f.kind == "attach.part" || f.kind == "browser.view.ack");
+        if f.kind == "attach.part"
+            || f.kind == "browser.view.ack"
+            || f.kind == "browser.control.input");
     let seen = if part {
         DedupeOutcome::Fresh
     } else {

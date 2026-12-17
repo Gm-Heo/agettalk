@@ -45,6 +45,8 @@ struct FakeTerminal {
     written: Mutex<Vec<Vec<u8>>>,
     kills: AtomicUsize,
     events: Mutex<Option<mpsc::Sender<PtyEvent>>>,
+    /// Every write from now on fails (its delivery is `delivery_unknown`).
+    fail_writes: std::sync::atomic::AtomicBool,
 }
 
 impl FakeTerminal {
@@ -72,6 +74,9 @@ impl FakeTerminal {
 
 impl Terminal for FakeTerminal {
     fn write_input(&self, bytes: &[u8]) -> Result<(), PtyError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(PtyError::Io(std::io::Error::other("test")));
+        }
         self.written.lock().unwrap().push(bytes.to_vec());
         Ok(())
     }
@@ -120,6 +125,7 @@ impl Prepared for FakePrepared {
             written: Mutex::new(Vec::new()),
             kills: AtomicUsize::new(0),
             events: Mutex::new(Some(tx)),
+            fail_writes: Default::default(),
         });
         self.0.terminals.lock().unwrap().push(terminal.clone());
         Ok(Launched { terminal, events })

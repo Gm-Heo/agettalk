@@ -685,6 +685,79 @@ void main() {
     expect(h.talk.lastError, isNull);
   });
 
+  group('deliver now (ai.sendnow.v1)', () {
+    Future<H> rig({bool sendNow = true}) async {
+      final h = H();
+      if (sendNow) h.connector.extraCaps = const ['ai.sendnow.v1'];
+      addTearDown(h.repo.dispose);
+      await h.connect();
+      await h.agents();
+      return h;
+    }
+
+    TalkMessage mineMsg(H h, String id) => h.talk.items.whereType<TalkMessage>().firstWhere(
+      (m) => m.sender == TalkSender.user && m.messageId == id,
+    );
+
+    Future<void> waitingSecond(H h) async {
+      // Claude is busy with gm-1; gm-2 to Claude waits for Claude's own turn. The Bridge shows
+      // Claude as it is then (send_now.rs asserts it): `running`, no `waiting_for`.
+      await h.ev('message.user', groupUser(deviceId: fbDeviceId), seq: 1);
+      await h.ev('message.delivery', groupDelivery(), seq: 2);
+      await h.ev(
+        'message.user',
+        groupUser(deviceId: fbDeviceId, messageId: 'gm-2', clientRequestId: 'crid-2', text: '@claude more'),
+        seq: 3,
+      );
+      await h.ev(
+        'participant.state',
+        participant(state: 'running'),
+      );
+    }
+
+    test('only a waiting, undelivered message of mine; sends its groupMessageId', () async {
+      final h = await rig();
+      expect(h.talk.supportsSendNow, isTrue);
+      await waitingSecond(h);
+      expect(h.talk.deliverNowAgents(mineMsg(h, 'gm-1')), isEmpty, reason: 'already delivered');
+      final m = mineMsg(h, 'gm-2');
+      expect(h.talk.deliverNowAgents(m), [agentClaude]);
+      h.talk.deliverNow(m, agentClaude);
+      final req = h.bridge.last('participant.next');
+      expect(h.bridge.payload(req), {'roomId': talkGroup, 'agentId': agentClaude, 'groupMessageId': 'gm-2'});
+      // A refusal (a prompt is shown) is shown; the message still waits.
+      await h.ev('error', {'code': 'ai.interaction_pending', 'message': 'x'}, crid: h.bridge.crid(req));
+      expect(h.talk.lastError, 'ai.interaction_pending');
+      expect(h.talk.deliverNowAgents(m), [agentClaude]);
+      // Written: no more button.
+      await h.ev('message.delivery', groupDelivery(groupMessageId: 'gm-2'), seq: 4);
+      expect(h.talk.deliverNowAgents(m), isEmpty);
+    });
+
+    test('an older Bridge: no button, and nothing is sent', () async {
+      final h = await rig(sendNow: false);
+      expect(h.talk.supportsSendNow, isFalse);
+      await waitingSecond(h);
+      final m = mineMsg(h, 'gm-2');
+      expect(h.talk.deliverNowAgents(m), isEmpty);
+      expect(() => h.talk.deliverNow(m, agentClaude), throwsStateError);
+      expect(h.bridge.ofType('participant.next'), isEmpty);
+    });
+
+    test("another device's message and a message whose agent does not wait get no button", () async {
+      final h = await rig();
+      await h.ev('message.user', groupUser(), seq: 1);
+      await h.ev('participant.state', participant(reason: 'waiting_for', waitingFor: agentCodex));
+      expect(h.talk.deliverNowAgents(mineMsg(h, 'gm-1')), isEmpty, reason: 'not mine');
+      await h.ev(
+        'message.user',
+        groupUser(deviceId: fbDeviceId, messageId: 'gm-2', clientRequestId: 'crid-2', targets: const [agentCodex], tokens: const ['@codex']),
+        seq: 2,
+      );
+      expect(h.talk.deliverNowAgents(mineMsg(h, 'gm-2')), isEmpty, reason: 'codex does not wait');
+    });
+  });
+
   test('new group error codes reach the talk controller', () async {
     final h = H();
     addTearDown(h.repo.dispose);

@@ -14,7 +14,7 @@ room, shared by its agents** (§4).
 ## 1. What it is
 
 AI agents in a room get browser tools over the Bridge's local MCP server. The browser is the **system Microsoft
-Edge**, started by the Bridge as a headless child process and driven by the Chrome DevTools Protocol (CDP) over a
+Edge**, started by the Bridge as a headless child process (a second, visible one for the sites marked "창을 띄워 열기", §11) and driven by the Chrome DevTools Protocol (CDP) over a
 pipe (no debugging port, no WebSocket). Each chat room gets one **in-memory browser context**, shared by all its
 agents (owner decision 2026-12-17: one agent signs in, another goes on from the same page; rooms never share
 cookies), nothing written to a profile on disk beyond the throwaway `--user-data-dir`. Site passwords are typed by the
@@ -137,7 +137,7 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
   removed first); **one in-memory context per chat room** (owner decision 2026-12-17, replacing one per
   `(lane room, session)`): every agent of the room uses the same tabs, cookies and logins; rooms never share; a
   lane the rooms map to no chat room keeps its session's own. Calls run one at a time in arrival order whichever
-  agent made them, `driver` None/Agent/Human is the context's (Human unused: `browser.human_driving`). Every call
+  agent made them, `driver` None/Agent/Human is the context's (Human: the owner controls it from the phone, §8 "Remote control"; an agent call then answers `browser.human_driving`). Every call
   needs the caller's own live lane token, looked at before the call, again when its turn in the queue comes, and
   before the result is handed out (and before a fill types): a session that lost its token never acts on the room's
   context, a call queued before included. A room's context closes when **no live lane session of the room whose
@@ -319,7 +319,7 @@ Built behind the `browser_live_view` build gate (on; needs `mcp_browser`). Wire 
   180 KiB. Navigation and loading events feed `browser.state` (origin only, title cleaned and redacted). The
   action overlay: click point, typed text (`••••` when the text was redacted, the target is a password field or a
   filled field, or that could not be checked), named keys only, `fill` without text.
-- **Hooks for later**: `Driver::Human` and the `human` state exist; nothing sets them.
+- **Remote control** (2026-12-17): see the next part; the `human` state is the context under the owner's control.
 - **Residual risks**: text inside iframes, shadow DOM, canvas or images is not scanned (a password field's dots
   are covered because the field is); a secret split across text nodes or transformed by script is not matched;
   the page can change between the two scans and the capture (scroll is checked, other layout changes are not; the
@@ -353,6 +353,50 @@ Built behind the `browser_live_view` build gate (on; needs `mcp_browser`). Wire 
   - Phone: frames are decoded through a held image provider that is evicted from the image cache when replaced,
     on close and on lock; the ack goes after the new frame is decoded and the next frame is drawn; the room's
     disposal and leaving the chat screen send `browser.view.close`; the JPEG's SOF must match `w`/`h`.
+
+### Remote control (2026-12-17, `browser.control.v1`)
+
+Owner decision: whoever may view may control (no permission, switch or confirmation of its own; the view's
+rights, the `browser_live_view` switch and the emergency lock apply). Wire: PROTOCOL §13.10.
+
+- **Phone**: the view opens view only; "조작하기" sends `browser.control.start`. While controlling: tap = click,
+  vertical/horizontal drag = wheel scroll (batched every 120 ms), a text field (iPhone keyboard; the composed
+  text, Korean included, goes as one `insertText`, no suggestions or autocorrect), Enter / 지우기 / 탭 keys,
+  "끝내기". Points are fractions of the shown picture. Closing the sheet (leaving, app in background, lock,
+  disconnect) ends control with the view.
+- **Hub** (`live.rs`): one controlling device per context, only on the context its open view shows; the state
+  is `human` for every viewer. Ends on `end`, the view ending for any reason (close, another `open`, last
+  WebSocket, rights, switch, no ack), the context closing (idle, `browser_close`, revocation, emergency lock),
+  or 3 minutes without input; the device gets `browser.control{active:false, reason}`. Inputs ≤ 20 a second,
+  ≤ 32 waiting, through a channel to the manager's worker. The controller's frames come at 5 fps.
+- **Manager**: the worker runs each input in the context's FIFO queue and refreshes the context's idle time.
+  An input that comes while an agent call that began before control still runs is refused `browser.agent_busy`
+  (at once by the hub; the worker refuses one that slipped past, with the inputs waiting behind it), never run
+  later on a page that changed; the phone shows a note and puts refused text back in its field. Every agent call checks
+  `controlled` once its turn comes, so calls queued before control began are refused `browser.human_driving`;
+  `browser_close` is refused too.
+- **Engine** (`CdpPage::control`): the same input checks as an agent's (certificate and error pages refused);
+  CSS point = fraction × `Page.getLayoutMetrics` visual viewport; text through the wiped `insertText` path;
+  a tap or Enter that opens a tab or popup makes it the current tab (300 ms). Text typed into a password,
+  one-time-code, card or filled field (focus checked in an isolated world; unknown counts as secret) joins the
+  context's value scan (the text and the field's whole value, ≥ 4 characters), so agents never read it back.
+  A known secret field is also marked filled (page and live view) before the text goes in, so screenshots and
+  frames cover its box (also after a "show password" toggle; code and card fields too).
+  No action overlay for owner input. Requests keep the context's rules (after-fill lock, owner list); no
+  clipboard key exists.
+- **Not logged**: inputs are not remembered for duplicates and never logged (`BrowserControlInput`'s `Debug`
+  has no text); the audit `browserRemoteControl room= agent= change=started|ended reason=` has ids only.
+- **Residual**: a secret typed into a plain text field that is not marked as one is not added to the value
+  scan; a password shorter than 4 characters is not either; frames still mask password inputs by type.
+  A field whose focus could not be checked is scanned for but not marked filled. Owner-typed values get **no
+  after-fill egress lock** (owner decision: it would break sign-in across origins and 2FA), so a page script
+  could still send them anywhere the context may go. Text typed directly into the headed window on the PC
+  gets no redaction at all (the Bridge never sees it).
+- **Tests**: `browser::live_tests` (needs the open view, one device, busy, rate, every end reason, audit pairs,
+  5 fps), `browser::tests::control` (fake engine: waits for the running call, refuses queued and new calls and
+  `browser_close`, owner secret masked for agents, input keeps the context, emergency lock ends it),
+  `ai_tests::group::browser_view::remote_control_commands_follow_the_view` (capability, rights, closed payloads),
+  Flutter `ai_talk_browser_test` and `talk_browser_ui_test`. Not run against the real Edge yet.
 
 ## 9. Step 7: phone (Flutter)
 
@@ -404,8 +448,8 @@ item 10).
   answer with an error. Containers without user namespaces fail the same way. This note is from the design, not
   from a run on Linux.
 - **Headless Linux.** Only the headless mode runs (`--headless=new`). The `headed` site flag has no meaning on a
-  host without a display and is not honored there; there is no virtual display. The live view works through
-  screencast and needs no display.
+  host without a display and is not honored there (`CdpEngine::launch_headed` starts a headless browser on
+  Linux, §11); there is no virtual display. The live view works through screencast and needs no display.
 - **Process lifetime.** Linux: own process group, `PR_SET_PDEATHSIG` (follows the spawning thread, §4 item 6),
   killed with the group on drop. macOS: relies on pipe closing and the process-group kill (no parent-death signal).
   A hard kill of the Bridge on macOS may leave the browser until its pipe read fails.
@@ -414,3 +458,58 @@ item 10).
   starts a fresh one at the next call.
 - **Before any gate opens on Unix:** compile and run `launch/unix.rs`, run `tests/browser_live.rs` and
   `edge_live.rs` on a Linux host and a Mac, and record the results in SECURITY_TEST_RESULTS.
+
+## 11. "창을 띄워 열기" (headed sites, 2026-12-17)
+
+Owner request: a saved login with the `headed` flag ("창을 띄워 열기", PC screen and CLI `--headed`) opens in a
+**visible Edge window on the PC**, so the owner sees it and can type a 2-step code himself.
+
+- **Design: a second, visible browser process.** Headless is per process, so the manager runs up to two
+  browsers: the headless one (`profile-<random>`) and a visible one (`profile-headed-<random>`, each start removes
+  only its own kind's old folders). The visible one starts with `--no-startup-window` and no start page (no window
+  of its own; Edge keeps running for the debugging pipe when every window is closed, checked live), without
+  `--headless`, with `--disable-backgrounding-occluded-windows --disable-renderer-backgrounding` (screenshots and
+  the live view keep coming while the window is covered or minimised) and a window large enough for the fixed
+  1280x720 page. Everything else is the same start: system Edge check, pipe, Job Object, sandbox, egress proxy
+  and per-context proxy, auto-attach policing of every target, downloads denied, clipboard permissions denied,
+  dialogs dismissed, the same 1280x720 device metrics (so the masking boxes stay exact). Nothing is added to hide
+  the automation.
+- **When a room moves.** The daemon asks `CredBackend::headed_sites()` (the origin entries of every site with the
+  flag; the product backend in `rooms/.../orch_wire/browser_cred.rs`). A room's context moves to the visible
+  browser when an agent **navigates** (`browser_navigate`) to one of those origins, or calls
+  **`browser_fill_credential`** for such a site on a headless page: then nothing is read or typed, the page is
+  reopened in the window and the call answers `browser.reopened_visible` (audited as a refused fill with that
+  code); the agent focuses the field again and repeats the call. Arriving by a link click alone does not move
+  the room until one of those two calls.
+- **What moves.** The context's cookies (`Storage.getCookies` → `Storage.setCookies`, in memory only; `Debug`
+  shows a count) and the current tab's URL. Its rules (after-fill lock, owner list), value scan (`Redactor`),
+  driver, queue and live-view id are the context's own and stay. The headless page closes only after the
+  visible page exists; a failed visible start leaves the room headless with its page as it was
+  (`browser.unavailable`). `localStorage`/`sessionStorage` and the other open tabs do not move; the navigation
+  result tells the agent so once. The move is one way while the context lives (10 min idle, `browser_close`,
+  and every other close rule are unchanged). Other rooms are not moved.
+- **Lifetimes.** Each browser has its own epoch (a dead or idle-exited visible browser does not invalidate the
+  headless rooms' pages) and exits 1 minute after its own last context. The emergency lock and the Bridge's
+  exit kill both and wipe both folders; a device revocation closes every context in both. Folders a crashed run
+  left (both kinds) are removed once when the manager is made, before any start of the new run. A move keeps
+  the headless page in place until the visible page exists and swaps them with no wait in between, so a move cut
+  by the call's 8 s limit (a slow window start) leaves the room headless with its page and cookies; the start
+  goes on, and the next call moves it.
+- **Owner in the window.** The owner may type, click, open tabs (`Ctrl+T`: a new target of the same context,
+  paused and policed like a popup) and close windows. A call whose tab is gone goes on in another tab of the
+  context or a new one (`CdpPage::ensure_tab`); the context and its cookies live until the manager disposes of
+  it. The phone live view keeps working (screencast of the current tab, same masking). Remote control from the
+  phone (§8) works on a visible window the same way; owner input typed in the window itself does not set the
+  `human` state (an agent call can act at the same time).
+- **Residual.** The owner's own keyboard in the window can paste the PC clipboard into the page (his choice;
+  the agent's clipboard keys and page clipboard permissions are still refused). Edge may offer to save a typed
+  password; it could only go into the throwaway profile, removed when that browser exits. An `edge://` page the
+  owner opens in a context's window is a tab of the context the agents can read. Linux: not honored (no window: the room never moves or reloads, a fill types in place).
+  The product backend's `headed_sites()` is a small addition in `rooms/.../orch_wire/browser_cred.rs`; until it
+  is in, the trait's default (no headed sites) keeps every room headless.
+- **Tests.** `browser::tests::fill::*headed*`/`*visible*` and the emergency-lock test (fake engine: move with
+  cookies and note, value scan and after-fill lock kept, no move back, other rooms untouched, separate profile
+  folders and idle exits, fill reopen, failed start keeps the page, both killed and wiped),
+  `cdp_engine::carry_tests`, `bridge-browser` `launch::tests::headed_args_*`, and the ignored live check
+  `edge_live::system_edge_headed_survives_its_last_window` (real Edge, `about:blank` only, throwaway profile under
+  the target folder: no window at start, alive after its last window closed, the context opens a new one).

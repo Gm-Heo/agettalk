@@ -234,9 +234,7 @@ class TalkParticipant {
       endedAt = null;
     }
     // lane 이 멈췄거나 바뀌었다: 그 lane 의 작업 목록은 끝났다.
-    if (talkLaneStopped(s.state) ||
-        s.state == TalkAgentState.starting ||
-        s.laneId != _s.laneId) {
+    if (talkLaneStopped(s.state) || s.state == TalkAgentState.starting || s.laneId != _s.laneId) {
       clearTools();
     }
     _s = s;
@@ -395,8 +393,7 @@ class TalkMessage extends TalkItem {
     return null;
   }
 
-  AiDelivery get shownState =>
-      linkLost && !state.isTerminal ? AiDelivery.deliveryUnknown : state;
+  AiDelivery get shownState => linkLost && !state.isTerminal ? AiDelivery.deliveryUnknown : state;
 
   // ---- agent
   final String? agentId;
@@ -758,6 +755,21 @@ class TalkBrowserView {
 
   /// [BrowserLimits.viewSilence] 동안 아무것도 오지 않았다: "연결 끊김", 지난 화면은 버렸다.
   bool stale = false;
+
+  /// 이 기기가 직접 조작 중이다(`browser.control{active:true}` 를 받았다). 보기와 함께 끝난다.
+  bool controlling = false;
+
+  /// `browser.control.start` 를 보내고 답을 기다린다.
+  bool controlStarting = false;
+
+  /// 조작 시작·입력의 마지막 오류 코드(표시용).
+  String? controlError;
+
+  /// Bridge 가 조작을 끝낸 까닭(`idle`·`view`·`off`·`closed` 등, 표시용). 다시 시작하면 지운다.
+  String? controlEnded;
+
+  /// Bridge 가 거절한 글(에이전트가 작업 중·너무 빠름): 화면이 입력 칸에 돌려놓고 지운다. 메모리에만.
+  String? unsentText;
 
   @override
   String toString() => 'TalkBrowserView($agentId, ${frame?.frameId})';

@@ -56,7 +56,10 @@ impl SiteStore for Sites {
             username: SecretText::new(Zeroizing::new("user-name".into())),
             password: SecretText::new(Zeroizing::new("pass-word".into())),
             allowed_agents: vec!["someone-else".into()],
-            flags: BrowserSiteFlags::default(),
+            flags: BrowserSiteFlags {
+                headed: true,
+                ..Default::default()
+            },
             tos_checked: true,
             revision: 1,
             created_at_ms: 1_000,
@@ -119,6 +122,7 @@ async fn any_browser_agent_may_use_any_site_and_only_then() {
 
     // The feature off: nothing listed, a fill refused.
     assert!(cred.list(me.clone()).await.unwrap().is_empty());
+    assert!(cred.headed_sites().await.is_empty());
     assert_eq!(
         refused(cred.prepare(me.clone(), SITE.into(), CredField::Password).await),
         Some(CredRefusal::Off)
@@ -127,6 +131,8 @@ async fn any_browser_agent_may_use_any_site_and_only_then() {
     // On: the site of another agent's list is listed and filled for this one.
     toggles.set(Feature::BrowserCredentials, true);
     g.r.live.orch_wire().unwrap().gate().set_toggles(toggles);
+    // The site is marked to open in a window.
+    assert_eq!(cred.headed_sites().await.len(), 1);
     let listed = cred.list(me.clone()).await.unwrap();
     assert_eq!(
         listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),

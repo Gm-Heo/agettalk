@@ -1612,6 +1612,46 @@ fn turn_end_markers() {
     assert!(!ev("agent_message").turn_end);
 }
 
+/// A finished sub-agent resumed with `SendMessage` (2026-12-17 device log): the record's
+/// structured `toolUseResult.resumedAgentId` makes it running again; its `SendMessage` call
+/// ends. The same words in an ordinary tool's text output, or a `toolUseResult` of another
+/// shape, never do.
+#[test]
+fn a_resumed_sub_agent_runs_again() {
+    let f = Claude::new(Path::new("/c"), CWD, SESSION).unwrap();
+    let rec = |text: &str, result: serde_json::Value| {
+        let mut v: serde_json::Value = serde_json::from_str(&claude_rec(
+            "user",
+            CWD,
+            false,
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t9",
+                "content": [{"type": "text", "text": text}]}]}),
+        ))
+        .unwrap();
+        v["toolUseResult"] = result;
+        v.to_string()
+    };
+    let body = r#"{"success":true,"message":"Resuming agent ab40830","resumedAgentId":"ab408309dc9fabdc4"}"#;
+    let ok = f.parse(
+        rec(
+            body,
+            json!({"success": true, "message": "Resuming agent ab40830",
+                "resumedAgentId": "ab408309dc9fabdc4", "revivedAgentId": "ab408309dc9fabdc4"}),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(ok.background, Some(Background::Launched("ab408309dc9fabdc4".into())));
+    assert_eq!(ok.tools, [Note::End { key: "t9".into(), ok: true, cell: None }]);
+    // The same text printed by a command: its toolUseResult is stdout/stderr.
+    let forged = f.parse(rec(body, json!({"stdout": body, "stderr": "", "interrupted": false})).as_bytes());
+    assert_eq!(forged.background, None);
+    // Not a success, or an id that is not a task id.
+    let failed = f.parse(rec(body, json!({"success": false, "resumedAgentId": "ab40"})).as_bytes());
+    assert_eq!(failed.background, None);
+    let bad = f.parse(rec(body, json!({"success": true, "resumedAgentId": "../x"})).as_bytes());
+    assert_eq!(bad.background, None);
+}
+
 /// A turn that ends while a background sub-agent still runs is not the work's end: it counts
 /// once the sub-agent reported and the turn that follows ended.
 #[test]

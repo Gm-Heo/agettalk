@@ -1,5 +1,5 @@
-//! Starting the system Microsoft Edge headless with a CDP pipe (docs/design/agent-browser.md
-//! "Launch").
+//! Starting the system Microsoft Edge headless (or, for a site the owner marked so, visible)
+//! with a CDP pipe (docs/design/agent-browser.md "Launch").
 //!
 //! 1. [`find_system_edge`]: the installed Edge at its fixed install location only (no `PATH`
 //!    search, no user-installed copy). The file is opened, hashed and held by
@@ -162,31 +162,49 @@ fn is_install_location(canonical: &Path) -> bool {
 
 /// The command line after the executable (the pipe handles are added by the platform code).
 /// **Never** a switch that weakens the sandbox (`--no-sandbox`, `--disable-gpu-sandbox`, ...).
-pub fn browser_args(user_data_dir: &Path) -> Vec<OsString> {
+///
+/// `headed`: a visible browser (a saved-login site the owner marked "창을 띄워 열기"). It starts
+/// with **no window** (`--no-startup-window`, no start page): the only windows are those of the
+/// Bridge's own contexts, and the browser keeps running (for the debugging pipe) when the owner
+/// closes all of them. Its windows are not throttled while covered or minimised, so the
+/// screenshots and the live view keep coming. Nothing here hides the automation from a site.
+pub fn browser_args(user_data_dir: &Path, headed: bool) -> Vec<OsString> {
     let mut profile = OsString::from("--user-data-dir=");
     profile.push(user_data_dir.as_os_str());
-    let mut out: Vec<OsString> = [
-        "--headless=new",
-        "--remote-debugging-pipe",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-extensions",
-        "--disable-background-networking",
-        "--disable-sync",
-        "--disable-component-update",
-        "--disable-component-extensions-with-background-pages",
-        "--window-size=1280,720",
-    ]
-    .into_iter()
-    .map(OsString::from)
-    .collect();
+    let mode: &[&str] = if headed {
+        &[
+            "--no-startup-window",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            // Room for the 1280x720 page (fixed by the engine) and the window's own bars.
+            "--window-size=1296,860",
+        ]
+    } else {
+        &["--headless=new", "--window-size=1280,720"]
+    };
+    let mut out: Vec<OsString> = mode
+        .iter()
+        .chain(&[
+            "--remote-debugging-pipe",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-component-update",
+            "--disable-component-extensions-with-background-pages",
+        ])
+        .map(OsString::from)
+        .collect();
     // Edge on Windows may restart itself under a compatibility layer, which would leave the
     // pipe and the job behind.
     if cfg!(windows) {
         out.push("--edge-skip-compat-layer-relaunch".into());
     }
     out.push(profile);
-    out.push("about:blank".into());
+    if !headed {
+        out.push("about:blank".into());
+    }
     out
 }
 
@@ -264,6 +282,8 @@ pub struct LaunchOptions {
     pub call_timeout: Duration,
     /// More switches (the egress proxy's), placed before the start page. Never a sandbox switch.
     pub extra_args: Vec<OsString>,
+    /// A visible browser ([`browser_args`]); headless by default.
+    pub headed: bool,
 }
 
 impl LaunchOptions {
@@ -273,6 +293,7 @@ impl LaunchOptions {
             first_reply_timeout: FIRST_REPLY_TIMEOUT,
             call_timeout: crate::cdp::DEFAULT_CALL_TIMEOUT,
             extra_args: Vec::new(),
+            headed: false,
         }
     }
 }
@@ -304,7 +325,7 @@ impl std::fmt::Debug for RunningBrowser {
 /// Start `edge` (consumed: the hold ends once the start is verified).
 pub async fn launch(edge: SystemEdge, opts: &LaunchOptions) -> Result<RunningBrowser, LaunchError> {
     let cwd = HeldDir::open(&opts.user_data_dir)?;
-    let mut args = browser_args(&opts.user_data_dir);
+    let mut args = browser_args(&opts.user_data_dir, opts.headed);
     if opts
         .extra_args
         .iter()
@@ -312,7 +333,8 @@ pub async fn launch(edge: SystemEdge, opts: &LaunchOptions) -> Result<RunningBro
     {
         return Err(LaunchError::BadArgument);
     }
-    let start_page = args.pop();
+    // The start page stays last (a headed start has none).
+    let start_page = if opts.headed { None } else { args.pop() };
     args.extend(opts.extra_args.iter().cloned());
     args.extend(start_page);
     let spawned = platform::spawn(
@@ -398,7 +420,7 @@ mod tests {
     #[test]
     fn args_are_headless_with_profile_and_no_sandbox_switch() {
         let dir = Path::new(r"D:\data\browser\a b");
-        let args = browser_args(dir);
+        let args = browser_args(dir, false);
         let s: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -411,6 +433,37 @@ mod tests {
             assert!(!a.contains("sandbox"), "{a}");
             assert!(!a.contains("remote-debugging-port"), "{a}");
             assert!(!a.contains("remote-allow-origins"), "{a}");
+        }
+    }
+
+    #[test]
+    fn headed_args_have_no_window_at_start_and_the_same_protections() {
+        let dir = Path::new(r"D:\data\browser\h");
+        let s: Vec<String> = browser_args(dir, true)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!s.iter().any(|a| a.contains("headless")), "{s:?}");
+        assert!(s.contains(&"--no-startup-window".to_owned()));
+        assert!(!s.contains(&"about:blank".to_owned()), "no start window");
+        assert_eq!(
+            s.last().map(String::as_str),
+            Some(format!("--user-data-dir={}", dir.display()).as_str())
+        );
+        let headless = browser_args(dir, false);
+        for common in [
+            "--remote-debugging-pipe",
+            "--disable-extensions",
+            "--disable-sync",
+            "--no-first-run",
+        ] {
+            assert!(s.contains(&common.to_owned()), "{common}");
+            assert!(headless.iter().any(|a| a == common), "{common}");
+        }
+        for a in &s {
+            assert!(!a.contains("sandbox"), "{a}");
+            assert!(!a.contains("remote-debugging-port"), "{a}");
+            assert!(!a.contains("automation"), "{a}");
         }
     }
 

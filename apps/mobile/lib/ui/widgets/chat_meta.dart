@@ -167,9 +167,15 @@ class CopyableBubble extends StatelessWidget {
 
 /// 상태 칩 옆의 작은 "재시도". [onPressed] 가 null 이면 꺼진다(연결 끊김·잠김).
 class ChatRetryButton extends StatelessWidget {
-  const ChatRetryButton({super.key, required this.onPressed, this.label = '재시도'});
+  const ChatRetryButton({
+    super.key,
+    required this.onPressed,
+    this.label = '재시도',
+    this.icon = Icons.refresh_rounded,
+  });
   final VoidCallback? onPressed;
   final String label;
+  final IconData icon;
 
   @override
   Widget build(BuildContext context) => TextButton.icon(
@@ -181,7 +187,7 @@ class ChatRetryButton extends StatelessWidget {
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       textStyle: Theme.of(context).textTheme.labelSmall,
     ),
-    icon: const Icon(Icons.refresh_rounded, size: 14),
+    icon: Icon(icon, size: 14),
     label: Text(label),
   );
 }

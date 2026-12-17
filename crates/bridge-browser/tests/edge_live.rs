@@ -120,3 +120,47 @@ async fn dropping_the_browser_kills_it() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// A visible (headed) start: no window until a context opens one, and the browser keeps
+/// running when that window is closed (what happens when the owner closes it by hand), so the
+/// manager's other contexts and their logins stay. Only `about:blank`, no site is loaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts the real system Edge with a visible window; run by hand with --ignored"]
+async fn system_edge_headed_survives_its_last_window() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("edge-headed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let edge = launch::find_system_edge().expect("system Edge");
+    let mut opts = LaunchOptions::new(dir.clone());
+    opts.headed = true;
+    let browser = launch::launch(edge, &opts).await.expect("headed launch");
+    let conn = browser.connection().clone();
+    let ua = browser.version().user_agent.clone();
+    assert!(!ua.contains("Headless"), "{ua}");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!browser.has_exited(), "alive with no window");
+
+    let ctx = conn.create_browser_context().await.unwrap();
+    let first = conn.create_target(&ctx, "about:blank").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // The window goes, as when the owner closes it.
+    conn.close_target(&first).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!browser.has_exited(), "the browser outlives its last window");
+    conn.browser_version(Duration::from_secs(5))
+        .await
+        .expect("still answers");
+    // The same context opens a new window (its cookies would still be there).
+    let again = conn.create_target(&ctx, "about:blank").await.unwrap();
+    assert!(!again.is_empty());
+
+    conn.dispose_browser_context(&ctx).await.unwrap();
+    browser.shutdown(Duration::from_secs(5)).await;
+    for _ in 0..50 {
+        if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

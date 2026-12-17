@@ -655,6 +655,49 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('deliver now: a bolt button under my waiting message sends participant.next{groupMessageId}', (t) async {
+    phone(t);
+    final h = TalkUi()..connector.extraCaps = const ['ai.sendnow.v1'];
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    await h.ev(t, 'message.user', groupUser(deviceId: fbDeviceId), seq: 1);
+    await h.ev(t, 'message.delivery', groupDelivery(), seq: 2);
+    await h.ev(
+      t,
+      'message.user',
+      groupUser(deviceId: fbDeviceId, messageId: 'gm-2', clientRequestId: 'crid-2', text: '@claude more'),
+      seq: 3,
+    );
+    await h.ev(t, 'participant.state', participant(state: 'running'));
+    final button = find.byKey(const ValueKey('talk-deliver-now-crid-2-$agentClaude'));
+    expect(button, findsOneWidget);
+    expect(find.byKey(const ValueKey('talk-deliver-now-crid-1-$agentClaude')), findsNothing);
+    expect(find.text(talkDeliverNow()), findsOneWidget);
+    await t.tap(button);
+    await flush(t);
+    expect(h.bridge.payload(h.bridge.last('participant.next')), {
+      'roomId': talkGroup,
+      'agentId': agentClaude,
+      'groupMessageId': 'gm-2',
+    });
+    await h.ev(t, 'message.delivery', groupDelivery(groupMessageId: 'gm-2'), seq: 4);
+    expect(button, findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('deliver now: no button when the Bridge does not announce ai.sendnow.v1', (t) async {
+    phone(t);
+    final h = TalkUi();
+    await h.online(t);
+    await t.pumpWidget(h.app(AiTalkScreen(repo: h.repo, roomId: talkGroup)));
+    await flush(t);
+    await h.ev(t, 'message.user', groupUser(deviceId: fbDeviceId), seq: 1);
+    await h.ev(t, 'participant.state', participant(state: 'running'));
+    expect(find.text(talkDeliverNow()), findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('relay: order line under the message, n-th wait, skip note, relay chip on the turn', (t) async {
     phone(t);
     final h = TalkUi();

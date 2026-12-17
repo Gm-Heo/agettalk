@@ -232,6 +232,7 @@ pub fn parse_client_frame(bytes: &[u8]) -> Result<ParsedCommand, ProtocolError> 
             || crate::messages::CONFIRM_COMMAND_TYPES.contains(&k)
             || crate::messages::BROWSER_CREDENTIAL_COMMAND_TYPES.contains(&k)
             || crate::messages::BROWSER_VIEW_COMMAND_TYPES.contains(&k)
+            || crate::messages::BROWSER_CONTROL_COMMAND_TYPES.contains(&k)
             || crate::attach::ATTACH_COMMAND_TYPES.contains(&k)
             || crate::schedule_frames::SCHEDULE_COMMAND_TYPES.contains(&k) =>
         {
@@ -747,6 +748,25 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+        // The remote control's commands (PROTOCOL §13.10) too; the input payload is closed.
+        for k in crate::messages::BROWSER_CONTROL_COMMAND_TYPES {
+            let f = frame(base(k, json!({"roomId": "grp-1", "agentId": "p-1"})));
+            match parse_client_frame(&f).unwrap().command {
+                ClientCommand::Group(g) => assert_eq!(g.kind, k),
+                other => panic!("{other:?}"),
+            }
+        }
+        let i: crate::messages::BrowserControlInput = serde_json::from_value(
+            json!({"roomId": "grp-1", "agentId": "p-1", "kind": "text", "text": "비밀"}),
+        )
+        .unwrap();
+        assert!(!format!("{i:?}").contains("비밀"));
+        assert!(
+            serde_json::from_value::<crate::messages::BrowserControlInput>(
+                json!({"roomId": "grp-1", "agentId": "p-1", "kind": "tap", "x": 0.5, "y": 0.5, "z": 1})
+            )
+            .is_err()
+        );
         assert!(
             serde_json::from_value::<crate::messages::BrowserViewRef>(
                 json!({"roomId": "grp-1", "agentId": "p-1", "laneId": "lane-1"})

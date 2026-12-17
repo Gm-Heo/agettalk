@@ -134,4 +134,11 @@ pub trait CredBackend: Send + Sync {
     /// The audit entry of a fill that got past [`Self::prepare`] (and of one refused there,
     /// but for an unknown site).
     fn finished(&self, caller: &Binding, result: FillResult<'_>);
+    /// The origin entries of every saved site the owner marked "창을 띄워 열기" (`headed`): a
+    /// room's browser that goes to one of them, or fills one's login, moves to a visible window
+    /// on the PC. No caller check (it only picks the window mode); empty when the store can not
+    /// be read or the feature is off. None by default.
+    fn headed_sites(&self) -> BoxFut<'_, Vec<SitePattern>> {
+        Box::pin(std::future::ready(Vec::new()))
+    }
 }

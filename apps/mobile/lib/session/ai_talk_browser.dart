@@ -3,7 +3,10 @@
 // 규칙:
 // - 상태(`browser.state`)는 Bridge 가 `browser.view.v1` 을 알릴 때만 `activity.watch{browser:true}` 로 받는다.
 //   에이전트마다 마지막 하나를 메모리에만 두고, 연결이 끊기거나 잠그면 지운다(다시 `activity.watch` 로 온다).
-// - 보기(보기만, 조작 없음): 이 기기에 **하나**. 화면이 열 때 `browser.view.open`, 닫기·앱이 뒤로 감·잠금·연결
+// - 보기: 이 기기에 **하나**. 열면 보기만 한다. "조작하기"(`browser.control.v1`)를 누르면 `browser.control.start`,
+//   그 뒤 누르기·끌기·글·키를 `browser.control.input` 으로 보낸다(답 없음). 끝내기·보기를 닫음(화면을 떠남·앱이 뒤로
+//   감·잠금·연결 끊김)·Bridge 의 `browser.control{active:false}` 로 끝난다. 입력한 글은 기록하지 않는다.
+//   화면이 열 때 `browser.view.open`, 닫기·앱이 뒤로 감·잠금·연결
 //   끊김에 닫는다. 프레임은 마지막 한 장만 메모리에 두고, 화면이 그린 뒤 그 프레임을 ack 한다(다음 프레임은
 //   ack 뒤에 온다). 프레임·제목·주소는 저장하지 않는다.
 // - 저장된 로그인 요청(`browser.credential.request`)은 타임라인에 넣지 않고 입력창 위 카드로 보인다. 기억
@@ -20,6 +23,17 @@ abstract final class TalkBrowserCodes {
 
 /// 기다리는 `browser.view.ack` 요청 수(답이 없으므로 오류 답만 맡으려 적게 기억한다).
 const int _maxAckCrids = 4;
+
+/// 기다리는 `browser.control.input` 요청 수(답이 없으므로 오류 답만 맡으려 몇 개만 기억한다).
+const int _maxInputCrids = 8;
+
+/// `browser.control.input` 의 요청 정보: 거절되면 알릴지, 돌려줄 글.
+class _BrowserInputRef {
+  const _BrowserInputRef(this.agentId, this.text, this.told);
+  final String agentId;
+  final String? text;
+  final bool told;
+}
 
 extension AiTalkBrowser on AiTalkController {
   // ------------------------------------------------------------ 보이기
@@ -161,6 +175,142 @@ extension AiTalkBrowser on AiTalkController {
       _pending.remove(c);
     }
     _browserAckCrids.clear();
+    _forgetInputs();
+  }
+
+  void _forgetInputs() {
+    _browserView?.unsentText = null;
+    for (final c in _browserInputCrids) {
+      _pending.remove(c);
+    }
+    _browserInputCrids.clear();
+  }
+
+  // ------------------------------------------------------------ 직접 조작
+
+  /// "조작하기" 버튼을 보인다(`browser.control.v1`).
+  bool get browserControlVisible => browserViewVisible && supportsBrowserControl;
+
+  /// 열린 보기의 브라우저를 직접 조작하기 시작한다(`browser.control.start`). 답이 오면 [TalkBrowserView.controlling].
+  void startBrowserControl() {
+    _requireUnlocked();
+    if (!browserControlVisible) throw StateError('remote control is not available');
+    final v = _browserView;
+    if (v == null || !v.opened) throw StateError('no open view');
+    if (v.controlling || v.controlStarting) return;
+    _send(
+      BrowserCommands.controlStart(_requireGroup(), v.agentId),
+      _TalkPending(MessageTypes.browserControlStart, v.agentId),
+    );
+    v
+      ..controlStarting = true
+      ..controlError = null
+      ..controlEnded = null;
+    _changed?.call();
+  }
+
+  /// 직접 조작을 끝낸다(끝내기). 이 기기에서는 바로 끝나고, 연결돼 있으면 Bridge 에도 알린다.
+  void endBrowserControl() {
+    final v = _browserView;
+    if (v == null || (!v.controlling && !v.controlStarting)) return;
+    v
+      ..controlling = false
+      ..controlStarting = false
+      ..controlError = null;
+    _forgetInputs();
+    if (online && supported && group != null) {
+      try {
+        _send(
+          BrowserCommands.controlEnd(roomId, v.agentId),
+          _TalkPending(MessageTypes.browserControlEnd, v.agentId),
+        );
+      } on Object {
+        // 보내지 못했다: Bridge 는 입력 없는 조작을 몇 분 뒤 끝낸다(보기를 닫으면 바로).
+      }
+    }
+    _changed?.call();
+  }
+
+  /// Bridge 가 거절한 글을 한 번 꺼낸다(화면이 입력 칸에 돌려놓는다).
+  String? takeUnsentBrowserText() {
+    final v = _browserView;
+    final t = v?.unsentText;
+    v?.unsentText = null;
+    return t;
+  }
+
+  /// 화면을 눌렀다: 보이는 화면에서의 비율(0..1).
+  void browserTap(double x, double y) =>
+      _browserInput((g, a) => BrowserCommands.controlTap(g, a, x, y));
+
+  /// 끌어서 스크롤: (x, y) 에서 화면 비율만큼(양수: 아래·오른쪽 내용이 보이게).
+  void browserScroll(double x, double y, double dx, double dy) =>
+      _browserInput((g, a) => BrowserCommands.controlScroll(g, a, x, y, dx, dy));
+
+  /// 글을 넣는다(포커스된 칸에). 한국어도 그대로 간다.
+  /// 못 보냈으면(에이전트가 작업 중·너무 빠름) [TalkBrowserView.unsentText] 로 돌려준다.
+  void browserTypeText(String text) =>
+      _browserInput((g, a) => BrowserCommands.controlText(g, a, text), text: text, told: true);
+
+  void browserPressKey(BrowserControlKey key) =>
+      _browserInput((g, a) => BrowserCommands.controlKey(g, a, key), told: true);
+
+  /// 조작 중일 때만 보낸다(아니면 아무것도 하지 않는다). 답은 없고 오류만 온다. [told]: 거절되면
+  /// 알린다(글·키; 누르기·끌기는 다음 화면이 보여 준다).
+  void _browserInput(
+    Envelope Function(String roomId, String agentId) make, {
+    String? text,
+    bool told = false,
+  }) {
+    final v = _browserView;
+    if (v == null || !v.controlling || _locked || !online) return;
+    final env = make(roomId, v.agentId);
+    try {
+      _send(
+        env,
+        _TalkPending(MessageTypes.browserControlInput, _BrowserInputRef(v.agentId, text, told)),
+      );
+    } on Object {
+      return;
+    }
+    _browserInputCrids.add(env.clientRequestId!);
+    while (_browserInputCrids.length > _maxInputCrids) {
+      _pending.remove(_browserInputCrids.removeAt(0));
+    }
+    if (v.controlError != null) {
+      v.controlError = null;
+      _changed?.call();
+    }
+  }
+
+  void _onBrowserControl(TalkBrowserControl c, String? crid) {
+    final pend = _take(crid, const {
+      MessageTypes.browserControlStart,
+      MessageTypes.browserControlEnd,
+    });
+    final v = _browserView;
+    if (v == null || _locked || v.agentId != c.agentId) return;
+    if (pend?.type == MessageTypes.browserControlEnd) return;
+    if (pend?.type == MessageTypes.browserControlStart) {
+      // 끝내기를 먼저 눌렀으면 시작 답은 버린다.
+      if (!v.controlStarting) return;
+      v
+        ..controlStarting = false
+        ..controlling = c.active;
+      return;
+    }
+    // Bridge 의 알림.
+    if (!c.active) {
+      if (v.controlling || v.controlStarting) {
+        v
+          ..controlling = false
+          ..controlStarting = false
+          ..controlEnded = c.reason ?? 'ended';
+        _forgetInputs();
+      }
+    } else if (c.error != null && v.controlling) {
+      v.controlError = c.error;
+    }
   }
 
   // ------------------------------------------------------------ 저장된 로그인
@@ -238,6 +388,8 @@ extension AiTalkBrowser on AiTalkController {
         _onBrowserState(p, crid);
       case TalkBrowserFrame():
         _onBrowserFrame(p);
+      case TalkBrowserControl():
+        _onBrowserControl(p, crid);
       case TalkBrowserCredRequest():
         _onCredRequest(p);
       case TalkBrowserCredUpdate():
@@ -393,7 +545,31 @@ extension AiTalkBrowser on AiTalkController {
           }
         }
         return true;
-      case MessageTypes.browserViewClose:
+      case MessageTypes.browserViewClose || MessageTypes.browserControlEnd:
+        return true;
+      case MessageTypes.browserControlStart:
+        final v = _browserView;
+        if (v != null && v.agentId == ref && v.controlStarting) {
+          v
+            ..controlStarting = false
+            ..controlError = code;
+        }
+        return true;
+      case MessageTypes.browserControlInput:
+        final v = _browserView;
+        if (ref is _BrowserInputRef && v != null && v.agentId == ref.agentId && v.controlling) {
+          if (code == 'browser.not_controlling') {
+            // Bridge 에서는 이미 끝났다(알림을 놓쳤다).
+            v
+              ..controlling = false
+              ..controlEnded = 'ended';
+            _forgetInputs();
+          } else if (code != 'rate.limited' || ref.told) {
+            // 거절된 글은 돌려준다(입력 칸에 다시 넣는다). 누르기·끌기의 rate.limited 는 조용히 버린다.
+            v.controlError = code;
+            if (ref.text != null) v.unsentText = ref.text;
+          }
+        }
         return true;
       case MessageTypes.browserCredentialApprove || MessageTypes.browserCredentialReject:
         if (ref is TalkBrowserCredItem) {
@@ -436,6 +612,7 @@ extension AiTalkBrowser on AiTalkController {
     _browserView = null;
     _stopBrowserWatch();
     _browserAckCrids.clear();
+    _browserInputCrids.clear();
     _browserViewSends.clear();
     _browserStates.clear();
     browserApprovalsLoading = false;
@@ -475,6 +652,7 @@ extension AiTalkBrowser on AiTalkController {
     _dropBrowserView();
     _stopBrowserWatch();
     _browserAckCrids.clear();
+    _browserInputCrids.clear();
     _browserStates.clear();
     _browserCreds.clear();
     browserApprovals = null;

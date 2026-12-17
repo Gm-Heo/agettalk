@@ -232,6 +232,49 @@ pub trait ViewSink: Send + Sync {
     fn action(&self, action: ViewAction);
 }
 
+/// A key the owner may press while controlling the page from the phone (no character key, no
+/// clipboard chord).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlKey {
+    Enter,
+    Backspace,
+    Tab,
+}
+
+impl ControlKey {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Enter => "Enter",
+            Self::Backspace => "Backspace",
+            Self::Tab => "Tab",
+        }
+    }
+}
+
+/// One input of the owner's remote control (PROTOCOL §13.10, `browser.control.v1`). Points are
+/// fractions (0..=1) of the frame the phone shows, which is the whole view of the current tab:
+/// the engine maps them to the page's CSS pixels. `Debug` never shows typed text.
+#[derive(Clone, PartialEq)]
+pub enum ControlInput {
+    Tap { x: f64, y: f64 },
+    /// A wheel at (`x`, `y`) by (`dx`, `dy`) fractions of the view (positive: down / right).
+    Scroll { x: f64, y: f64, dx: f64, dy: f64 },
+    /// Text to insert at the focus (the phone's keyboard composed it, Korean included).
+    Text(Zeroizing<String>),
+    Key(ControlKey),
+}
+
+impl std::fmt::Debug for ControlInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tap { .. } => f.write_str("Tap"),
+            Self::Scroll { .. } => f.write_str("Scroll"),
+            Self::Text(_) => f.write_str("Text(..)"),
+            Self::Key(k) => write!(f, "Key({})", k.name()),
+        }
+    }
+}
+
 /// The live view's control of one page: stream its current tab or not.
 pub trait PageView: Send + Sync {
     /// Start (`true`) or stop the screencast of the current tab. Idempotent, never waits.
@@ -243,6 +286,37 @@ pub trait Engine: Send + Sync {
     fn set_owner_listed(&self, _owner: &bridge_browser::policy::OwnerListed) {}
     /// Start a browser with `profile_dir` (fresh, empty, made by the manager).
     fn launch(&self, profile_dir: PathBuf) -> BoxFut<'_, Result<Arc<dyn Browser>, EngineError>>;
+    /// Start a **visible** browser (a saved-login site the owner marked "창을 띄워 열기"), with
+    /// every protection of [`Self::launch`]. By default the same as [`Self::launch`].
+    fn launch_headed(
+        &self,
+        profile_dir: PathBuf,
+    ) -> BoxFut<'_, Result<Arc<dyn Browser>, EngineError>> {
+        self.launch(profile_dir)
+    }
+    /// Whether [`Self::launch_headed`] shows a window on this host (a host without a display
+    /// starts it headless, so a context never moves there).
+    fn headed_supported(&self) -> bool {
+        true
+    }
+}
+
+/// What a context takes along when it moves to the visible browser: its cookies and the URL of
+/// its current tab. Cookies are login state: never in a log or a `Debug` output.
+#[derive(Default)]
+pub struct CarriedState {
+    /// The browser's own cookie records (opaque to the manager).
+    pub cookies: Vec<Value>,
+    /// The current tab's URL (`None`: unknown or blank).
+    pub url: Option<String>,
+}
+
+impl std::fmt::Debug for CarriedState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CarriedState")
+            .field("cookies", &self.cookies.len())
+            .finish_non_exhaustive()
+    }
 }
 
 pub trait Browser: Send + Sync {
@@ -280,6 +354,29 @@ pub trait Page: Send {
         _secrets: Arc<std::sync::Mutex<bridge_browser::redact::Redactor>>,
     ) -> Option<Arc<dyn PageView>> {
         None
+    }
+    /// One input of the owner's remote control on the current tab (a popup or new tab the input
+    /// opened becomes the current tab). Text typed into a password, one-time-code or card field
+    /// (or one the Bridge filled) joins `secrets`, so no page text an agent gets shows it. The
+    /// same input checks as an agent's (certificate and error pages refused); requests keep the
+    /// context's rules. No action overlay, nothing logged.
+    fn control(
+        &mut self,
+        _input: ControlInput,
+        _secrets: Arc<std::sync::Mutex<bridge_browser::redact::Redactor>>,
+    ) -> BoxFut<'_, Result<(), EngineError>> {
+        Box::pin(std::future::ready(Err(EngineError::Failed(
+            "remote control is not supported here",
+        ))))
+    }
+    /// The context's cookies and current URL, to move it to another browser (nothing by
+    /// default). An error: the cookies could not be read.
+    fn carry_out(&mut self) -> BoxFut<'_, Result<CarriedState, EngineError>> {
+        Box::pin(std::future::ready(Ok(CarriedState::default())))
+    }
+    /// Put cookies taken by [`Self::carry_out`] into this (new, empty) context.
+    fn carry_in(&mut self, _cookies: Vec<Value>) -> BoxFut<'_, Result<(), EngineError>> {
+        Box::pin(std::future::ready(Ok(())))
     }
     /// Dispose of the context (its tabs, cookies and storage).
     fn close(self: Box<Self>) -> BoxFut<'static, ()>;

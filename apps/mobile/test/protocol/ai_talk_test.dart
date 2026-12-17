@@ -810,6 +810,16 @@ void main() {
         'roomId': talkGroup,
         'agentId': agentCodex,
       });
+      // "바로 전달" (ai.sendnow.v1): one waiting message.
+      expect(body(TalkCommands.next(talkGroup, agentCodex, groupMessageId: 'gm-2')), {
+        'roomId': talkGroup,
+        'agentId': agentCodex,
+        'groupMessageId': 'gm-2',
+      });
+      expect(
+        () => TalkCommands.next(talkGroup, agentCodex, groupMessageId: 'bad id'),
+        throwsA(isA<ProtocolException>()),
+      );
     });
   });
 

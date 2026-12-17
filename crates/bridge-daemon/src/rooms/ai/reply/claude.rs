@@ -224,6 +224,11 @@ impl LogFormat for Claude {
                         out.background = Some(super::Background::Launched(id));
                         // Its call goes on running: the result only says it started.
                         out.tools.retain(|n| !matches!(n, Note::End { key, .. } if *key == call));
+                    } else if let Some(id) = resumed(&v, content) {
+                        // A finished sub-agent resumed (`SendMessage`): it runs again in the
+                        // background until its next `<task-notification>`. The `SendMessage`
+                        // call itself has ended (its End stays).
+                        out.background = Some(super::Background::Launched(id));
                     }
                 }
             },
@@ -301,6 +306,26 @@ fn launched(content: &Value) -> Option<(String, String)> {
         let id = task_id(rest.split_whitespace().next()?)?;
         Some((id, tools::str_of(b, "tool_use_id")?.to_owned()))
     })
+}
+
+/// The sub-agent a `SendMessage` resumed (it runs in the background again), from the record's
+/// structured `toolUseResult` the harness writes (`{success:true, resumedAgentId, ...}`), never
+/// from a tool's text output (an ordinary tool's `toolUseResult` has no such key). Only a record
+/// with exactly one `tool_result` (the result it describes).
+fn resumed(v: &Value, content: &Value) -> Option<String> {
+    let blocks = content.as_array()?;
+    let results = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .count();
+    if results != 1 {
+        return None;
+    }
+    let r = v.get("toolUseResult")?.as_object()?;
+    if r.get("success").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    task_id(r.get("resumedAgentId")?.as_str()?)
 }
 
 /// The task a queued `<task-notification>` says ended (any status but `running`).
