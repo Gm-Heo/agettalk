@@ -20,7 +20,8 @@ use admin_view::text;
 use bridge_admin::proto::{
     AgentHandle, AgentIconFile, AgentIconPreset, AgentIconRef, AgentIconSource, AiAdapterKind,
     AiAgentIconClear, AiAgentIconSet, AiCwdPolicy, AiMcpAccess, AiModelCatalogGet,
-    AiParticipantView, AiRootWarning, AiSettingsSet, Bounded, Command, ConfigSave, ConfirmText,
+    AiParticipantView, AiRootWarning, AiSettingsSet, Bounded, Command, ConfigDone, ConfigSave, ConfigSaved,
+    ConfirmText,
     Empty, ExecConfirm, ExecPath, ExecProfileAgentSet, ExecProfileModelSet, ModelArg, ModelName,
     OkResult, PresetIconId, ReadResult, Refusal, Sha256Hex,
 };
@@ -43,7 +44,9 @@ AI 대화 그룹(PC 전용):
                              정사각형 PNG만, Bridge가 한 번 읽고 경로는 저장하지 않음
   ai agent model set --profile <ID> [--model <이름>|--no-model] [--model-arg <인자>]...
                [--cwd-policy choices|root] [--mcp off|on|browser]
-                             모델, 작업 폴더 방식, MCP 권한(off 끔·on 켬).
+                             모델, 작업 폴더 방식, MCP 권한(off 끔·on 켬·browser 브라우저까지).
+                             browser로 켜면 필요한 기능 스위치(MCP 서버·에이전트 브라우저·
+                             로그인 정보 입력·화면 보기)도 같은 ‘재승인’으로 함께 켜짐.
                              승인 범위가 넓어지면 ‘재승인’ 입력 필요(MCP 켜기·쓰기 허용 포함).
                              --model-arg가 없으면 종류의 기본 틀을 씀(generic은 직접 입력),
                              --mcp가 없으면 지금 값 그대로
@@ -326,7 +329,7 @@ async fn send(ctx: &mut Ctx<'_>, s: &mut Session, cmd: Command) -> Sent {
                         text::safe_name(m.as_str())
                     })
                 };
-                let lines = vec![
+                let mut lines = vec![
                     format!(
                         "[에이전트 모델 바꾸기: {}]",
                         text::safe_name(r.name.as_str())
@@ -345,11 +348,19 @@ async fn send(ctx: &mut Ctx<'_>, s: &mut Session, cmd: Command) -> Sent {
                     format!("MCP 권한: {} → {}", mcp_text(&r.old_mcp), mcp_text(&r.mcp)),
                     "▲ 모델 이름과 인자 틀은 확인되지 않은 값입니다. CLI가 받는지 직접 확인하세요."
                         .to_owned(),
-                    "▲ 바꾸면 이 프로필의 승인 대기와 AI 세션이 끝납니다.".to_owned(),
                 ];
+                if r.sessions_end {
+                    lines.push("▲ 바꾸면 이 프로필의 승인 대기와 AI 세션이 끝납니다.".to_owned());
+                }
+                lines.extend(text::ai_model_review_features_on(r));
                 return Sent::Review(r.word.as_str().to_owned(), r.review.clone(), lines);
             }
             OkResult::AiRootRefused(_) => Shown::one(Code::NotRun, text::ok_result(&ok)),
+            // Saved, but the browser's switches are still off: said with a mark.
+            OkResult::ConfigSaved(ConfigSaved {
+                change: ConfigDone::ExecProfileModelSavedSwitchesOff(_),
+                ..
+            }) => Shown::one(Code::Done, format!("▲ {}", text::ok_result(&ok))),
             OkResult::ConfigSaved(c) if c.save == ConfigSave::Saved => {
                 Shown::one(Code::Done, text::ok_result(&ok))
             }

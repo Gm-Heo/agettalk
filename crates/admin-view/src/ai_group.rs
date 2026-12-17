@@ -214,6 +214,10 @@ pub struct ModelForm {
     pub args: String,
     /// "MCP 사용". There is no read-only mode (2026-12-10): an agent with MCP on may write.
     pub mcp_on: bool,
+    /// "브라우저 사용": the agent browser's tools (needs MCP; owner decision 2026-12-17: when
+    /// the confirmed change switches it on, the daemon also turns on the owner switches it
+    /// needs, listed in the review).
+    pub browser_on: bool,
     pub listed_in: Option<InstanceId>,
 }
 
@@ -239,19 +243,31 @@ impl ModelForm {
                 })
                 .unwrap_or_default(),
             mcp_on: view.mcp.on,
+            browser_on: view.mcp.on && view.mcp.browser,
             listed_in,
         }
     }
 
-    /// The MCP permission as the box says. `rw` has no effect any more: switched on now it is
+    /// The MCP permission as the boxes say. `rw` has no effect any more: switched on now it is
     /// sent as `rw` (the form the Bridge writes); left on, the listed value is sent back as it
-    /// is, so a profile stored before 2026-12-10 keeps its digest.
+    /// is, so a profile stored before 2026-12-10 keeps its digest. `browser` as its box says,
+    /// only with MCP on (MCP off sends no browser).
     pub fn mcp(&self) -> AiMcpAccess {
-        match (self.mcp_on, self.view.mcp.on) {
-            (false, _) => AiMcpAccess::OFF,
+        let base = match (self.mcp_on, self.view.mcp.on) {
+            (false, _) => return AiMcpAccess::OFF,
             (true, true) => self.view.mcp,
             (true, false) => AiMcpAccess::RW,
+        };
+        AiMcpAccess {
+            browser: self.browser_on,
+            ..base
         }
+    }
+
+    /// Whether the "브라우저 사용" box can be used: only for a CLI agent (not `generic`) with
+    /// MCP on.
+    pub fn browser_allowed(&self) -> bool {
+        self.mcp_on && self.view.adapter_kind != AiAdapterKind::Generic
     }
 
     /// Whether the template is typed by the owner (`generic`); else it is the kind's default.

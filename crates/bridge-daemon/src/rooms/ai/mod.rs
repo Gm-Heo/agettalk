@@ -107,7 +107,8 @@ fn new_session_id() -> String {
 }
 
 /// The arguments the Bridge adds to a start (the "bridge lane args"): the per-lane MCP
-/// arguments `mcp` (`mcp_cred::lane_mcp_args`, empty without a token) and the CLI's session
+/// arguments `mcp` (`mcp_cred::lane_mcp_args`, empty without a token; for a Claude lane whose
+/// token has the browser tools `mcp_cred::lane_browser_args`' `--no-chrome` first) and the CLI's session
 /// (`reply::plan_session`: a Claude Code session id, MCP or not, or the conversation a lane
 /// continues, `remembered`), placed together by `mcp_cred::with_lane_mcp_args` (first, or right
 /// after the entry file of a `node cli.js` profile; Codex's `resume <id>` before the MCP ones,

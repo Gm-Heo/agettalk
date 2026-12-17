@@ -77,6 +77,25 @@ pub fn server_off(status: &McpStatusView) -> bool {
     !feature(status, McpFeature::McpServer).is_some_and(|v| v.effective)
 }
 
+/// The owner switches an agent with the browser needs (owner decision 2026-12-17; the daemon
+/// turns those that are off on with a reviewed browser change). Never remote control.
+pub const BROWSER_SWITCHES: [McpFeature; 4] = [
+    McpFeature::McpServer,
+    McpFeature::McpBrowser,
+    McpFeature::BrowserCredentials,
+    McpFeature::BrowserLiveView,
+];
+
+/// A switch the browser needs is built and off in `status` (not listed: not built, so not
+/// counted). Unknown status (`None`): `false`.
+pub fn browser_switches_off(status: Option<&McpStatusView>) -> bool {
+    status.is_some_and(|s| {
+        BROWSER_SWITCHES
+            .iter()
+            .any(|f| feature(s, *f).is_some_and(|v| v.built && !v.owner_on))
+    })
+}
+
 /// The port as typed: digits, 1024 or above.
 pub fn port_input(typed: &str) -> Result<u16, String> {
     let t = typed.trim();

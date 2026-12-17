@@ -219,10 +219,6 @@ pub(crate) struct OrchWire {
     stopped: AtomicBool,
     /// The agent browser, when its build gate is on (stopped with the scheduler at exit).
     browser: Option<Arc<BrowserManager>>,
-    /// The saved logins' requests and session approvals ([`browser_cred`]).
-    browser_creds: Mutex<browser_cred::BrowserCreds>,
-    /// Outstanding `browser.credential` challenges.
-    browser_signs: Mutex<HashMap<String, browser_cred::BrowserSign>>,
     /// The store's saved logins.
     site_store: Option<Arc<dyn SiteStore>>,
     /// **Tests only**: the live view counts as in effect (its build gate is off in this build).
@@ -406,8 +402,6 @@ impl Live {
             }),
             stopped: AtomicBool::new(false),
             browser,
-            browser_creds: Mutex::default(),
-            browser_signs: Mutex::default(),
             site_store: s.browser_store,
             #[cfg(test)]
             live_view_forced: AtomicBool::new(false),

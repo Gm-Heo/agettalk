@@ -1408,6 +1408,71 @@ async fn a_feature_is_turned_on_after_its_word() {
     assert_eq!(a[1].detail, "feature=delegation_read on=0");
 }
 
+/// Turning the browser on for an agent (owner decision 2026-12-17): the four switches it needs,
+/// never remote control; the review digest moves with the switches; one write, one plain audit
+/// entry, other switches kept; nothing to do when they are on already.
+#[tokio::test]
+async fn the_browser_switches_are_turned_on_with_the_profile() {
+    use super::logic::{browser_switches_digest, browser_switches_off, browser_switches_on};
+    let rig = Rig::new();
+    rig.store.state.lock().unwrap().features = Some(AiFeatures {
+        owner_toggles: BTreeMap::from([
+            (Feature::McpServer.as_str().to_owned(), true),
+            (Feature::McpPost.as_str().to_owned(), true),
+        ]),
+        revision: 3,
+    });
+    let (rev, off) = browser_switches_off(&rig.env).await.unwrap();
+    assert_eq!(rev, 3);
+    assert_eq!(
+        off,
+        vec![
+            Feature::McpBrowser,
+            Feature::BrowserCredentials,
+            Feature::BrowserLiveView
+        ]
+    );
+    let d = browser_switches_digest(rev, &off);
+    assert_ne!(d, browser_switches_digest(rev + 1, &off));
+    assert_ne!(d, browser_switches_digest(rev, &off[..2]));
+
+    assert!(browser_switches_on(&rig.env, &off, ID).await.unwrap());
+    let toggles = rig.store.state.lock().unwrap().features.clone().unwrap();
+    assert_eq!(toggles.revision, 4);
+    for f in [
+        Feature::McpServer,
+        Feature::McpPost,
+        Feature::McpBrowser,
+        Feature::BrowserCredentials,
+        Feature::BrowserLiveView,
+    ] {
+        assert_eq!(toggles.owner_toggles.get(f.as_str()), Some(&true), "{f:?}");
+    }
+    assert!(
+        !toggles
+            .owner_toggles
+            .contains_key(Feature::BrowserRemoteControl.as_str())
+    );
+    let a = rig.audits();
+    assert_eq!(a.len(), 1);
+    assert_eq!(
+        a[0].detail,
+        format!(
+            "feature={} feature={} feature={} on=1 profile={ID}",
+            Feature::McpBrowser.as_str(),
+            Feature::BrowserCredentials.as_str(),
+            Feature::BrowserLiveView.as_str()
+        )
+    );
+    // On already: nothing written.
+    let (_, off) = browser_switches_off(&rig.env).await.unwrap();
+    assert!(off.is_empty());
+    assert!(!browser_switches_on(&rig.env, &BROWSER, ID).await.unwrap());
+    assert_eq!(rig.audits().len(), 1);
+}
+
+const BROWSER: [Feature; 4] = super::logic::BROWSER_SWITCHES;
+
 #[tokio::test]
 async fn the_port_and_the_verified_versions() {
     let rig = Rig::new();
@@ -1968,4 +2033,111 @@ async fn a_gemini_agent_gets_no_entry_and_the_removal_and_trust_guide() {
     );
     assert_eq!((m.reason, m.written), (McpReason::LaneConfig, false));
     assert!(!gemini_file.exists());
+}
+
+/// `execProfileModelSet` with the browser on (owner decision 2026-12-17, `admin/ai.rs`
+/// `browser_run`): the switches still off are listed (`featuresOn`) and bound to the review,
+/// also when the profile already had the browser (the retry); a switch changed in between gives
+/// another binding; once saved they are turned on; a switch write that fails, or the lock, is
+/// said (`execProfileModelSavedSwitchesOff`), never a plain success; all on: nothing extra.
+#[tokio::test]
+async fn a_browser_profile_change_offers_and_turns_on_the_switches() {
+    use bridge_admin::proto::{ConfigSave, ConfigSaved};
+    use bridge_rooms::exec_profile::{ExecAgentContent, McpAccess};
+    use crate::admin::ai::browser_run;
+    use crate::rooms::exec::ExecChange;
+
+    let rig = Rig::new();
+    let content = ExecAgentContent {
+        mcp: Some(McpAccess::RW_BROWSER),
+        ..ExecAgentContent::default()
+    };
+    let change = || ExecChange::content(ID.to_owned(), content.clone(), [0; 32], None);
+    let saved = || {
+        CommandResult::Ok(OkResult::ConfigSaved(ConfigSaved {
+            change: ConfigDone::ExecProfileModelSaved(ExecProfileRef { profile_id: pid(ID) }),
+            save: ConfigSave::Saved,
+        }))
+    };
+    let unlocked = || false;
+    // What the run is given: the switches listed and the extra bound.
+    let seen = Arc::new(Mutex::new(Vec::<(Vec<Feature>, Option<[u8; 32]>)>::new()));
+    let exec = |answer: CommandResult| {
+        let seen = seen.clone();
+        move |c: ExecChange, on: Vec<Feature>| {
+            seen.lock().unwrap().push((on, c.review_extra_for_test()));
+            std::future::ready(answer)
+        }
+    };
+    // Any other answer (a review) is passed on as it is.
+    let review = crate::admin::map::internal;
+
+    // All four off: listed and bound; a review changes nothing.
+    rig.store.state.lock().unwrap().features = Some(AiFeatures {
+        owner_toggles: BTreeMap::new(),
+        revision: 1,
+    });
+    let r = browser_run(Some(&rig.env), &unlocked, change(), ID, exec(review())).await;
+    assert_eq!(r, review());
+    let (on, first) = seen.lock().unwrap()[0].clone();
+    assert_eq!(on, BROWSER.to_vec());
+    assert!(first.is_some());
+    assert_eq!(rig.store.writes.load(Ordering::SeqCst), 0);
+    // A switch changed in between: another binding (the confirmation is a new review).
+    rig.store.state.lock().unwrap().features = Some(AiFeatures {
+        owner_toggles: BTreeMap::from([(Feature::McpServer.as_str().to_owned(), true)]),
+        revision: 2,
+    });
+    browser_run(Some(&rig.env), &unlocked, change(), ID, exec(review())).await;
+    let (on, second) = seen.lock().unwrap()[1].clone();
+    assert_eq!(on, BROWSER[1..].to_vec());
+    assert_ne!(second, first);
+
+    // The switch write fails after the save: said, with the switches still off.
+    *rig.store.fail_next.lock().unwrap() = Some(StoreError::NotSaved);
+    let r = browser_run(Some(&rig.env), &unlocked, change(), ID, exec(saved())).await;
+    let CommandResult::Ok(OkResult::ConfigSaved(ConfigSaved {
+        change: ConfigDone::ExecProfileModelSavedSwitchesOff(off),
+        save: ConfigSave::Saved,
+    })) = r
+    else {
+        panic!("{r:?}")
+    };
+    assert_eq!(off.profile_id, pid(ID));
+    assert_eq!(
+        off.features_off.as_slice(),
+        [
+            McpFeature::McpBrowser,
+            McpFeature::BrowserCredentials,
+            McpFeature::BrowserLiveView
+        ]
+    );
+    // The lock came on before the switches: the same.
+    let locked = || true;
+    let r = browser_run(Some(&rig.env), &locked, change(), ID, exec(saved())).await;
+    assert!(
+        matches!(
+            &r,
+            CommandResult::Ok(OkResult::ConfigSaved(ConfigSaved {
+                change: ConfigDone::ExecProfileModelSavedSwitchesOff(_),
+                ..
+            }))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(rig.store.writes.load(Ordering::SeqCst), 0);
+
+    // The retry (profile already with the browser) saved: they are turned on, one write.
+    let r = browser_run(Some(&rig.env), &unlocked, change(), ID, exec(saved())).await;
+    assert_eq!(r, saved());
+    assert_eq!(rig.store.writes.load(Ordering::SeqCst), 1);
+    let (_, off) = crate::admin::mcp_reg::browser_switches_off(&rig.env).await.unwrap();
+    assert!(off.is_empty());
+
+    // All on: nothing listed, nothing bound, the plain answer.
+    let n = seen.lock().unwrap().len();
+    let r = browser_run(Some(&rig.env), &unlocked, change(), ID, exec(saved())).await;
+    assert_eq!(r, saved());
+    assert_eq!(seen.lock().unwrap()[n], (Vec::new(), None));
+    assert_eq!(rig.store.writes.load(Ordering::SeqCst), 1);
 }

@@ -6,7 +6,9 @@ Object / parent-death helper in `bridge-os`, and four build gates in `bridge-roo
 Step 4 added the request policy (`policy.rs`), a start with no inheritable handle, the profile flag `mcp.browser`, the
 daemon's browser manager (`crates/bridge-daemon/src/browser/`) and the MCP `browser_*` tools (§5). Step 5 added
 saved logins: the sealed store, the PC screen and CLI, the approve-v1 kind `browser.credential`, and
-`browser_fill_credential` (§7). The live view and the phone's approval card come in later steps.
+`browser_fill_credential` (§7). The live view and the phone's approval card came in later steps.
+**Owner decisions 2026-12-17 (§7.1) override parts of this file**: browser on in one step, no phone approval of a
+fill, no per-site agent list, the CLI's own browser plugin off in browser lanes.
 
 ## 1. What it is
 
@@ -29,7 +31,7 @@ Bridge, never shown to the agent.
 | B7 | Origin rule: exact `(scheme, ASCII host, port)` after WHATWG parsing (IDNA → punycode, lower case, one trailing dot removed); user info refused; https only for entries. **Wildcard per entry allowed**: `https://*.example.com` matches strict subdomains only (never `example.com` itself), same port. A wildcard over a public suffix (`*.com`, `*.co.kr`, `*.github.io`) is refused. Punycode hosts show a warning with the Unicode form; mixed scripts a stronger one. |
 | B8 | After a credential fill the **context** is locked (owner, 2026-12-15): every http(s) request of every type (page, frame, script, image, `fetch`, XHR, form post, beacon) must go to an origin of the filled site entry or of its `alsoAllowOrigins` list, or it fails (`policy::decide_request`, applied to each `Fetch.requestPaused` on all resource types). `data:`/`blob:` subresources stay allowed. |
 | B9 | **JS evaluation and copy/paste are allowed** (owner, 2026-12-15). So every text returned to an agent (tool results, evaluation results, page text, accessibility tree) passes the value scan of `redact.rs`. Step 4: JavaScript is the tool `browser_script` (no tool name may hold `eval`, SEC-MCP-07). There is no clipboard tool, and `browser_press_key` refuses Ctrl/Meta+C/X/V (`browser.clipboard_refused`): headless Edge uses the PC's own clipboard, so a paste would hand the owner's clipboard to the page. Ctrl+A is allowed. |
-| B10 | Phone approval of a fill, remembered **up to 30 days** per (site entry, agent profile). |
+| B10 | ~~Phone approval of a fill, remembered up to 30 days per (site entry, agent profile).~~ **Removed (owner, 2026-12-17, §7.1)**: no phone approval; any agent whose profile has the browser may fill any saved site. |
 | B11 | Live view needs only the room's `view` permission (gate `browser_live_view`); remote input is a separate gate (`browser_remote_control`). |
 | B12 | Gates (`features.rs`): `mcp_browser` (needs `mcp_server`), `browser_credentials` (needs `mcp_browser`), `browser_live_view` (needs `mcp_browser`), `browser_remote_control` (needs `browser_live_view`). Build gate `false`, owner switch default off. |
 
@@ -165,6 +167,7 @@ before saving. Refusing a legitimate `*.example.co` style name is fail-safe (the
 
 ## 7. Step 5: saved logins (credentials)
 
+(Phone approval, the device permission and per-site agents were removed on 2026-12-17: see §7.1.)
 Built behind the `browser_credentials` build gate (on) and the device permission `browser.credential` (not
 granted by default; the owner gives it on the PC device list or `agettalk-admin device permission <id>
 browser.credential on`).
@@ -232,6 +235,52 @@ browser.credential on`).
   (a self-signed https server: the warning can not be pressed through and nothing is filled on it) in
   `tests/browser_live.rs`; `bridge-browser` proxy test of a body after `100 Continue`.
 
+### 7.1 Owner decisions 2026-12-17 (override the text above where they differ)
+
+Goal: the owner turns the browser on for an agent on the PC, saves a site login, and then only says in an AI room
+"log in to site X and look up Y".
+
+1. **Browser on in one step.** The PC agent form has a "브라우저 사용" box (and a "브라우저 켜기…" button on the agent
+   card); the CLI is `ai agent model set --profile <id> --mcp browser`. Both send the profile change with
+   `mcp.browser = true` through the existing review (`재승인`). Whenever the requested content has the browser
+   on and any of the owner switches `mcp_server`, `mcp_browser`, `browser_credentials`, `browser_live_view`
+   (never `browser_remote_control`) is built and off, the change is always reviewed (also when the profile had
+   the browser already, e.g. a retry, or a profile from before this change) and the daemon turns those switches
+   on in the **same confirmed action**: the review lists them (`execModelReview.featuresOn`, "함께 켜지는 기능
+   스위치: …", with a line that the switches are global, for every agent), and its digest binds the switches'
+   revision and the list (`rooms/exec.rs` `with_review_extra`, `admin/mcp_reg/logic.rs`
+   `browser_switches_digest`), so a switch changed between the review and the confirmation gives a new digest
+   and nothing is written. After the profile is saved the switches are written by compare-and-set (one retry;
+   only the switches the review listed that are still off), audited as `mcpFeatureChanged feature=… on=1
+   profile=<id>`, and applied live like a switch change on the MCP screen (the MCP listener opens). The save and
+   the switch write run as one detached task (`admin/ai.rs` `browser_task`), so the session's change limit can
+   not drop the switch write. If the switches could not be turned on (store error, conflict twice, the
+   emergency lock came on) the answer is `execProfileModelSavedSwitchesOff{profileId, featuresOff}`: the GUI and
+   the CLI say "프로필은 저장됨, 기능 스위치는 켜지지 않음" and what to do (the MCP screen, or "브라우저 켜기…"
+   again). The PC agent card shows "브라우저 켜기…" while the browser is off **or** a switch it needs is off
+   (the agent screen reads the MCP status for that). Turning the browser off never turns a switch off.
+2. **No phone approval of a fill.** `browser_fill_credential` no longer asks the phone and no longer needs the
+   device permission `browser.credential`. The PC no longer offers that permission or the remembered-approval
+   list/revoke (GUI and CLI; `device permission <id> browser.credential on|off` is now a usage error). The daemon
+   no longer announces the phone capability `browser.credential.v1`, so the phone app hides its card and key
+   button; phone `browser.credential.*` commands are answered `not_implemented`.
+3. **No per-site agent list.** Any agent whose profile has the browser (and with `browser_credentials` on) may
+   use any saved site; `browser_list_sites` lists all of them. Adding or editing a site no longer asks for agents
+   (GUI and CLI; the CLI accepts `--agent <id>` and ignores it). The daemon accepts `allowedAgents` on
+   `browserSiteAdd/Edit` and ignores it (stores an empty list). Unchanged: fills only on the site's registered
+   https origins, masking, the terms checkbox and `로그인 저장` typed when saving, the fill audit, the emergency
+   lock.
+4. **The CLI's own browser plugin off in browser lanes.** When a lane's MCP token actually carries the browser
+   tools, the Claude lane is started with `--no-chrome` ("Turn off Claude in Chrome", `claude --help`), placed
+   before `--mcp-config=…` and the session arguments. Codex and Gemini get nothing (no equivalent switch
+   verified). The MCP `initialize` `instructions` now also tell a lane that sees the browser tools to use the
+   agettalk `browser_*` tools and, for a sign-in, `browser_list_sites` then `browser_fill_credential`; they are
+   sent whenever the browser tools are visible, not only with `send_message`.
+
+**Left in place for compatibility (dead now):** the admin command `browserApprovalRevoke` and the `approvals` list
+of `browserSiteList` (always empty for new fills), the `allowedAgents` fields, `GrantablePermission::BrowserCredential`
+on the wire, the storage table `browser_approval`, the approve-v1 kind `browser.credential` and its vectors, the
+`browser.credential.*` phone messages and the Flutter code behind the capability.
 ## 8. Step 6: live view (daemon)
 
 Built behind the `browser_live_view` build gate (on; needs `mcp_browser`). Wire format: PROTOCOL §13.10.

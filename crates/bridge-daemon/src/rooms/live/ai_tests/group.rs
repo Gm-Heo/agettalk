@@ -2153,6 +2153,7 @@ async fn the_emergency_lock_drops_kept_texts_and_waiting_deliveries() {
 }
 
 mod activity;
+mod browser_cred;
 mod browser_view;
 mod attach;
 mod confirm;

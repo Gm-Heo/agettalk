@@ -765,6 +765,16 @@ pub fn config_saved(s: &ConfigSaved) -> String {
             i.profile_id.as_str(),
             i.icon.as_str()
         ),
+        ConfigDone::ExecProfileModelSavedSwitchesOff(s) => format!(
+            "프로필은 저장됨, 기능 스위치는 켜지지 않음: {} (켜지지 않은 스위치: {}). MCP 화면에서 그 스위치를 켜거나, 같은 에이전트에서 ‘브라우저 켜기…’로 다시 저장하세요(다시 ‘재승인’을 묻습니다)",
+            s.profile_id.as_str(),
+            s.features_off
+                .as_slice()
+                .iter()
+                .map(|f| format!("{}({})", mcp_feature_name(*f), f.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         ConfigDone::AiAgentIconCleared(p) => {
             format!("에이전트 아이콘을 지웠습니다: {}", p.profile_id.as_str())
         }
@@ -828,12 +838,12 @@ pub fn config_saved(s: &ConfigSaved) -> String {
             safe_name(c.site_id.as_str())
         ),
         ConfigDone::BrowserSiteEdited(c) => format!(
-            "로그인을 바꿨습니다: {} (판 {}). 주소나 에이전트가 바뀐 승인은 취소되었습니다",
+            "로그인을 바꿨습니다: {} (판 {})",
             safe_name(c.site_id.as_str()),
             c.revision
         ),
         ConfigDone::BrowserSiteRemoved(r) => format!(
-            "로그인을 삭제했습니다: {} (그 승인도 함께 취소되었습니다)",
+            "로그인을 삭제했습니다: {}",
             safe_name(r.site_id.as_str())
         ),
         ConfigDone::BrowserApprovalRevoked(r) => format!(
@@ -3364,16 +3374,15 @@ pub const BROWSER_SITE_USERNAME_PROMPT: &str = "사용자 이름(가려서 입�
 pub const BROWSER_SITE_PASSWORD_PROMPT: &str = "비밀번호(가려서 입력)";
 pub const BROWSER_SITE_SAVE_PROMPT: &str = "저장하려면 다음 말을 그대로 입력하세요";
 pub const BROWSER_SITE_REMOVE_PROMPT: &str = "삭제하려면 다음 말을 그대로 입력하세요";
-pub const BROWSER_SITE_SAVE_WARNING: &str = "에이전트는 값을 보지 못하지만, 이 주소의 로그인 칸에 입력하게 할 수 있습니다. 믿을 수 있는 에이전트와 사이트만 고르세요.";
+pub const BROWSER_SITE_SAVE_WARNING: &str = "에이전트는 값을 보지 못하지만, 브라우저 사용이 켜진 에이전트는 누구나 휴대폰 승인 없이 이 주소의 로그인 칸에 입력하게 할 수 있습니다. 믿을 수 있는 사이트만 저장하세요.";
 pub const BROWSER_SITES_TITLE: &str = "저장된 로그인";
 pub const BROWSER_SITES_NOTES: [&str; 3] = [
     "에이전트 브라우저가 대신 입력할 로그인입니다. 값은 PC에서만 입력하고, 다시 보이지 않으며, 백업에 들어가지 않습니다.",
-    "에이전트가 처음 쓸 때 휴대폰에서 승인합니다(이번 실행만·1일·7일·30일 기억). 기억된 승인은 아래에서 취소할 수 있습니다.",
-    "긴급 차단 중에는 저장·수정할 수 없고, 삭제와 승인 취소만 됩니다.",
+    "브라우저 사용이 켜진 에이전트는 누구나 휴대폰 승인 없이 쓸 수 있습니다. 등록한 https 주소의 로그인 칸에만 입력되고, 입력할 때마다 감사 기록에 남습니다.",
+    "긴급 차단 중에는 입력·저장·수정이 되지 않고, 삭제만 됩니다.",
 ];
 pub const BROWSER_SITES_EMPTY: &str = "저장된 로그인이 없습니다.";
 pub const BROWSER_SITES_OFF: &str = "로그인 대신 입력 기능(browser_credentials)이 꺼져 있습니다: 저장은 되지만 입력은 되지 않습니다.";
-pub const BROWSER_APPROVALS_TITLE: &str = "기억된 휴대폰 승인";
 
 /// A grantable permission's name in the dialogs.
 pub fn permission_name(p: GrantablePermission) -> &'static str {
@@ -4803,6 +4812,12 @@ pub const AI_MCP_ON_LABEL: &str = "MCP 사용";
 pub const AI_MCP_OFF_NOTE: &str = "▲ MCP가 꺼져 있습니다. 이 에이전트는 다른 에이전트에게 일을 맡기거나 받을 수 없습니다. 새로 등록하는 CLI 프로필은 MCP가 켜진 채로 만들어집니다.";
 /// One click to the reviewed `execProfileModelSet` with only MCP switched on.
 pub const AI_MCP_ON_BUTTON: &str = "MCP 켜기…";
+/// "브라우저 사용" (owner decision 2026-12-17): the agent browser's tools for this agent.
+pub const AI_BROWSER_ON_LABEL: &str = "브라우저 사용";
+/// One click to the reviewed `execProfileModelSet` with MCP and the browser switched on.
+pub const AI_BROWSER_ON_BUTTON: &str = "브라우저 켜기…";
+pub const AI_BROWSER_SWITCHES_OFF: &str = "브라우저 사용은 켜져 있지만 필요한 기능 스위치가 꺼져 있습니다. ‘브라우저 켜기…’로 다시 저장하면 확인 화면에서 함께 켭니다.";
+pub const AI_BROWSER_NOTE: &str = "켜면 이 에이전트가 Bridge의 브라우저로 웹 페이지를 열고, 저장된 로그인으로 로그인할 수 있습니다(값은 에이전트에게 보이지 않습니다). 확인 화면에서 ‘재승인’을 입력하면 필요한 기능 스위치(MCP 서버, 에이전트 브라우저, 로그인 정보 입력, 화면 보기)도 함께 켜집니다. 원격 조작은 켜지지 않습니다. MCP를 켜야 쓸 수 있습니다.";
 pub const AI_MCP_NOTE: &str = "MCP를 켜면 승인 범위가 넓어지므로 확인 화면에서 ‘재승인’ 입력이 필요합니다. 끄는 것은 확인 문구 없이 바로 적용됩니다. MCP를 켠 에이전트는 프로젝트 폴더에 쓸 수 있습니다. 쓰기를 막는 것은 CLI 자체의 승인 요청(휴대폰으로 전달)이고, 같은 폴더에 두 에이전트가 동시에 쓰지 않도록 쓰기 잠금이 있습니다.";
 
 // The agent area of the AI CLI profile screen.
@@ -4993,8 +5008,28 @@ pub fn ai_model_review_lines(r: &ExecModelReview) -> Vec<String> {
             args(&r.model_args)
         ),
         format!("MCP: {} → {}", ai_mcp_text(r.old_mcp), ai_mcp_text(r.mcp)),
-        format!("확인 번호: {}", r.review.as_str()),
     ]
+    .into_iter()
+    .chain(ai_model_review_features_on(r))
+    .chain([format!("확인 번호: {}", r.review.as_str())])
+    .collect()
+}
+
+/// The owner switches a confirmed browser change also turns on (`featuresOn`, owner decision
+/// 2026-12-17), one line; `None` when there are none. Shared with the console.
+pub fn ai_model_review_features_on(r: &ExecModelReview) -> Option<String> {
+    let names: Vec<String> = r
+        .features_on
+        .as_slice()
+        .iter()
+        .map(|f| format!("{}({})", mcp_feature_name(*f), f.as_str()))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "함께 켜지는 기능 스위치: {}. 이 스위치는 전체 설정이라 브라우저를 켠 모든 에이전트에 적용됩니다",
+            names.join(", ")
+        )
+    })
 }
 
 pub fn ai_model_review_warnings(r: &ExecModelReview, again: bool) -> Vec<String> {

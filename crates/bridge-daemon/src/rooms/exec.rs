@@ -136,8 +136,9 @@ enum Kind {
     Disable(String),
     /// ID, labels, the expected digest.
     CwdLabels(String, Vec<String>, [u8; 32]),
-    /// ID, the new agent content (`cwdPolicy`, `model`, `modelArgs`), the expected digest.
-    Content(String, ExecAgentContent, [u8; 32]),
+    /// ID, the new agent content (`cwdPolicy`, `model`, `modelArgs`), the expected digest, and
+    /// what else the review binds (`ExecChange::with_review_extra`).
+    Content(String, ExecAgentContent, [u8; 32], Option<[u8; 32]>),
     /// ID, the new agent metadata (handle, adapter kind, icon), the expected digest.
     Agent(String, ExecAgentRecord, [u8; 32]),
     /// ID, the new icon (`None`: cleared), the expected digest. Merged into the metadata as it
@@ -160,9 +161,31 @@ impl ExecChange {
         confirm: Option<ExecConfirm>,
     ) -> Self {
         Self {
-            kind: Kind::Content(id, content, expected_digest),
+            kind: Kind::Content(id, content, expected_digest, None),
             confirm,
             spec: None,
+        }
+    }
+
+    /// A content change whose review also binds `extra` (the caller's digest of what the
+    /// confirmed change does besides the profile: the owner switches the agent browser turns
+    /// on, with their revision, `admin/ai.rs`). A different `extra` at the confirmation is a
+    /// different review: nothing is written and the owner sees the new one. With it the change is
+    /// always reviewed, even when it keeps the content. No effect on another
+    /// kind of change.
+    pub fn with_review_extra(mut self, extra: [u8; 32]) -> Self {
+        if let Kind::Content(_, _, _, e) = &mut self.kind {
+            *e = Some(extra);
+        }
+        self
+    }
+
+    /// **Tests only**: the extra a content change's review binds.
+    #[cfg(test)]
+    pub(crate) fn review_extra_for_test(&self) -> Option<[u8; 32]> {
+        match &self.kind {
+            Kind::Content(_, _, _, e) => *e,
+            _ => None,
         }
     }
 
@@ -973,10 +996,16 @@ fn review_digest(
 
 /// The review of an agent content change: the update review's digest in a domain of its own, so
 /// that it never confirms a spec update (or the other way round).
-fn agent_review_digest(update_review: &[u8; 32]) -> [u8; 32] {
-    let mut out = Vec::with_capacity(64);
+/// `extra` (see `ExecChange::with_review_extra`) is appended only when given, so every other
+/// review keeps its digest.
+fn agent_review_digest(update_review: &[u8; 32], extra: Option<&[u8; 32]>) -> [u8; 32] {
+    let mut out = Vec::with_capacity(128);
     push_lp(&mut out, b"agettalk-exec-agent-review-v1");
     push_lp(&mut out, update_review);
+    if let Some(e) = extra {
+        push_lp(&mut out, b"extra");
+        push_lp(&mut out, e);
+    }
     sha256(&out)
 }
 
@@ -1565,7 +1594,7 @@ impl ExecBook {
                     content: false,
                 })))
             }
-            Kind::Content(id, content, seen) => {
+            Kind::Content(id, content, seen, extra) => {
                 // `cwdPolicy`, `model`, `modelArgs`, `mcp` (ai-talk-group.md §1.2): inside the
                 // digest, so the profile gets a new one. Only narrowing needs no word: the same
                 // model and template, the policy kept or back to `choices`, and MCP kept or
@@ -1577,12 +1606,15 @@ impl ExecBook {
                 }
                 check_agent_content(content).map_err(room_error)?;
                 let before = old.content().clone();
-                let tightening = *content == before
+                // A change that also turns switches on (`extra`) is always reviewed, even when
+                // the content is kept (owner decision 2026-12-17: saving again offers them).
+                let tightening = extra.is_none()
+                    && (*content == before
                     || ((content.cwd_policy == CwdPolicy::Choices
                         || content.cwd_policy == before.cwd_policy)
                         && content.model == before.model
                         && content.model_args == before.model_args
-                        && mcp_level(content.mcp) <= mcp_level(before.mcp));
+                        && mcp_level(content.mcp) <= mcp_level(before.mcp)));
                 if !tightening {
                     let word = EXEC_REAPPROVE_WORD;
                     let reasons = match old.state() {
@@ -1598,7 +1630,7 @@ impl ExecBook {
                         &[],
                         &reasons,
                         word,
-                    )?);
+                    )?, extra.as_ref());
                     if !confirmed(word, &review) {
                         let o = old.spec();
                         return Ok(ExecPlan::Review(Box::new(ExecReview {
@@ -2644,6 +2676,69 @@ mod tests {
         // Off again: the plain digest, and the record has no `mcp`.
         assert_eq!(book.registry().get(&id).unwrap().digest(), plain);
         assert_eq!(book.records[&id].mcp, None);
+    }
+
+    /// Owner decision 2026-12-17: a change that also turns the browser's switches on (`extra`)
+    /// is always reviewed, even when it keeps the content (browser already on); the review is
+    /// bound to `extra`, so another `extra` at the confirmation is a new review, never a write.
+    #[test]
+    fn a_review_extra_is_always_reviewed_and_bound() {
+        let (book, id) = book_with(spec());
+        let mut book = book;
+        let br = ExecAgentContent {
+            mcp: Some(McpAccess::RW_BROWSER),
+            ..ExecAgentContent::default()
+        };
+        let plain = book.registry().get(&id).unwrap().digest();
+        let first = review(
+            book.plan(
+                &ExecChange::content(id.clone(), br.clone(), plain, None),
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        let confirmed = ExecChange::content(
+            id.clone(),
+            br.clone(),
+            plain,
+            Some(ExecConfirm {
+                word: first.word.into(),
+                review: first.review,
+            }),
+        );
+        book.apply(write(book.plan(&confirmed, &|_| false).unwrap()));
+        let seen = book.registry().get(&id).unwrap().digest();
+        // Kept content, no extra: written at once (nothing to confirm).
+        let same = ExecChange::content(id.clone(), br.clone(), seen, None);
+        assert!(write(book.plan(&same, &|_| false).unwrap()).tightening);
+        // Kept content with an extra: the word.
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let r = review(
+            book.plan(&same.clone().with_review_extra(a), &|_| false)
+                .unwrap(),
+        );
+        assert_eq!(r.word, EXEC_REAPPROVE_WORD);
+        let confirm = |extra| {
+            ExecChange::content(
+                id.clone(),
+                br.clone(),
+                seen,
+                Some(ExecConfirm {
+                    word: r.word.into(),
+                    review: r.review,
+                }),
+            )
+            .with_review_extra(extra)
+        };
+        // Another extra (a switch changed in between): a new review, nothing written.
+        let again = review(book.plan(&confirm(b), &|_| false).unwrap());
+        assert_ne!(again.review, r.review);
+        // The same extra: written, the content (and the digest) as it was.
+        let w = write(book.plan(&confirm(a), &|_| false).unwrap());
+        assert!(!w.changes_content());
+        book.apply(w);
+        assert_eq!(book.registry().get(&id).unwrap().digest(), seen);
     }
 
     /// G5: an update or reapproval of a profile with agent content keeps the content, and its

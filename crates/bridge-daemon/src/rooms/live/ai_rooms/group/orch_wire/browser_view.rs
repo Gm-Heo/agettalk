@@ -26,9 +26,6 @@ use crate::browser::live::{FRAME_EVENT, STATE_EVENT, VIEW_CAPABILITY, ViewPort};
 /// `browser.view.open` and `.close` per device per minute.
 pub(crate) const VIEW_COMMANDS_PER_MINUTE: usize = 60;
 
-/// Announced while the saved-login fill is in effect (the phone turns its card on with it).
-pub(crate) const CREDENTIAL_CAPABILITY: &str = "browser.credential.v1";
-
 /// The rooms' side of the hub.
 pub(crate) struct GroupViewPort {
     pub(crate) live: Weak<Live>,
@@ -104,16 +101,12 @@ impl OrchWire {
     }
 
     /// `hello.capabilities` of the agent browser: `browser.view.v1` while the live view is in
-    /// effect, `browser.credential.v1` while the saved-login fill is.
+    /// effect. `browser.credential.v1` is not announced any more (owner decision 2026-12-17: a
+    /// fill needs no phone approval), so a phone never shows the approval card or list.
     pub(crate) fn browser_capabilities(&self) -> Vec<&'static str> {
         let mut caps = Vec::new();
-        if self.browser.is_some() {
-            if self.live_view_on() {
-                caps.push(VIEW_CAPABILITY);
-            }
-            if self.gate.effective(Feature::BrowserCredentials) && self.site_store.is_some() {
-                caps.push(CREDENTIAL_CAPABILITY);
-            }
+        if self.browser.is_some() && self.live_view_on() {
+            caps.push(VIEW_CAPABILITY);
         }
         caps
     }

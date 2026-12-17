@@ -165,6 +165,18 @@ pub fn lane_mcp_args(cli: LaneCli, url: &str) -> Vec<String> {
     }
 }
 
+/// The arguments that turn the CLI's own browser plugin off for a lane whose token has the
+/// agettalk browser tools (owner decision 2026-12-17: the agent uses the Bridge's browser, whose
+/// logins the Bridge fills, never a browser of its own). Claude Code: `--no-chrome` ("Turn off
+/// Claude in Chrome", a flag without a value, listed by `claude --help` on the owner's PC);
+/// placed before [`lane_mcp_args`]. Codex and Gemini CLI: none (no equivalent option verified).
+pub fn lane_browser_args(cli: LaneCli) -> Vec<String> {
+    match cli {
+        LaneCli::Claude => vec!["--no-chrome".to_owned()],
+        LaneCli::Codex | LaneCli::Gemini => Vec::new(),
+    }
+}
+
 /// `args` with `extra` put in front, or right after the entry file when the profile runs one
 /// through an interpreter (`node cli.js …`): the entry file must stay the first argument
 /// (`exec_profile::classify`), and an option before it would be the interpreter's own.
@@ -347,6 +359,11 @@ impl McpCred {
                 .revoke_session(start.lane_room_id, &old.session_id);
             (start.lane_room_id.to_owned(), old.session_id)
         });
+        // Only when this token really has a browser tool (the profile's `mcp.browser` and
+        // `mcp_browser` in effect now): then the CLI's own browser plugin is turned off.
+        let browser = allowed
+            .iter()
+            .any(|n| Tool::from_name(n).is_some_and(|t| t.is_browser()));
         let binding = Binding {
             lane_room_id: start.lane_room_id.to_owned(),
             session_id: start.session_id.to_owned(),
@@ -374,7 +391,15 @@ impl McpCred {
         drop(token);
         let launch_args = scope
             .cli
-            .map(|cli| lane_mcp_args(cli, &url))
+            .map(|cli| {
+                let mut a = if browser {
+                    lane_browser_args(cli)
+                } else {
+                    Vec::new()
+                };
+                a.extend(lane_mcp_args(cli, &url));
+                a
+            })
             .unwrap_or_default();
         s.live.insert(
             start.lane_room_id.to_owned(),
@@ -1072,8 +1097,41 @@ mod tests {
         ];
         assert_eq!(with(gate(&on), "web"), 15);
         assert_eq!(with(gate(&on), "plain"), 0);
+        // Claude's own browser plugin is off exactly when the token has the browser tools
+        // (owner decision 2026-12-17); before the MCP config, which keeps its one element.
+        let args = |features: Arc<dyn FeatureGate>, profile: &str, cli: LaneCli| {
+            let c = Arc::new(McpCred::new(
+                Arc::new(TokenRegistry::new()),
+                features,
+                Arc::new(Browser),
+            ));
+            c.set_url(Some(URL.into()));
+            let mut sc = scope("a", "p");
+            sc.cli = Some(cli);
+            c.issue(start("l", "s", profile), &sc)
+                .unwrap()
+                .launch_args()
+                .to_vec()
+        };
+        let mut want = vec!["--no-chrome".to_owned()];
+        want.extend(lane_mcp_args(LaneCli::Claude, URL));
+        assert_eq!(args(gate(&on), "web", LaneCli::Claude), want);
+        assert_eq!(
+            args(gate(&on), "plain", LaneCli::Claude),
+            lane_mcp_args(LaneCli::Claude, URL)
+        );
+        assert_eq!(
+            args(gate(&on), "web", LaneCli::Codex),
+            lane_mcp_args(LaneCli::Codex, URL)
+        );
+        assert!(lane_browser_args(LaneCli::Gemini).is_empty());
         on.pop();
         assert_eq!(with(gate(&on), "web"), 0);
+        assert_eq!(
+            args(gate(&on), "web", LaneCli::Claude),
+            lane_mcp_args(LaneCli::Claude, URL),
+            "no browser tool issued: no --no-chrome"
+        );
         // The default flags never give them.
         assert!(!NoMcpProfiles.browser_on("web"));
     }

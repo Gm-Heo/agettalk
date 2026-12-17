@@ -83,6 +83,8 @@ mod seq;
 pub(crate) use approve::SIGN_FAILURES_MAX;
 
 pub(crate) use group::OrchStartup;
+#[cfg(test)]
+pub(crate) use group::SiteStore;
 pub(crate) use seq::AiStream;
 pub(crate) use seq::ClearOutcome;
 pub(crate) use seq::Times;

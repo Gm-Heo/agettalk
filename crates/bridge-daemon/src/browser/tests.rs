@@ -669,7 +669,7 @@ mod fill {
     struct FakeCred {
         refuse: Mutex<Option<CredRefusal>>,
         audits: Mutex<Vec<String>>,
-        /// `prepare` calls (where the owner would be asked).
+        /// `prepare` calls (where the values are read).
         asked: AtomicUsize,
     }
 
@@ -719,7 +719,7 @@ mod fill {
             let refuse = *self.refuse.lock().unwrap();
             Box::pin(async move {
                 match refuse {
-                    Some(CredRefusal::ApprovalPending) | None => {}
+                    Some(CredRefusal::Unavailable) | None => {}
                     Some(r) => return Err(r),
                 }
                 if site != SITE {
@@ -820,12 +820,12 @@ mod fill {
             no_value(&o);
         }
         *fx.c.fill_refusal.lock().unwrap() = None;
-        // The page was checked first: the owner was never asked for these (B6).
+        // The page was checked first: no value was read for these (B6).
         assert_eq!(b.asked.load(Ordering::SeqCst), 0);
-        // The backend's: pending approval, unknown site (not audited).
-        *b.refuse.lock().unwrap() = Some(CredRefusal::ApprovalPending);
+        // The backend's: the store unreadable after the page check, unknown site (not audited).
+        *b.refuse.lock().unwrap() = Some(CredRefusal::Unavailable);
         let o = call(&fx, "lane-1", "s1", Tool::BrowserFillCredential, fill_args("username")).await;
-        assert_eq!(code(&o), Some("browser.cred_approval_pending"));
+        assert_eq!(code(&o), Some("browser.cred_unavailable"));
         *b.refuse.lock().unwrap() = None;
         let o = call(
             &fx,

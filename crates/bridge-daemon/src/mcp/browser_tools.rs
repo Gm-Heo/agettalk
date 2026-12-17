@@ -546,9 +546,9 @@ pub fn description(tool: Tool) -> &'static str {
             "Sign in with a login the owner saved: first focus the user name or password field \
              of the site's login page (browser_focus), then call this with the site id from \
              browser_list_sites and field username or password. The Bridge types the value \
-             itself; you never see it (it is masked in every result). The first use needs the \
-             owner's approval on the phone: if the answer is browser.cred_approval_pending, wait \
-             and try again. After a fill, this tab may load only that site's origins."
+             itself; you never see it (it is masked in every result). It works only on the \
+             site's saved https origins. After a fill, this tab may load only that site's \
+             origins."
         }
         Tool::BrowserScript => {
             "Run a JavaScript expression in the current page (the page's own sandbox, not your \

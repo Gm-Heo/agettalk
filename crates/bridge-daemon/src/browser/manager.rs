@@ -17,7 +17,7 @@
 //! * Every page text (snapshot, title, URL, script result) is scanned for the values the
 //!   Bridge typed into the context (`Redactor`) and framed between nonce markers.
 //! * **Credential fill** (`browser_fill_credential`, step 5): the backend (`super::cred`) checks
-//!   the agent, the feature, the lock and the approval and gives the value; the page is checked
+//!   the agent's browser permission, the feature and the lock and gives the value; the page is checked
 //!   (`Page::fill_check`); then, **before anything is typed**, the context is locked to the
 //!   site (its request hook and its own egress proxy, `ContextLock`: open connections to
 //!   other origins are cut, WebSocket included) and both of the site's values join the context's
@@ -299,6 +299,12 @@ impl BrowserManager {
     /// The saved logins' backend (once).
     pub fn set_cred_backend(&self, backend: Arc<dyn CredBackend>) {
         let _ = self.cred.set(backend);
+    }
+
+    /// **Tests only**: the saved logins' backend as set.
+    #[cfg(test)]
+    pub(crate) fn cred_backend_for_test(&self) -> Option<Arc<dyn CredBackend>> {
+        self.cred.get().cloned()
     }
 
     /// Which lane sessions are live. Until set, none is (fail closed).
@@ -831,7 +837,7 @@ impl BrowserManager {
             }
             cred_refusal(r)
         };
-        // The page first: the owner is never asked for a fill the page would refuse.
+        // The page first: no value is read for a fill the page would refuse.
         let pre = match b.page_plan(Arc::new(caller.clone()), site.clone(), field).await {
             Ok(p) => p,
             Err(r) => return refused_early(r),

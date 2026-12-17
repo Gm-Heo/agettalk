@@ -5,10 +5,15 @@
 //!   are set) and every remembered approval.
 //! * `browserSiteAdd` / `browserSiteEdit`: the origins are parsed and normalised
 //!   (`bridge_browser::origin::SitePattern`: https only in this build, `*.domain` for subdomains,
-//!   never a public suffix); `tosChecked` must be true; the agents must be execution profiles
-//!   of the registry. Refused during the emergency lock (`configLocked`). An edit is compare and
-//!   set on the revision (`itemNotFound` when it changed); a `null` value keeps the stored one.
-//! * `browserSiteRemove` / `browserApprovalRevoke`: narrow, allowed during the lock.
+//!   never a public suffix); `tosChecked` must be true. `allowedAgents` is accepted and ignored
+//!   (owner decision 2026-12-17: any agent whose profile has the browser may use any saved site;
+//!   the record keeps an empty list). Refused during the emergency lock (`configLocked`). An edit
+//!   is compare and set on the revision (`itemNotFound` when it changed); a `null` value keeps
+//!   the stored one.
+//! * `browserSiteRemove` / `browserApprovalRevoke`: narrow, allowed during the lock. The
+//!   remembered phone approvals are not used any more (owner decision 2026-12-17: a fill needs no
+//!   approval); `browserApprovalRevoke` and the list's `approvals` stay for wire compatibility
+//!   (they can only take old records away).
 //!
 //! Audit: `configChanged browserSite=<id> change=added|edited|removed` and
 //! `browserCredentialApproval approval=<id> change=revoked by=pc`; never a value, a label or an
@@ -57,21 +62,18 @@ fn saved(change: ConfigDone) -> CommandResult {
     }))
 }
 
-/// What the PC typed, checked: the normalised origins, the also-allowed origins and agents.
+/// What the PC typed, checked: the normalised origins and the also-allowed origins.
 struct Checked {
     label: String,
     origins: Vec<String>,
     also_allow: Vec<String>,
-    agents: Vec<String>,
 }
 
 /// The rules of the module docs. `Err`: the code to answer.
 fn check(
-    bridge: &BridgeHandle,
     label: &SiteLabel,
     origins: &[SiteOrigin],
     also_allow: &[SiteOrigin],
-    agents: &[ExecProfileId],
     tos_checked: bool,
 ) -> Result<Checked, ErrorCode> {
     if !tos_checked || !bridge_rooms::browser_cred::label_ok(label.as_str()) || origins.is_empty() {
@@ -99,24 +101,10 @@ fn check(
         }
         also.push(s);
     }
-    let mut ids = Vec::new();
-    {
-        let Some(g) = bridge.rooms().lock() else {
-            return Err(ErrorCode::Internal);
-        };
-        for a in agents {
-            if g.exec().registry().get(a.as_str()).is_none() || ids.contains(&a.as_str().to_owned())
-            {
-                return Err(ErrorCode::InvalidSetting);
-            }
-            ids.push(a.as_str().to_owned());
-        }
-    }
     Ok(Checked {
         label: label.as_str().to_owned(),
         origins: norm,
         also_allow: also,
-        agents: ids,
     })
 }
 
@@ -145,11 +133,9 @@ pub(super) fn change(bridge: &BridgeHandle, cmd: &Command) -> Option<Task> {
                 return Some(Box::pin(async { error(ErrorCode::ConfigLocked) }));
             }
             let c = match check(
-                bridge,
                 &a.label,
                 a.origins.as_slice(),
                 a.also_allow_origins.as_slice(),
-                a.allowed_agents.as_slice(),
                 a.tos_checked,
             ) {
                 Ok(c) => c,
@@ -171,7 +157,7 @@ pub(super) fn change(bridge: &BridgeHandle, cmd: &Command) -> Option<Task> {
                 origins: c.origins,
                 username: secret(&a.username),
                 password: secret(&a.password),
-                allowed_agents: c.agents,
+                allowed_agents: Vec::new(),
                 flags: BrowserSiteFlags {
                     headed: a.headed,
                     http_allowed: false,
@@ -210,11 +196,9 @@ pub(super) fn change(bridge: &BridgeHandle, cmd: &Command) -> Option<Task> {
                 return Some(Box::pin(async { error(ErrorCode::ConfigLocked) }));
             }
             let c = match check(
-                bridge,
                 &e.label,
                 e.origins.as_slice(),
                 e.also_allow_origins.as_slice(),
-                e.allowed_agents.as_slice(),
                 e.tos_checked,
             ) {
                 Ok(c) => c,
@@ -250,7 +234,7 @@ pub(super) fn change(bridge: &BridgeHandle, cmd: &Command) -> Option<Task> {
                     origins: c.origins,
                     username,
                     password,
-                    allowed_agents: c.agents,
+                    allowed_agents: Vec::new(),
                     flags: BrowserSiteFlags {
                         headed: e.headed,
                         http_allowed: false,

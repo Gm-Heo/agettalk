@@ -59,7 +59,7 @@ use bridge_admin::proto::{
 };
 use bridge_admin::proto::{ScheduleAdminView, ScheduleListView, ScheduleRef};
 use bridge_admin::proto::{
-    BROWSER_SITE_REMOVE_WORD, BROWSER_SITE_SAVE_WORD, BrowserApprovalRef, BrowserApprovalView,
+    BROWSER_SITE_REMOVE_WORD, BROWSER_SITE_SAVE_WORD,
     BrowserSiteAdd, BrowserSiteEdit, BrowserSiteListView, BrowserSiteRef, BrowserSiteView,
     SiteSecret,
 };
@@ -153,11 +153,13 @@ impl ConfigScreen {
             ConfigScreen::Rooms => &[ConfigScreen::Rooms],
             ConfigScreen::Network => &[ConfigScreen::Network, ConfigScreen::ServerKeys],
             ConfigScreen::DevicePermissions => &[],
-            // The agent area reads the agents (`aiParticipantsList`) and the model catalogs.
+            // The agent area reads the agents (`aiParticipantsList`), the model catalogs, and the
+            // MCP status (whether the browser's switches are on, owner decision 2026-12-17).
             ConfigScreen::ExecProfiles => &[
                 ConfigScreen::ExecProfiles,
                 ConfigScreen::AiParticipants,
                 ConfigScreen::AiModels,
+                ConfigScreen::Mcp,
             ],
             ConfigScreen::AiChat => &[
                 ConfigScreen::AiSettings,
@@ -173,8 +175,8 @@ impl ConfigScreen {
             ConfigScreen::McpDetect => &[ConfigScreen::McpDetect],
             ConfigScreen::McpPreview => &[ConfigScreen::McpPreview],
             ConfigScreen::Schedules => &[ConfigScreen::Schedules],
-            // The form picks agents from the participants.
-            ConfigScreen::BrowserSites => &[ConfigScreen::BrowserSites, ConfigScreen::AiParticipants],
+            // No agents in the form any more (owner decision 2026-12-17).
+            ConfigScreen::BrowserSites => &[ConfigScreen::BrowserSites],
             ConfigScreen::Activity => &[ConfigScreen::Activity, ConfigScreen::Retention],
             ConfigScreen::Retention => &[ConfigScreen::Retention],
             ConfigScreen::ServerKeys => &[ConfigScreen::ServerKeys],
@@ -937,7 +939,6 @@ pub enum ConfigChange {
     BrowserSiteAdd(BrowserSiteAdd),
     BrowserSiteEdit(BrowserSiteEdit),
     BrowserSiteRemove(BrowserSiteRef),
-    BrowserApprovalRevoke(BrowserApprovalRef),
     SchedulePause(ScheduleRef),
     ScheduleResume(ScheduleRef),
     ScheduleDelete(ScheduleRef),
@@ -1073,8 +1074,7 @@ impl ConfigChange {
             | ConfigChange::ScheduleDelete(_) => ConfigScreen::Schedules,
             ConfigChange::BrowserSiteAdd(_)
             | ConfigChange::BrowserSiteEdit(_)
-            | ConfigChange::BrowserSiteRemove(_)
-            | ConfigChange::BrowserApprovalRevoke(_) => ConfigScreen::BrowserSites,
+            | ConfigChange::BrowserSiteRemove(_) => ConfigScreen::BrowserSites,
         }
     }
 
@@ -1129,7 +1129,6 @@ impl ConfigChange {
             ConfigChange::BrowserSiteAdd(a) => Command::BrowserSiteAdd(a),
             ConfigChange::BrowserSiteEdit(e) => Command::BrowserSiteEdit(e),
             ConfigChange::BrowserSiteRemove(r) => Command::BrowserSiteRemove(r),
-            ConfigChange::BrowserApprovalRevoke(r) => Command::BrowserApprovalRevoke(r),
         }
     }
 }
@@ -1354,18 +1353,15 @@ enum Target {
     /// Step 5: save a new login. The user name and the password are typed in the dialog.
     BrowserSiteAdd {
         draft: Box<SiteDraft>,
-        agent_names: Vec<String>,
     },
     /// Step 5: change a listed login; each value is typed only when it changes.
     BrowserSiteEdit {
         view: Box<BrowserSiteView>,
         draft: Box<SiteDraft>,
-        agent_names: Vec<String>,
         new_username: bool,
         new_password: bool,
     },
     BrowserSiteRemove(Box<BrowserSiteView>),
-    BrowserApprovalRevoke(Box<BrowserApprovalView>),
 }
 
 impl Target {
@@ -1460,7 +1456,7 @@ impl Target {
             Target::Schedule { action, .. } => action.loosens(),
             // Step 5: saving a login widens what an agent can do; removing only narrows.
             Target::BrowserSiteAdd { .. } | Target::BrowserSiteEdit { .. } => true,
-            Target::BrowserSiteRemove(_) | Target::BrowserApprovalRevoke(_) => false,
+            Target::BrowserSiteRemove(_) => false,
         }
     }
 
@@ -1512,8 +1508,7 @@ impl Target {
             Target::Schedule { .. } => ConfigScreen::Schedules,
             Target::BrowserSiteAdd { .. }
             | Target::BrowserSiteEdit { .. }
-            | Target::BrowserSiteRemove(_)
-            | Target::BrowserApprovalRevoke(_) => ConfigScreen::BrowserSites,
+            | Target::BrowserSiteRemove(_) => ConfigScreen::BrowserSites,
         }
     }
 
@@ -2086,8 +2081,14 @@ impl ConfigTarget {
     /// Ask for the review of a new folder policy and model of a listed agent (inside the
     /// digest). Nothing is changed by this send.
     pub fn ai_model_set(form: &ModelForm) -> Result<Self, Vec<String>> {
+        Self::ai_model_set_with(form, false)
+    }
+
+    /// [`Self::ai_model_set`]; `keep`: an unchanged form is sent too (the browser kept on while
+    /// a switch it needs is off: Bridge reviews the switches, owner decision 2026-12-17).
+    fn ai_model_set_with(form: &ModelForm, keep: bool) -> Result<Self, Vec<String>> {
         let draft = form.validate()?;
-        if !form.changed(&draft) {
+        if !keep && !form.changed(&draft) {
             return Err(vec![text::AI_MODEL_UNCHANGED.to_owned()]);
         }
         Ok(ConfigTarget::listed(
@@ -2165,6 +2166,26 @@ impl ConfigTarget {
         let mut form = ModelForm::new(view, listed_in);
         form.mcp_on = true;
         Self::ai_model_set(&form)
+    }
+
+    /// The one-click "브라우저 켜기" of a listed CLI agent (owner decision 2026-12-17): its
+    /// content as listed with MCP and the browser on, through the same reviewed
+    /// `execProfileModelSet`; Bridge's review also lists the owner switches it turns on. Also
+    /// for an agent whose browser is on already: sent unchanged, Bridge reviews the switches
+    /// still off (or saves at once when none is). Refused
+    /// for a `generic` agent.
+    pub fn ai_browser_on(
+        view: &AiParticipantView,
+        listed_in: Option<InstanceId>,
+    ) -> Result<Self, Vec<String>> {
+        let mut form = ModelForm::new(view, listed_in);
+        form.mcp_on = true;
+        if !form.browser_allowed() {
+            return Err(vec![text::AI_BROWSER_NOTE.to_owned()]);
+        }
+        let keep = form.browser_on;
+        form.browser_on = true;
+        Self::ai_model_set_with(&form, keep)
     }
 
     // -------------------------------------------------------------- P3g2: MCP connection
@@ -2332,16 +2353,14 @@ impl ConfigTarget {
 
     /// P4e: pause, resume or delete a listed schedule. `Err`: the action doesn't fit its state
     /// (the reason to show, [`crate::schedule::allowed`]). The PC never approves a schedule.
-    /// Step 5: save a new login from a checked form. `agent_names`: shown for each agent.
+    /// Step 5: save a new login from a checked form.
     pub fn browser_site_add(
         draft: SiteDraft,
-        agent_names: Vec<String>,
         run: Option<InstanceId>,
     ) -> Self {
         ConfigTarget::listed(
             Target::BrowserSiteAdd {
                 draft: Box::new(draft),
-                agent_names,
             },
             run,
         )
@@ -2351,7 +2370,6 @@ impl ConfigTarget {
     pub fn browser_site_edit(
         view: &BrowserSiteView,
         draft: SiteDraft,
-        agent_names: Vec<String>,
         new_username: bool,
         new_password: bool,
         run: Option<InstanceId>,
@@ -2360,7 +2378,6 @@ impl ConfigTarget {
             Target::BrowserSiteEdit {
                 view: Box::new(view.clone()),
                 draft: Box::new(draft),
-                agent_names,
                 new_username,
                 new_password,
             },
@@ -2370,10 +2387,6 @@ impl ConfigTarget {
 
     pub fn browser_site_remove(view: &BrowserSiteView, run: Option<InstanceId>) -> Self {
         ConfigTarget::listed(Target::BrowserSiteRemove(Box::new(view.clone())), run)
-    }
-
-    pub fn browser_approval_revoke(view: &BrowserApprovalView, run: Option<InstanceId>) -> Self {
-        ConfigTarget::listed(Target::BrowserApprovalRevoke(Box::new(view.clone())), run)
     }
 
     pub fn schedule(
@@ -2634,7 +2647,6 @@ impl ConfigDialog {
             Target::BrowserSiteAdd { .. } => "로그인 저장",
             Target::BrowserSiteEdit { .. } => "로그인 수정",
             Target::BrowserSiteRemove(_) => "로그인 삭제",
-            Target::BrowserApprovalRevoke(_) => "로그인 승인 취소",
         }
     }
 
@@ -2696,7 +2708,6 @@ impl ConfigDialog {
             Target::Schedule { action, .. } => text::schedule_action_confirm(*action),
             Target::BrowserSiteAdd { .. } | Target::BrowserSiteEdit { .. } => "저장",
             Target::BrowserSiteRemove(_) => "삭제",
-            Target::BrowserApprovalRevoke(_) => "승인 취소",
         }
     }
 
@@ -2788,17 +2799,16 @@ impl ConfigDialog {
             Target::McpTokenRevoke(agent) => text::mcp_token_revoke_lines(agent),
             Target::McpReview { review, .. } => text::mcp_review_lines(review),
             Target::Schedule { view, action } => text::schedule_dialog_lines(view, *action),
-            Target::BrowserSiteAdd { draft, agent_names } => {
-                crate::browser_site::save_lines(draft, None, agent_names)
+            Target::BrowserSiteAdd { draft } => {
+                crate::browser_site::save_lines(draft, None)
             }
             Target::BrowserSiteEdit {
                 view,
                 draft,
-                agent_names,
                 new_username,
                 new_password,
             } => {
-                let mut out = crate::browser_site::save_lines(draft, Some(view), agent_names);
+                let mut out = crate::browser_site::save_lines(draft, Some(view));
                 out.push(format!(
                     "사용자 이름: {} · 비밀번호: {}",
                     if *new_username { "새로 입력" } else { "그대로" },
@@ -2807,7 +2817,6 @@ impl ConfigDialog {
                 out
             }
             Target::BrowserSiteRemove(view) => crate::browser_site::remove_lines(view),
-            Target::BrowserApprovalRevoke(view) => crate::browser_site::revoke_lines(view),
         }
     }
 
@@ -3116,7 +3125,6 @@ impl ConfigDialog {
                 text::BROWSER_SITE_REMOVE_PROMPT,
                 BROWSER_SITE_REMOVE_WORD,
             )],
-            Target::BrowserApprovalRevoke(_) => Vec::new(),
         }
     }
 
@@ -3381,7 +3389,8 @@ impl ConfigDialog {
                 origins: Bounded::new(draft.origins.clone()).ok()?,
                 username: self.site_secret(0)?,
                 password: self.site_secret(1)?,
-                allowed_agents: Bounded::new(draft.agents.clone()).ok()?,
+                // Ignored by the daemon (owner decision 2026-12-17).
+                allowed_agents: Bounded::new(Vec::new()).ok()?,
                 headed: draft.headed,
                 also_allow_origins: Bounded::new(draft.also_allow.clone()).ok()?,
                 tos_checked: true,
@@ -3411,7 +3420,7 @@ impl ConfigDialog {
                     origins: Bounded::new(draft.origins.clone()).ok()?,
                     username,
                     password,
-                    allowed_agents: Bounded::new(draft.agents.clone()).ok()?,
+                    allowed_agents: Bounded::new(Vec::new()).ok()?,
                     headed: draft.headed,
                     also_allow_origins: Bounded::new(draft.also_allow.clone()).ok()?,
                     tos_checked: true,
@@ -3420,11 +3429,6 @@ impl ConfigDialog {
             Target::BrowserSiteRemove(view) => ConfigChange::BrowserSiteRemove(BrowserSiteRef {
                 site_id: view.site_id.clone(),
             }),
-            Target::BrowserApprovalRevoke(view) => {
-                ConfigChange::BrowserApprovalRevoke(BrowserApprovalRef {
-                    approval_id: view.approval_id.clone(),
-                })
-            }
         })
     }
 }

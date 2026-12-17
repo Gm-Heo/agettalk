@@ -2,20 +2,21 @@
 //! (`admin_view::config::ConfigDialog`): its lines and warnings are printed and its prompts
 //! asked in the same order.
 //!
-//! - `browser-site list`: every saved login (never a value) and the remembered phone approvals.
-//! - `browser-site add --label <이름> --origin <주소>... --agent <프로필 ID>... [--also-allow
+//! - `browser-site list`: every saved login (never a value).
+//! - `browser-site add --label <이름> --origin <주소>... [--also-allow
 //!   <주소>...] [--headed] --tos-checked`: the user name and the password are typed masked
-//!   (never an argument, a file or the environment), then `로그인 저장`.
+//!   (never an argument, a file or the environment), then `로그인 저장`. Any agent whose profile
+//!   has the browser may use it (owner decision 2026-12-17): `--agent <ID>` of older scripts is
+//!   accepted and ignored.
 //! - `browser-site edit <사이트 ID> [the same options] [--new-username] [--new-password]`: an
 //!   option that is not given keeps the listed value; a value is typed only when asked to.
 //! - `browser-site remove <사이트 ID>`: `로그인 삭제` typed.
-//! - `browser-site revoke <승인 ID>`: a remembered approval, ended at once.
 
 use admin_view::browser_site::{self, SiteForm};
 use admin_view::config::ConfigTarget;
 use admin_view::text;
 use bridge_admin::proto::{
-    BrowserSiteId, BrowserSiteListView, Command, Empty, ExecProfileId, OkResult, ReadResult,
+    BrowserSiteId, BrowserSiteListView, Command, Empty, OkResult, ReadResult,
 };
 use bridge_admin::transport::{Reply, RequestError, Session};
 
@@ -25,7 +26,7 @@ use crate::render::{self, Shown};
 use crate::run::{Ctx, T};
 
 const NOTHING_SENT: &str = "아무것도 보내지 않았습니다.";
-pub const USAGE: &str = "browser-site list | add --label <이름> --origin <주소>... --agent <프로필 ID>... [--also-allow <주소>...] [--headed] --tos-checked | edit <사이트 ID> [같은 옵션] [--new-username] [--new-password] | remove <사이트 ID> | revoke <승인 ID>";
+pub const USAGE: &str = "browser-site list | add --label <이름> --origin <주소>... [--also-allow <주소>...] [--headed] --tos-checked | edit <사이트 ID> [같은 옵션] [--new-username] [--new-password] | remove <사이트 ID>";
 
 /// What `edit` changes: `None` keeps the listed value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,7 +34,6 @@ pub struct SiteOptions {
     pub label: Option<String>,
     pub origins: Vec<String>,
     pub also_allow: Vec<String>,
-    pub agents: Vec<ExecProfileId>,
     pub headed: Option<bool>,
     pub tos_checked: bool,
     pub new_username: bool,
@@ -46,7 +46,6 @@ pub enum BrowserSiteCmd {
     Add(SiteOptions),
     Edit(BrowserSiteId, SiteOptions),
     Remove(BrowserSiteId),
-    Revoke(String),
 }
 
 fn options(words: &[&str], edit: bool) -> Result<SiteOptions, String> {
@@ -72,10 +71,9 @@ fn options(words: &[&str], edit: bool) -> Result<SiteOptions, String> {
                 o.also_allow.push(value(i)?);
                 i += 1;
             }
+            // Accepted and ignored (owner decision 2026-12-17: no per-site agent list).
             "--agent" => {
-                let v = value(i)?;
-                o.agents
-                    .push(ExecProfileId::new(v).map_err(|_| "에이전트는 AI CLI 프로필 ID입니다")?);
+                value(i)?;
                 i += 1;
             }
             "--headed" => o.headed = Some(true),
@@ -106,7 +104,6 @@ pub fn parse(words: &[&str]) -> Result<BrowserSiteCmd, String> {
         ["add", rest @ ..] => BrowserSiteCmd::Add(options(rest, false)?),
         ["edit", id, rest @ ..] => BrowserSiteCmd::Edit(site(id)?, options(rest, true)?),
         ["remove", id] => BrowserSiteCmd::Remove(site(id)?),
-        ["revoke", id] => BrowserSiteCmd::Revoke((*id).to_owned()),
         _ => return Err(USAGE.to_owned()),
     })
 }
@@ -167,15 +164,6 @@ pub fn list_lines(v: &BrowserSiteListView) -> Vec<String> {
             out.push(format!("  입력 뒤 허용 {}", o.as_str()));
         }
         out.push(format!(
-            "  에이전트 {}",
-            site.allowed_agents
-                .as_slice()
-                .iter()
-                .map(|a| a.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-        out.push(format!(
             "  사용자 이름 {} · 비밀번호 {}",
             if site.has_username {
                 "있음"
@@ -187,17 +175,6 @@ pub fn list_lines(v: &BrowserSiteListView) -> Vec<String> {
             } else {
                 "없음"
             }
-        ));
-    }
-    out.push(format!("[{}]", text::BROWSER_APPROVALS_TITLE));
-    for a in v.approvals.as_slice() {
-        out.push(format!(
-            "{} 사이트 {} 에이전트 {} 기기 {} 만료 {}",
-            a.approval_id.as_str(),
-            a.site_id.as_str(),
-            a.agent_id.as_str(),
-            a.device_id,
-            text::unix_time(a.expires_at)
         ));
     }
     out
@@ -215,13 +192,12 @@ pub async fn run(cmd: &BrowserSiteCmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Co
                 label: o.label.clone().unwrap_or_default(),
                 origins: o.origins.join("\n"),
                 also_allow: o.also_allow.join("\n"),
-                agents: o.agents.clone(),
                 headed: o.headed.unwrap_or(false),
                 tos_checked: o.tos_checked,
             };
             match browser_site::check(&form) {
                 Ok(draft) => {
-                    let target = ConfigTarget::browser_site_add(draft, Vec::new(), run);
+                    let target = ConfigTarget::browser_site_add(draft, run);
                     confirm_and_send_with(ctx, s, target, None).await
                 }
                 Err(problems) => ctx.show(&not_run(problems)),
@@ -248,9 +224,6 @@ pub async fn run(cmd: &BrowserSiteCmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Co
             if !o.also_allow.is_empty() {
                 form.also_allow = o.also_allow.join("\n");
             }
-            if !o.agents.is_empty() {
-                form.agents = o.agents.clone();
-            }
             if let Some(h) = o.headed {
                 form.headed = h;
             }
@@ -260,7 +233,6 @@ pub async fn run(cmd: &BrowserSiteCmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Co
                     let target = ConfigTarget::browser_site_edit(
                         view,
                         draft,
-                        Vec::new(),
                         o.new_username,
                         o.new_password,
                         run,
@@ -283,27 +255,6 @@ pub async fn run(cmd: &BrowserSiteCmd, ctx: &mut Ctx<'_>, s: &mut Session) -> Co
                 None => ctx.show(&not_run(vec![format!(
                     "저장된 로그인에 {} 이 없습니다.",
                     id.as_str()
-                )])),
-            }
-        }
-        BrowserSiteCmd::Revoke(id) => {
-            let listed = match list(ctx, s).await {
-                Ok(v) => v,
-                Err(code) => return code,
-            };
-            match listed
-                .approvals
-                .as_slice()
-                .iter()
-                .find(|a| a.approval_id.as_str() == id)
-            {
-                Some(view) => {
-                    let target = ConfigTarget::browser_approval_revoke(view, run);
-                    confirm_and_send_with(ctx, s, target, None).await
-                }
-                None => ctx.show(&not_run(vec![format!(
-                    "기억된 승인에 {} 이 없습니다.",
-                    text::safe_name(id)
                 )])),
             }
         }
