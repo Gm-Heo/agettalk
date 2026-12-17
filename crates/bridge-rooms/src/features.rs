@@ -125,6 +125,23 @@ pub const BROWSER_LIVE_VIEW: bool = true;
 /// Gate tests: no row yet. Plus [`BROWSER_LIVE_VIEW`].
 pub const BROWSER_REMOTE_CONTROL: bool = false;
 
+// The agent desktop VM (docs/design/agent-desktop-vm.md). **On in this build (owner decision
+// 2026-12-17: the owner wants to use it)**; owner switches default off, and turning an agent's
+// `mcp.desktop` on turns them on in the same confirmed step (like the browser).
+
+/// MCP desktop tools for agent runs (`desktop_*`): screen and input of the one Hyper-V VM that
+/// the VM helper service made, through the helper's pipe. One driver at a time.
+///
+/// Gate tests: no row in `SECURITY_REQUIREMENTS.md` yet. To cover: run tokens of `mcp.desktop`
+/// profiles only, the emergency lock refuses every call, one agent at a time (busy for others),
+/// the owner's remote control refuses agent calls, closed arguments (no path, program or VM
+/// name), non-ASCII text refused (not typed wrongly). Plus [`MCP_SERVER`].
+pub const MCP_DESKTOP: bool = true;
+/// Live view and remote control of the desktop VM on the phone (frames in memory only).
+///
+/// Gate tests: no row yet. Plus [`MCP_DESKTOP`].
+pub const DESKTOP_LIVE_VIEW: bool = true;
+
 /// One gated feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Feature {
@@ -142,10 +159,12 @@ pub enum Feature {
     BrowserCredentials,
     BrowserLiveView,
     BrowserRemoteControl,
+    McpDesktop,
+    DesktopLiveView,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 14] = [
+    pub const ALL: [Feature; 16] = [
         Feature::McpServer,
         Feature::McpRead,
         Feature::McpPost,
@@ -160,6 +179,8 @@ impl Feature {
         Feature::BrowserCredentials,
         Feature::BrowserLiveView,
         Feature::BrowserRemoteControl,
+        Feature::McpDesktop,
+        Feature::DesktopLiveView,
     ];
 
     /// Stable name (settings, audit).
@@ -180,6 +201,8 @@ impl Feature {
             Feature::BrowserCredentials => "browser_credentials",
             Feature::BrowserLiveView => "browser_live_view",
             Feature::BrowserRemoteControl => "browser_remote_control",
+            Feature::McpDesktop => "mcp_desktop",
+            Feature::DesktopLiveView => "desktop_live_view",
         }
     }
 
@@ -192,7 +215,9 @@ impl Feature {
             | Feature::McpScheduleDraft
             | Feature::McpApprovalRequest
             | Feature::CliRegAutoApply
-            | Feature::McpBrowser => Some(Feature::McpServer),
+            | Feature::McpBrowser
+            | Feature::McpDesktop => Some(Feature::McpServer),
+            Feature::DesktopLiveView => Some(Feature::McpDesktop),
             Feature::BrowserCredentials | Feature::BrowserLiveView => Some(Feature::McpBrowser),
             Feature::BrowserRemoteControl => Some(Feature::BrowserLiveView),
             Feature::Delegation => Some(Feature::McpRead),
@@ -217,6 +242,8 @@ impl Feature {
             Feature::BrowserCredentials => 11,
             Feature::BrowserLiveView => 12,
             Feature::BrowserRemoteControl => 13,
+            Feature::McpDesktop => 14,
+            Feature::DesktopLiveView => 15,
         }
     }
 }
@@ -238,6 +265,8 @@ pub fn build_enabled(feature: Feature) -> bool {
         Feature::BrowserCredentials => BROWSER_CREDENTIALS,
         Feature::BrowserLiveView => BROWSER_LIVE_VIEW,
         Feature::BrowserRemoteControl => BROWSER_REMOTE_CONTROL,
+        Feature::McpDesktop => MCP_DESKTOP,
+        Feature::DesktopLiveView => DESKTOP_LIVE_VIEW,
     }
 }
 
@@ -310,6 +339,27 @@ mod tests {
         Feature::BrowserRemoteControl,
     ];
 
+    /// The desktop VM's gates are on; the live view needs the desktop tools, which need MCP.
+    #[test]
+    fn desktop_gates_and_chain() {
+        assert_eq!(Feature::McpDesktop.as_str(), "mcp_desktop");
+        assert_eq!(Feature::DesktopLiveView.as_str(), "desktop_live_view");
+        assert!(build_enabled(Feature::McpDesktop) && build_enabled(Feature::DesktopLiveView));
+        let chain = [Feature::McpServer, Feature::McpDesktop, Feature::DesktopLiveView];
+        let t = all_on();
+        for (i, off) in chain.iter().enumerate() {
+            let mut t2 = t;
+            t2.set(*off, false);
+            for (j, f) in chain.iter().enumerate() {
+                assert_eq!(effective_with(*f, &t2, all_built), j < i, "{}", f.as_str());
+            }
+        }
+        // Independent of the browser's switches.
+        let mut t3 = t;
+        t3.set(Feature::McpBrowser, false);
+        assert!(effective_with(Feature::DesktopLiveView, &t3, all_built));
+    }
+
     /// Owner decision 2026-12-10: every build gate is on, except browser remote control (below).
     /// The owner's switches still decide: with every switch off (the default) nothing is in
     /// effect; with every switch on, all is.
@@ -367,7 +417,9 @@ mod tests {
             | Feature::McpBrowser
             | Feature::BrowserCredentials
             | Feature::BrowserLiveView
-            | Feature::BrowserRemoteControl => (),
+            | Feature::BrowserRemoteControl
+            | Feature::McpDesktop
+            | Feature::DesktopLiveView => (),
         };
     }
 

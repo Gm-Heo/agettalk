@@ -331,6 +331,13 @@ String? talkOrchErrorLabel(String code) => switch (code) {
   'browser.gone' => '브라우저가 닫혔습니다',
   'browser.timeout' => '페이지가 늦게 답했습니다',
   'browser.no_tab' => '탭이 닫혔습니다',
+  // 에이전트 데스크톱 VM 조작(`desktop-vm`).
+  'desktop.text_not_ascii' => 'VM에는 아직 영문·숫자·기호만 입력할 수 있습니다',
+  'desktop.vm_off' => 'VM이 꺼져 있습니다',
+  'desktop.helper_off' => 'PC의 VM 도우미가 꺼져 있습니다',
+  'desktop.no_frame' => 'VM 화면을 받은 뒤 다시 조작하세요',
+  'desktop.bad_argument' => 'VM 화면 밖을 눌렀습니다',
+  'desktop.failed' => 'VM이 입력을 받지 못했습니다',
   _ => null,
 };
 

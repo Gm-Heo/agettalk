@@ -170,12 +170,14 @@ version = "0.1.0"
 dependencies = [
  "admin-view",
  "bridge-admin",
+ "bridge-vm",
  "eframe",
  "qrcode",
  "serde_json",
  "tokio",
  "tray-icon",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -735,6 +737,7 @@ dependencies = [
  "bridge-rooms",
  "bridge-security",
  "bridge-storage",
+ "bridge-vm",
  "futures-util",
  "hyper",
  "hyper-util",
@@ -873,6 +876,22 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "bridge-vm"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bridge-browser",
+ "getrandom 0.4.3",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.21",
  "windows-sys 0.61.2",
  "zeroize",
 ]

@@ -98,7 +98,9 @@ Installer behavior:
 
 - **Install for the current user only** (`PrivilegesRequired=lowest`): no administrator rights, no Windows service, no driver. Default location
   `%LOCALAPPDATA%\Programs\agettalk`. Installing into the data folder (`%LOCALAPPDATA%\AGETTALK`) or inside or around it is refused.
-- Installs: `agettalk-bridge.exe`, `agettalk-admin.exe`, `agettalk-desktop.exe`, `README.md`, licenses
+- Installs: `agettalk-bridge.exe`, `agettalk-admin.exe`, `agettalk-desktop.exe`, `agettalk-vm-helper.exe` (only copied: the GUI's
+  "데스크톱 VM" screen installs it as a service under `%ProgramFiles%` with one administrator prompt, and only if its SHA-256
+  matches the one `build.ps1` built into the GUI; a GUI from a plain `cargo build` cannot install it), `README.md`, licenses
   (`LICENSE-MIT`, `LICENSE-APACHE`, `THIRD_PARTY.md`, the LICENSE files under `third_party\*` and the oracledb `NOTICE.txt`),
   `docs\INSTALL.md`, `RECOVERY.md`, `NETWORK.md`, and the Korean guide `AFTER-INSTALL-ko.txt`. There is no icon (`.ico`) yet, so the default icon is used
   (the G8 step of the GUI design).

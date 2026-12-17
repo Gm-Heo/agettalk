@@ -33,8 +33,11 @@ use bridge_rooms::exec_profile::ExecProfileState;
 use bridge_rooms::mcp_reg::AdapterId;
 
 use self::logic::{Agent, Live, LiveProbe, adapter_of_kind};
+#[cfg(test)]
+pub(crate) use self::logic::browser_switches_off;
 pub(crate) use self::logic::{
-    McpRegEnv, World, browser_switches_digest, browser_switches_off, browser_switches_on,
+    McpRegEnv, World, browser_switches_digest, browser_switches_on,
+    needed_switches, switches_off,
     default_home, lane_config,
 };
 use super::map::internal;

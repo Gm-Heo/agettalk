@@ -3541,6 +3541,9 @@ pub struct AiMcpAccess {
     pub on: bool,
     pub rw: bool,
     pub browser: bool,
+    /// `desktop` (2026-12-17, design `agent-desktop-vm.md`): the desktop VM tools; **needs
+    /// `on`**. Optional like `browser`: written only when `true`.
+    pub desktop: bool,
 }
 
 impl<'de> Deserialize<'de> for AiMcpAccess {
@@ -3552,13 +3555,14 @@ impl<'de> Deserialize<'de> for AiMcpAccess {
                 f.write_str("a json object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<AiMcpAccess, A::Error> {
-                const KEYS: &[&str] = &["on", "rw", "browser"];
-                let (mut on, mut rw, mut browser) = (None, None, None);
+                const KEYS: &[&str] = &["on", "rw", "browser", "desktop"];
+                let (mut on, mut rw, mut browser, mut desktop) = (None, None, None, None);
                 while let Some(k) = map.next_key_seed(KeySeed(KEYS))? {
                     let slot = match k {
                         Some("on") => &mut on,
                         Some("rw") => &mut rw,
                         Some("browser") => &mut browser,
+                        Some("desktop") => &mut desktop,
                         _ => return Err(<A::Error as de::Error>::custom("unknown key")),
                     };
                     if slot.is_some() {
@@ -3571,6 +3575,7 @@ impl<'de> Deserialize<'de> for AiMcpAccess {
                     on: on.ok_or_else(missing)?,
                     rw: rw.ok_or_else(missing)?,
                     browser: browser.unwrap_or(false),
+                    desktop: desktop.unwrap_or(false),
                 };
                 value.check().map_err(<A::Error as de::Error>::custom)?;
                 Ok(value)
@@ -3582,11 +3587,15 @@ impl<'de> Deserialize<'de> for AiMcpAccess {
 
 impl Serialize for AiMcpAccess {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut m = serializer.serialize_map(Some(2 + usize::from(self.browser)))?;
+        let n = 2 + usize::from(self.browser) + usize::from(self.desktop);
+        let mut m = serializer.serialize_map(Some(n))?;
         m.serialize_entry("on", &self.on)?;
         m.serialize_entry("rw", &self.rw)?;
         if self.browser {
             m.serialize_entry("browser", &true)?;
+        }
+        if self.desktop {
+            m.serialize_entry("desktop", &true)?;
         }
         m.end()
     }
@@ -3597,17 +3606,20 @@ impl AiMcpAccess {
         on: false,
         rw: false,
         browser: false,
+        desktop: false,
     };
     pub const RW: AiMcpAccess = AiMcpAccess {
         on: true,
         rw: true,
         browser: false,
+        desktop: false,
     };
     /// On, with the browser tools.
     pub const RW_BROWSER: AiMcpAccess = AiMcpAccess {
         on: true,
         rw: true,
         browser: true,
+        desktop: false,
     };
 
     /// `rw` and `browser` need `on`.
@@ -3616,6 +3628,8 @@ impl AiMcpAccess {
             Err("mcp: rw needs on")
         } else if self.browser && !self.on {
             Err("mcp: browser needs on")
+        } else if self.desktop && !self.on {
+            Err("mcp: desktop needs on")
         } else {
             Ok(())
         }
@@ -3688,7 +3702,7 @@ strict_struct! {
 }
 
 /// Most entries of [`ExecModelReview::features_on`].
-pub const EXEC_FEATURES_ON_MAX: usize = 4;
+pub const EXEC_FEATURES_ON_MAX: usize = 8;
 
 strict_struct! {
     /// [`ConfigDone::ExecProfileModelSavedSwitchesOff`]: the saved profile and the switches
@@ -3851,8 +3865,8 @@ pub const MCP_RESTORE_WORD: &str = "설정 복원";
 pub const MCP_STATIC_TOKEN_WORD: &str = "읽기 토큰 발급";
 /// The MCP port used while none is saved (`mcpStatus.portSaved: false`).
 pub const MCP_DEFAULT_PORT: u16 = 47123;
-/// Features in an [`McpStatusView`] (`bridge_rooms::features::Feature::ALL` has 14, plus `phone_attach`).
-pub const MCP_FEATURES_MAX: usize = 16;
+/// Features in an [`McpStatusView`] (`bridge_rooms::features::Feature::ALL` has 16, plus `phone_attach`).
+pub const MCP_FEATURES_MAX: usize = 24;
 /// Owner-verified versions (as the store's limit).
 pub const MCP_VERIFIED_MAX: usize = 32;
 /// Agents in an [`McpStatusView`].
@@ -3934,6 +3948,9 @@ wire_enum! {
         BrowserCredentials = "browser_credentials",
         BrowserLiveView = "browser_live_view",
         BrowserRemoteControl = "browser_remote_control",
+        /// The agent desktop VM (design `agent-desktop-vm.md`).
+        McpDesktop = "mcp_desktop",
+        DesktopLiveView = "desktop_live_view",
         /// The owner switch "휴대폰 첨부" (phone attachments, design `attachments.md` §12): not a
         /// build feature; on unless the owner turned it off, no confirm word either way.
         PhoneAttach = "phone_attach",

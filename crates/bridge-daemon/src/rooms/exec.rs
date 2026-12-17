@@ -34,7 +34,7 @@ use bridge_rooms::exec_profile::{
     ExecAgentContent, ExecClass, ExecLoosening, ExecProfile, ExecProfileRegistry, ExecProfileSpec,
     ExecProfileState, FileId, McpAccess, PtySize, Readiness, ReapprovalReason, check_agent_content,
     check_dir_path, check_executable_path, classify, effective_argv, exec_loosenings,
-    exec_profile_digest_ext, mcp_level, validate_exec_spec, vendor_update_check,
+    exec_profile_digest_ext, mcp_within, mcp_word, validate_exec_spec, vendor_update_check,
 };
 use bridge_security::rng::sha256;
 use bridge_storage::exec_profiles::{
@@ -664,6 +664,7 @@ pub(crate) fn record_with(p: &ExecProfileView<'_>) -> ExecProfileRecord {
             on: m.on,
             rw: m.rw,
             browser: m.browser,
+            desktop: m.desktop,
         }),
         ..record_of(p.profile())
     }
@@ -817,6 +818,7 @@ fn agent_of(r: &ExecProfileRecord) -> Result<AgentEntry, RoomError> {
             on: m.on,
             rw: m.rw,
             browser: m.browser,
+            desktop: m.desktop,
         }),
     };
     check_agent_content(&content)?;
@@ -1614,7 +1616,7 @@ impl ExecBook {
                         || content.cwd_policy == before.cwd_policy)
                         && content.model == before.model
                         && content.model_args == before.model_args
-                        && mcp_level(content.mcp) <= mcp_level(before.mcp)));
+                        && mcp_within(content.mcp, before.mcp)));
                 if !tightening {
                     let word = EXEC_REAPPROVE_WORD;
                     let reasons = match old.state() {
@@ -1666,7 +1668,7 @@ impl ExecBook {
                     } else {
                         "none"
                     },
-                    ["off", "on", "browser"][usize::from(mcp_level(content.mcp).min(2))],
+                    mcp_word(content.mcp),
                 );
                 Ok(ExecPlan::Write(Box::new(ExecWrite {
                     op: StoreOp::Update {
@@ -2594,6 +2596,7 @@ mod tests {
             on: false,
             rw: true,
             browser: false,
+            desktop: false,
         }));
         assert_eq!(
             book.plan(&ExecChange::content(id.clone(), bad, plain, None), &|_| {
@@ -2615,6 +2618,7 @@ mod tests {
                 on: true,
                 rw: true,
                 browser: false,
+                desktop: false,
             })
         );
         assert!(w.note.detail.as_deref().unwrap().ends_with("mcp=on"));
@@ -2654,6 +2658,7 @@ mod tests {
             on: true,
             rw: false,
             browser: false,
+            desktop: false,
         }));
         for (lower, level) in [(legacy, "on"), (content(None), "off")] {
             let seen = book.registry().get(&id).unwrap().digest();
@@ -2912,6 +2917,7 @@ mod tests {
                 on: true,
                 rw: true,
                 browser: false,
+                desktop: false,
             }));
         let (second, digest) = (record.profile_id.clone(), record.digest);
         book.apply(w);

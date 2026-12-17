@@ -1244,6 +1244,15 @@ impl LiveHub {
             .is_some_and(|l| l.streaming)
     }
 
+    /// **Tests only**: who acts in the context (`None`: no such context).
+    #[cfg(test)]
+    pub(crate) fn driver_for_test(&self, lane: &str, session: &str) -> Option<Driver> {
+        self.lock()
+            .lanes
+            .get(&(lane.to_owned(), session.to_owned()))
+            .map(|l| l.driver)
+    }
+
     /// **Tests only**: whether `device` has a view open.
     #[cfg(test)]
     pub(crate) fn has_view_for_test(&self, device: &str) -> bool {

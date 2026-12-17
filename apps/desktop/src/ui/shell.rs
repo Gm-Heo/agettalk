@@ -45,6 +45,8 @@ pub enum Screen {
     Warnings,
     Help,
     Network,
+    /// The agent desktop VM: Hyper-V, the VM helper, the Windows install, on/off (slice 1).
+    DesktopVm,
     Profiles,
     ExecProfiles,
     /// The AI chat settings: root folder, projects and agents (G6).
@@ -66,7 +68,7 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 19] = [
+    pub const ALL: [Screen; 20] = [
         Screen::Status,
         Screen::Devices,
         Screen::Pairing,
@@ -74,6 +76,7 @@ impl Screen {
         Screen::Warnings,
         Screen::Help,
         Screen::Network,
+        Screen::DesktopVm,
         Screen::Profiles,
         Screen::ExecProfiles,
         Screen::AiChat,
@@ -108,6 +111,7 @@ impl Screen {
             Screen::Warnings => ("경고", "경고"),
             Screen::Help => ("도움말·복구", "도움말"),
             Screen::Network => ("네트워크", "네트워크"),
+            Screen::DesktopVm => ("데스크톱 VM", "VM"),
             Screen::Profiles => ("접속 프로필", "프로필"),
             Screen::ExecProfiles => ("AI CLI 프로필", "AI CLI"),
             Screen::AiChat => ("AI 채팅 설정", "AI 채팅"),
@@ -132,6 +136,7 @@ impl Screen {
             Screen::Warnings => "Warnings",
             Screen::Help => "Help",
             Screen::Network => "Network",
+            Screen::DesktopVm => "Desktop VM",
             Screen::Profiles => "Profiles",
             Screen::ExecProfiles => "AI CLI profiles",
             Screen::AiChat => "AI chat settings",
@@ -167,6 +172,7 @@ impl Screen {
             Screen::Backup => Some(ConfigScreen::Profiles),
             Screen::Network => Some(ConfigScreen::Network),
             Screen::Status
+            | Screen::DesktopVm
             | Screen::Devices
             | Screen::Pairing
             | Screen::Audit
@@ -190,6 +196,7 @@ impl Screen {
                 | Screen::Mcp
                 | Screen::Schedules
                 | Screen::BrowserSites
+                | Screen::DesktopVm
         )
     }
 }

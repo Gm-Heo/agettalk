@@ -339,7 +339,13 @@ impl RateClass {
             | Tool::BrowserClose
             | Tool::BrowserListSites
             | Tool::BrowserScript
-            | Tool::BrowserFillCredential => RateClass::Read,
+            | Tool::BrowserFillCredential
+            | Tool::DesktopScreenshot
+            | Tool::DesktopClick
+            | Tool::DesktopType
+            | Tool::DesktopPressKey
+            | Tool::DesktopScroll
+            | Tool::DesktopWait => RateClass::Read,
         }
     }
 }

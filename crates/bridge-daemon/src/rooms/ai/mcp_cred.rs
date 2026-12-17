@@ -64,6 +64,12 @@ pub trait McpProfileFlags: Send + Sync {
     fn browser_on(&self, _profile_id: &str) -> bool {
         false
     }
+
+    /// The profile's `mcp.desktop` (inside the digest; design `agent-desktop-vm.md`): its lane
+    /// tokens also get the desktop VM tools while `mcp_desktop` is in effect. Default: never.
+    fn desktop_on(&self, _profile_id: &str) -> bool {
+        false
+    }
 }
 
 /// Told when lane sessions lose their token, so what belongs to them goes too (the agent
@@ -208,11 +214,13 @@ pub struct LaneStart<'a> {
 }
 
 /// The tools a lane token may use: those whose switches are all in effect; the browser tools
-/// only for a profile with `mcp.browser` (`browser`).
-pub fn allowed_tools(features: &dyn FeatureGate, browser: bool) -> BTreeSet<String> {
+/// only for a profile with `mcp.browser` (`browser`), the desktop VM tools only for one with
+/// `mcp.desktop` (`desktop`).
+pub fn allowed_tools(features: &dyn FeatureGate, browser: bool, desktop: bool) -> BTreeSet<String> {
     Tool::ALL
         .into_iter()
         .filter(|t| browser || !t.is_browser())
+        .filter(|t| desktop || !t.is_desktop())
         .filter(|t| t.features().iter().all(|f| features.enabled(f)))
         .map(|t| t.name().to_owned())
         .collect()
@@ -349,7 +357,11 @@ impl McpCred {
         {
             return None;
         }
-        let allowed = allowed_tools(&*self.features, self.profiles.browser_on(start.profile_id));
+        let allowed = allowed_tools(
+            &*self.features,
+            self.profiles.browser_on(start.profile_id),
+            self.profiles.desktop_on(start.profile_id),
+        );
         let mut replaced = None;
         let mut s = self.lock();
         let session = self.issue_locked(&mut s, start, scope, allowed, &mut replaced);

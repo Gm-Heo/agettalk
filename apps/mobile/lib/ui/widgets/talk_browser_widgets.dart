@@ -60,6 +60,7 @@ String talkBrowserScopeLabel(BrowserRememberScope s) => switch (s) {
 };
 
 String _agentName(AiTalkController talk, String agentId, [String? handle]) {
+  if (agentId == talkDesktopAgentId) return '데스크톱 VM';
   final p = talk.participant(agentId);
   if (p != null) return displayRemoteName(p.name);
   return handle == null ? '에이전트' : '@${serverToken(handle, maxChars: 40)}';

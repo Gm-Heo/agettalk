@@ -13,6 +13,7 @@ mod app;
 #[cfg(windows)]
 mod autostart;
 mod cli_detect;
+mod desktop_vm;
 mod fonts;
 mod launch;
 mod model;

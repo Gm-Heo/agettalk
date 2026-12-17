@@ -6,6 +6,7 @@ pub mod audit;
 pub mod browser_sites;
 pub mod config;
 pub mod config_dialog;
+pub mod desktop_vm;
 pub mod devices;
 pub mod english;
 pub mod grain;
@@ -198,6 +199,8 @@ pub struct UiState {
     pub pairing: pairing::PairingUi,
     /// The profile form and the key import fields. Editing them changes nothing.
     pub config: config::ConfigUi,
+    /// The "데스크톱 VM" screen: its form and its background work.
+    pub desktop_vm: crate::desktop_vm::VmPanel,
 }
 
 /// One whole frame: the shell, the selected screen through `shell::content`, then the open
@@ -216,6 +219,7 @@ pub fn draw(
         shell,
         pairing: pairing_ui,
         config: config_ui,
+        desktop_vm: vm_panel,
     } = state;
     let out = shell::draw(
         ui,
@@ -243,6 +247,7 @@ pub fn draw(
             Screen::BrowserSites => {
                 browser_sites::draw(ui, &mut config_ui.browser_site, model, now, &mut frame)
             }
+            Screen::DesktopVm => desktop_vm::draw(ui, vm_panel, now),
             Screen::SshKeys => config::ssh_keys(ui, config_ui, model, now, &mut frame),
             Screen::HostKeys => config::host_keys(ui, model, now, &mut frame),
             Screen::ApprovalKeys => config::approval_keys(ui, model, now, &mut frame),

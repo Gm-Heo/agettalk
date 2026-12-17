@@ -13,6 +13,7 @@ members = [
     "crates/bridge-daemon",
     "crates/admin-view",
     "crates/bridge-admin-cli",
+    "crates/bridge-vm",
     "apps/desktop",
 ]
 # A plain `cargo build` or `cargo test` builds only these, not the GUI: egui is heavy. Build the
@@ -30,6 +31,7 @@ default-members = [
     "crates/bridge-daemon",
     "crates/admin-view",
     "crates/bridge-admin-cli",
+    "crates/bridge-vm",
 ]
 exclude = ["third_party"]
 

@@ -80,6 +80,9 @@ class AiTalkHub {
   bool supportsBrowserCredential = false;
   bool supportsBrowserControl = false;
 
+  /// 연결된 Bridge 가 `desktop.view.v1`(에이전트 데스크톱 VM 보기·조작)을 알린다.
+  bool supportsDesktopView = false;
+
   /// 기다리는 `group.create` 의 요청 id 와 방이 생기면 보낼 초대(profileId).
   String? _createCrid;
   List<String> _createInvites = const [];
@@ -136,6 +139,7 @@ class AiTalkHub {
         supportsBrowserView: supportsBrowserView,
         supportsBrowserCredential: supportsBrowserCredential,
         supportsBrowserControl: supportsBrowserControl,
+        supportsDesktopView: supportsDesktopView,
         bridgeId: _bridgeId,
       );
     }
@@ -167,6 +171,7 @@ class AiTalkHub {
     bool supportsBrowserView = false,
     bool supportsBrowserCredential = false,
     bool supportsBrowserControl = false,
+    bool supportsDesktopView = false,
     String? bridgeId,
   }) {
     _link = link;
@@ -181,6 +186,7 @@ class AiTalkHub {
     this.supportsBrowserView = this.supportsActivity && supportsBrowserView;
     this.supportsBrowserCredential = supportsGroup && supportsBrowserCredential;
     this.supportsBrowserControl = this.supportsBrowserView && supportsBrowserControl;
+    this.supportsDesktopView = this.supportsBrowserControl && supportsDesktopView;
     for (final c in _rooms.values) {
       c.onConnected(
         link: link,
@@ -193,6 +199,7 @@ class AiTalkHub {
         supportsBrowserView: supportsBrowserView,
         supportsBrowserCredential: supportsBrowserCredential,
         supportsBrowserControl: supportsBrowserControl,
+        supportsDesktopView: supportsDesktopView,
         bridgeId: bridgeId,
       );
     }

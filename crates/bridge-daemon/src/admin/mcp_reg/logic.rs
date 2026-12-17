@@ -250,6 +250,8 @@ fn feature_of(f: McpFeature) -> Option<Feature> {
         McpFeature::BrowserCredentials => Feature::BrowserCredentials,
         McpFeature::BrowserLiveView => Feature::BrowserLiveView,
         McpFeature::BrowserRemoteControl => Feature::BrowserRemoteControl,
+        McpFeature::McpDesktop => Feature::McpDesktop,
+        McpFeature::DesktopLiveView => Feature::DesktopLiveView,
         McpFeature::PhoneAttach => return None,
     })
 }
@@ -324,6 +326,8 @@ fn wire_feature(f: Feature) -> McpFeature {
         Feature::BrowserCredentials => McpFeature::BrowserCredentials,
         Feature::BrowserLiveView => McpFeature::BrowserLiveView,
         Feature::BrowserRemoteControl => McpFeature::BrowserRemoteControl,
+        Feature::McpDesktop => McpFeature::McpDesktop,
+        Feature::DesktopLiveView => McpFeature::DesktopLiveView,
     }
 }
 
@@ -881,15 +885,45 @@ pub(crate) const BROWSER_SWITCHES: [Feature; 4] = [
     Feature::BrowserLiveView,
 ];
 
+/// The owner switches an agent with the desktop VM tools needs (owner decision 2026-12-17: one
+/// action, like the browser; the live view and remote control are part of it).
+pub(crate) const DESKTOP_SWITCHES: [Feature; 3] =
+    [Feature::McpServer, Feature::McpDesktop, Feature::DesktopLiveView];
+
+/// The switches an agent content needs: the browser's and/or the desktop's, each once, in
+/// that order.
+pub(crate) fn needed_switches(browser: bool, desktop: bool) -> Vec<Feature> {
+    let mut out: Vec<Feature> = Vec::new();
+    let lists: [(bool, &[Feature]); 2] = [(browser, &BROWSER_SWITCHES), (desktop, &DESKTOP_SWITCHES)];
+    for (on, list) in lists {
+        for f in list.iter().filter(|_| on) {
+            if !out.contains(f) {
+                out.push(*f);
+            }
+        }
+    }
+    out
+}
+
 /// Those of [`BROWSER_SWITCHES`] that are built and off now, in that order, with the switches'
 /// revision (what the profile review binds).
+#[cfg(test)]
 pub(crate) async fn browser_switches_off(
     env: &McpRegEnv,
 ) -> Result<(u64, Vec<Feature>), StoreError> {
+    switches_off(env, &BROWSER_SWITCHES).await
+}
+
+/// Those of `wanted` that are built and off now, in that order, with the switches' revision.
+pub(crate) async fn switches_off(
+    env: &McpRegEnv,
+    wanted: &[Feature],
+) -> Result<(u64, Vec<Feature>), StoreError> {
     let snap = env.store.snapshot().await?;
     let t = toggles(&snap);
-    let off = BROWSER_SWITCHES
-        .into_iter()
+    let off = wanted
+        .iter()
+        .copied()
         .filter(|f| (env.build)(*f) && !t.is_on(*f))
         .collect();
     Ok((features_revision(&snap), off))
