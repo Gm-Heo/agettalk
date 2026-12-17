@@ -196,7 +196,11 @@ pub fn draw(ui: &mut Ui, panel: &mut VmPanel, now: Instant) {
                 "▲ 이 빌드에는 도우미 확인값이 없어 도우미를 설치할 수 없습니다 (installers/windows/build.ps1로 빌드).",
             ));
         }
-        let state = if !host.helper_installed() {
+        let state = if running == Some("도우미 설치") {
+            "설치 중… (관리자 확인 창을 확인하세요)".to_owned()
+        } else if running == Some("도우미 제거") {
+            "제거 중…".to_owned()
+        } else if !host.helper_installed() {
             "설치 안 됨".to_owned()
         } else if host.helper_running() {
             "실행 중".to_owned()

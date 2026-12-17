@@ -102,6 +102,9 @@ pub struct Shared {
     /// The last action's result: (ok, text).
     pub message: Option<(bool, String)>,
     pub refreshing: bool,
+    /// An action just ended: read the PC's state again at once (a read that began during the
+    /// action may show the old state).
+    pub reread: bool,
 }
 
 pub struct VmPanel {
@@ -181,6 +184,17 @@ impl VmPanel {
             return;
         };
         let due = |at: Option<Instant>, every| at.is_none_or(|t| now.duration_since(t) >= every);
+        let reread = {
+            let mut s = self.lock();
+            if s.refreshing {
+                false
+            } else {
+                std::mem::take(&mut s.reread)
+            }
+        };
+        if reread {
+            self.refresh_soon();
+        }
         let want_check = due(self.last_check, CHECK_EVERY);
         let helper_running = matches!(&self.lock().check, Some(Ok(c)) if c.helper_running());
         let want_status = helper_running && due(self.last_status, STATUS_EVERY);
@@ -262,6 +276,7 @@ impl VmPanel {
             let result = work(backend.as_ref());
             let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
             s.running = None;
+            s.reread = true;
             s.message = Some(result);
             drop(s);
             ctx.request_repaint();

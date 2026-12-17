@@ -23,8 +23,9 @@ zeroize.workspace = true
 # Each worker runs its own current-thread runtime (design section 2).
 tokio.workspace = true
 # Pinned here, not in the root, because only the GUI uses them. Approved downloads (section 8).
-# No egui_kittest, egui_extras, rfd or arboard. tray-icon is Windows only (below).
-eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "glow", "default_fonts"] }
+# No egui_kittest, egui_extras or rfd. tray-icon is Windows only (below). `clipboard` (arboard,
+# owner approved 2026-12-18): without it Ctrl+V / Ctrl+C do nothing in any text field.
+eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "glow", "default_fonts"] }
 # For the pairing QR (slice G5). Drawn as shapes, never as an image.
 qrcode = { version = "=0.15.0", default-features = false }
 # Reads an npm package's `package.json` to find an installed AI CLI (`cli_detect.rs`). Already in
