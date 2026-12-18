@@ -256,6 +256,11 @@ mod tests {
         // Well below the 32767-character command line limit.
         eprintln!("elevated install parameters: {} characters", params.len());
         assert!(params.len() < 20_000, "{}", params.len());
+        for s in [scripts::REMOVE_HELPER, scripts::DELETE_VM] {
+            let n = elevated_parameters(&s, &data).len();
+            eprintln!("elevated {} parameters: {n} characters", s.name);
+            assert!(n < 20_000, "{}: {n}", s.name);
+        }
     }
 
     #[test]
