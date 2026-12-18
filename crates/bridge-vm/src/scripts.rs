@@ -390,7 +390,7 @@ $pf=[Environment]::GetFolderPath('ProgramFiles');$dir=Join-Path $pf 'agettalk-vm
 $sf=Join-Path $dir 'state.json'
 $svcName='AgettalkVmHelper';$sc=Join-Path ([Environment]::SystemDirectory) 'sc.exe'
 function Stop-Helper{$s=Get-Service -Name $svcName -ErrorAction SilentlyContinue
-if($s -and $s.Status -ne 'Stopped'){Stop-Service -Name $svcName -Force;$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(60))}}
+if($s -and $s.Status -ne 'Stopped'){try{Stop-Service -Name $svcName -Force}catch{};$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(60))}}
 function Restore-Helper{try{if((Test-Path -LiteralPath $exe) -and (Get-Service -Name $svcName -ErrorAction SilentlyContinue)){Start-Service -Name $svcName}}catch{}}
 function Read-State{if(Test-Path -LiteralPath $sf){Get-Content -LiteralPath $sf -Raw -Encoding UTF8|ConvertFrom-Json}else{$null}}
 function Find-OurVm{Get-VM -Name 'agettalk-desktop' -ErrorAction SilentlyContinue|Where-Object{$_.Notes -eq 'agettalk desktop VM'}|Select-Object -First 1}

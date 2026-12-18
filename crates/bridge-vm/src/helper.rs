@@ -528,8 +528,13 @@ unsafe extern "system" fn control(
     if code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN {
         report(SERVICE_STOP_PENDING, 0);
         // A job that is cut here is marked "interrupted" at the next start.
-        report(SERVICE_STOPPED, 0);
-        std::process::exit(0);
+        // Exit only after this handler has returned: a process that ends inside it makes the
+        // caller's stop request fail, although the service does stop.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            report(SERVICE_STOPPED, 0);
+            std::process::exit(0);
+        });
     }
     0
 }
