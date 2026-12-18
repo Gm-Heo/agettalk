@@ -36,14 +36,33 @@ function Out-Json($o){$b=$u.GetBytes(($o|ConvertTo-Json -Compress -Depth 6));$s=
 /// Folder checks shared by the helper's and the elevated scripts.
 /// - `Test-AdminOnly`: not a link, owned by SYSTEM or Administrators, and no other account (VM
 ///   accounts `S-1-5-83-*` and TrustedInstaller aside) holds any write, delete or permission
-///   right on it.
+///   right on it. Also aside: what Hyper-V itself adds to a VM's folder (its capability SID, and
+///   an inherit-only `CREATOR OWNER`, which gives nothing on the folder).
 /// - `New-AdminOnlySecurity`: SYSTEM and Administrators full (and Users read/execute), protected,
 ///   owner Administrators. Used **at creation** (`[IO.Directory]::CreateDirectory(path, sd)`), so
 ///   the folder never exists with a looser descriptor.
 /// - `Test-ParentSafe`: no other account may delete or rename what is in the parent (delete-child,
 ///   permission or owner rights, full control) and the parent's owner is SYSTEM, Administrators
 ///   or TrustedInstaller, so the admin-only folder can't be swapped.
+/// - `Remove-VmFolder`: the elevated delete the owner confirmed. The folder may have gained rights
+///   since the helper made it (Hyper-V's own; Explorer adds the user's full control, inherited,
+///   when the user opens it), so the user's own unelevated processes can change it while it is
+///   deleted. Nothing is re-ACLed (a hard link would carry that outside) and nothing is deleted
+///   through a path the user could have redirected:
+///   - `Lock-Dir` pins a folder: it holds a new delete-on-close file in it, opened without
+///     sharing, and checks the file's final path (`GetFinalPathNameByHandleW`, declared in memory:
+///     `Add-Type` would compile through the user's writable `%TEMP%`) and that the folder is not
+///     a link. While that file is open, NTFS refuses to rename the folder or any folder above it
+///     and to make the non-empty folder a junction, so its path stays that folder. If a link was
+///     swapped in before the check, the file landed elsewhere and is deleted again on close.
+///   - `Remove-Pinned` lists a pinned folder (the listing's attributes don't follow links), deletes
+///     files and links by name (`DeleteFile`/`RemoveDirectory` act on the link itself), and only
+///     descends into a folder after pinning it; a folder is removed after its own file is closed.
+///     A name ending in `.` or space (which Win32 would rewrite) stops it.
+///   - Owner SYSTEM or Administrators is checked once the folder is pinned. A refusal throws
+///     `unsafe: ...` (exit 13 in the scripts); a failed delete is any other error.
 pub const FOLDER_FUNCTIONS: &str = r#"$adminSids=@('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$hyperVSid='S-1-15-3-1024-2268835264-3721307629-241982045-173645152-1490879176-104643441-2915960892-1612460704'
 function Test-AdminOnly([string]$p){
 $i=Get-Item -LiteralPath $p -Force
 if($i.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'folder is a link'}
@@ -52,7 +71,8 @@ $o=$a.GetOwner([Security.Principal.SecurityIdentifier]).Value
 if(@('S-1-5-18','S-1-5-32-544') -notcontains $o){throw 'folder owner is not an administrator'}
 foreach($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
 $s=$r.IdentityReference.Value
-if($r.AccessControlType -ne 'Allow' -or $adminSids -contains $s -or $s -like 'S-1-5-83-*'){continue}
+if($r.AccessControlType -ne 'Allow' -or $adminSids -contains $s -or $s -like 'S-1-5-83-*' -or $s -eq $hyperVSid){continue}
+if($s -eq 'S-1-3-0' -and ($r.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)){continue}
 if(([int64]$r.FileSystemRights -band 0x500D0156) -ne 0){throw 'folder is writable by others'}}}
 function Test-ParentSafe([string]$p){
 $a=Get-Acl -LiteralPath $p
@@ -69,6 +89,34 @@ $s.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
 foreach($x in 'S-1-5-18','S-1-5-32-544'){$s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$x,'FullControl','ContainerInherit,ObjectInherit','None','Allow')))}
 if($users){$s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545','ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow')))}
 $s}
+function Get-FinalPath([IntPtr]$h){
+if(-not $script:fpn){$t=[AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'fpn'),'Run').DefineDynamicModule('fpn').DefineType('Fpn','Public,Class')
+$t.DefinePInvokeMethod('GetFinalPathNameByHandleW','kernel32.dll','Public,Static','Standard',[int],[Type[]]@([IntPtr],[Text.StringBuilder],[int],[int]),'Winapi','Unicode').SetImplementationFlags('PreserveSig')
+$script:fpn=$t.CreateType()}
+$b=New-Object Text.StringBuilder 1024
+$n=$script:fpn::GetFinalPathNameByHandleW($h,$b,1024,0)
+if($n -le 0 -or $n -ge 1024){throw 'unsafe: no final path'}
+$b.ToString()}
+function Lock-Dir([string]$p){
+$r=[IO.FileAttributes]::ReparsePoint
+if((Get-Item -LiteralPath $p -Force).Attributes -band $r){throw 'unsafe: link in the VM folder'}
+$n=$p+'\agettalk-delete-'+[guid]::NewGuid().ToString('N')
+$f=New-Object IO.FileStream($n,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,1,[IO.FileOptions]::DeleteOnClose)
+try{if((Get-FinalPath $f.SafeFileHandle.DangerousGetHandle()) -cne '\\?\'+$n -or ((Get-Item -LiteralPath $p -Force).Attributes -band $r)){throw 'unsafe: the VM folder changed'}}catch{$f.Close();throw}
+$f}
+function Remove-Pinned([string]$p,[string]$keep){
+foreach($c in (New-Object IO.DirectoryInfo $p).GetFileSystemInfos()){$n=$c.Name
+if($n -ceq $keep){continue}
+if($n -match '[. ]$'){throw 'unsafe: odd name in the VM folder'}
+$q=$p+'\'+$n;$a=$c.Attributes
+if(-not($a -band [IO.FileAttributes]::Directory)){[IO.File]::Delete($q)}
+elseif($a -band [IO.FileAttributes]::ReparsePoint){[IO.Directory]::Delete($q)}
+else{$g=Lock-Dir $q;try{Remove-Pinned $q ([IO.Path]::GetFileName($g.Name))}finally{$g.Close()};[IO.Directory]::Delete($q)}}}
+function Remove-VmFolder([string]$p){
+$f=Lock-Dir $p
+try{if(@('S-1-5-18','S-1-5-32-544') -notcontains (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value){throw 'unsafe: folder owner is not an administrator'}
+Remove-Pinned $p ([IO.Path]::GetFileName($f.Name))}finally{$f.Close()}
+[IO.Directory]::Delete($p)}
 "#;
 
 /// The PC's state, read **without** rights by the GUI: edition, Hyper-V, the helper service,
@@ -456,7 +504,7 @@ Stop-Helper
 if($st -and $st.drive){$dl=[string]$st.drive
 if($dl -cnotmatch '^[A-Z]$'){return 10}
 $root=$dl+':\AGETTALK-VM'
-if(Test-Path -LiteralPath $root){try{Test-AdminOnly $root}catch{return 13};Remove-Item -LiteralPath $root -Recurse -Force}}
+if(Test-Path -LiteralPath $root){try{Remove-VmFolder $root}catch{if("$_" -like 'unsafe:*'){return 13};throw}}}
 if(Get-Service -Name $svcName -ErrorAction SilentlyContinue){& $sc delete $svcName|Out-Null}
 if(Test-Path -LiteralPath $dir){if((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){return 13};Remove-Item -LiteralPath $dir -Recurse -Force}
 if(Test-Path 'HKLM:\SOFTWARE\AGETTALK\VmHelper'){Remove-Item -Path 'HKLM:\SOFTWARE\AGETTALK\VmHelper' -Recurse -Force}
@@ -467,8 +515,9 @@ return 0
 
 /// Elevated (the owner's confirmation in the GUI, then the administrator prompt): stops the
 /// helper, turns the VM off and removes it (only if it is the helper's own: same id **and** name,
-/// or, without a stored id, name **and** notes), deletes `X:\AGETTALK-VM` (only that exact
-/// admin-only folder), forgets the stage, and always starts the helper again.
+/// or, without a stored id, name **and** notes), deletes `X:\AGETTALK-VM` (`Remove-VmFolder`: only
+/// that exact folder, owned by an administrator, never through a link), forgets the stage, and
+/// always starts the helper again.
 pub const DELETE_VM: Script = Script {
     name: "delete VM",
     body: r#"try{$code=@(& {
@@ -486,7 +535,7 @@ if($dl -cnotmatch '^[A-Z]$'){return 10}
 $root=$dl+':\AGETTALK-VM'
 if(Test-Path -LiteralPath $root){
 foreach($m in 'install.iso','answer.iso'){$f=Join-Path $root $m;if(Test-Path -LiteralPath $f){Dismount-DiskImage -ImagePath $f -ErrorAction SilentlyContinue|Out-Null}}
-try{Test-AdminOnly $root}catch{return 13};Remove-Item -LiteralPath $root -Recurse -Force}}
+try{Remove-VmFolder $root}catch{if("$_" -like 'unsafe:*'){return 13};throw}}}
 if(Test-Path -LiteralPath $sf){Remove-Item -LiteralPath $sf -Force}
 return 0
 })[-1]}catch{$code=20}finally{Restore-Helper}
@@ -567,6 +616,30 @@ mod tests {
                 vec!["A".to_owned(), "B".to_owned(), "C".to_owned()]
             )]
         );
+    }
+
+    /// The VM folder is only deleted by `Remove-VmFolder` (pinned, link-safe, no re-ACL), never by
+    /// a recursive `Remove-Item`, and its refusals are exit 13.
+    #[test]
+    fn the_vm_folder_is_deleted_only_through_remove_vm_folder() {
+        for s in [REMOVE_HELPER, DELETE_VM] {
+            assert!(
+                s.body.contains(
+                    "try{Remove-VmFolder $root}catch{if(\"$_\" -like 'unsafe:*'){return 13};throw}"
+                ),
+                "{}",
+                s.name
+            );
+            assert!(!s.body.contains("Remove-Item -LiteralPath $root"), "{}", s.name);
+        }
+        assert!(!FOLDER_FUNCTIONS.contains("Set-Acl"));
+        assert!(!FOLDER_FUNCTIONS.contains("Remove-Item"));
+        assert!(!FOLDER_FUNCTIONS.contains("Add-Type"));
+        // Every refusal of the folder functions' delete is marked for exit 13.
+        let delete = &FOLDER_FUNCTIONS[FOLDER_FUNCTIONS.find("function Get-FinalPath").unwrap()..];
+        for t in delete.split("throw '").skip(1) {
+            assert!(t.starts_with("unsafe: "), "{t}");
+        }
     }
 
     #[test]
