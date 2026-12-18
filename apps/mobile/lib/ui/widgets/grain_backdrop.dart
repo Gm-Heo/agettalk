@@ -4,6 +4,8 @@
 ///   동안에는 [Timer] 로 초당 20번만 칠하고 그 사이에는 프레임을 만들지 않는다(부하·배터리). [Ticker] 는
 ///   손을 댄 때부터 점이 제자리로 돌아올 때까지만 돈다. 화면이 가려지거나(다른 화면이 위에 덮임 등,
 ///   [TickerMode]) 앱이 백그라운드면 둘 다 멈춘다.
+/// - 화면 어디에도 [GrainBackdropState.restAfter] 동안 터치가 없으면 물결을 쉰다(점은 그대로 멈춘다). 다음
+///   터치에 이어서 흐른다.
 /// - 손가락 근처의 점이 부드럽게 밀려났다가 천천히 제자리로 돌아온다(물결 위에 더해진다). 시스템
 ///   움직임이 꺼져 있으면(앱 설정 "움직임" 끔, 또는 고르지 않았을 때 시스템 "동작 줄이기") Ticker 를
 ///   만들지 않고 늘 정적이다([MotionPrefs]; 주인이 켜면 시스템과 관계없이 움직인다):
@@ -20,6 +22,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' show PointMode;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -221,6 +224,12 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
   bool _visible = true;
   bool _foreground = true;
 
+  /// 마지막 터치 뒤 물결 타이머가 돈 시간. [restAfter] 가 되면 쉰다.
+  Duration _untouched = Duration.zero;
+
+  /// 터치 없이 이만큼 지나면 물결을 쉰다.
+  static const restAfter = Duration(seconds: 15);
+
   /// 물결 시각(초). 칠한 걸음의 시간만 더한다: 가려졌다 돌아와도 물결이 튀지 않는다.
   double _waveTime = 0;
   GrainField? _field;
@@ -247,6 +256,7 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    GestureBinding.instance.pointerRouter.addGlobalRoute(_onAnyPointer);
     _foreground = _inFront(WidgetsBinding.instance.lifecycleState);
   }
 
@@ -256,6 +266,14 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _foreground = _inFront(state);
+    if (state == AppLifecycleState.resumed) _untouched = Duration.zero;
+    _syncIdle();
+  }
+
+  /// 화면 어디든 터치하면 쉬던 물결이 다시 흐른다.
+  void _onAnyPointer(PointerEvent e) {
+    if (e is! PointerDownEvent) return;
+    _untouched = Duration.zero;
     _syncIdle();
   }
 
@@ -265,7 +283,9 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
     final allowed = MotionPrefs.allowed(context);
     if (_motion && !allowed) _freeze();
     _motion = allowed;
-    _visible = TickerMode.valuesOf(context).enabled;
+    final visible = TickerMode.valuesOf(context).enabled;
+    if (visible && !_visible) _untouched = Duration.zero;
+    _visible = visible;
     _syncIdle();
   }
 
@@ -280,7 +300,7 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
 
   /// 움직임이 허용되고 그릴 것이 보이면 물결 타이머를 돌린다(Ticker 가 도는 동안에는 Ticker 가 그린다).
   void _syncIdle() {
-    final run = _motion && widget.intensity > 0 && _visible && _foreground;
+    final run = _motion && widget.intensity > 0 && _visible && _foreground && _untouched < restAfter;
     if (!run || debugTickerActive) {
       _idle?.cancel();
       _idle = null;
@@ -288,12 +308,15 @@ class GrainBackdropState extends State<GrainBackdrop> with SingleTickerProviderS
     }
     _idle ??= Timer.periodic(_idleFrame, (_) {
       _advance(_idleFrame.inMicroseconds / 1e6);
+      _untouched += _idleFrame;
+      if (_untouched >= restAfter) _syncIdle();
     });
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    GestureBinding.instance.pointerRouter.removeGlobalRoute(_onAnyPointer);
     _idle?.cancel();
     _ticker?.dispose();
     _repaint.dispose();

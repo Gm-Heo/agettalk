@@ -172,8 +172,12 @@ pub fn autounattend(a: &Answer<'_>) -> Result<zeroize::Zeroizing<String>, check:
          </OOBE>\n      <UserAccounts>\n        <LocalAccounts>\n          <LocalAccount wcm:action=\"add\">\n            \
          <Name>{account}</Name>\n            <DisplayName>{account}</DisplayName>\n            \
          <Group>Administrators</Group>\n            <Password><Value>{}</Value><PlainText>false</PlainText></Password>\n          \
-         </LocalAccount>\n        </LocalAccounts>\n      </UserAccounts>\n",
+         </LocalAccount>\n        </LocalAccounts>\n      </UserAccounts>\n      <AutoLogon>\n        \
+         <Password><Value>{}</Value><PlainText>false</PlainText></Password>\n        \
+         <Enabled>true</Enabled>\n        <LogonCount>1</LogonCount>\n        <Username>{account}</Username>\n      \
+         </AutoLogon>\n",
         esc(a.time_zone),
+        password.as_str(),
         password.as_str()
     );
     let oobe = component(
@@ -189,14 +193,22 @@ pub fn autounattend(a: &Answer<'_>) -> Result<zeroize::Zeroizing<String>, check:
 }
 
 /// `SetupComplete.cmd`: runs as SYSTEM after setup, before the first sign-in. Deletes the answer
-/// file copies that setup leaves (they hold the encoded password and the key), tells the host
-/// that setup is done (a guest-to-host key-value item), then deletes itself.
+/// file copies that setup leaves (they hold the encoded password and the key), keeps the
+/// automatic sign-in from the answer file on for good (dropping its sign-in count), turns off
+/// sleep, screen-off and the lock on wake so agents can always use the screen (owner,
+/// 2026-12-18), tells the host that setup is done (a guest-to-host key-value item), then deletes
+/// itself.
 pub fn setup_complete() -> String {
     [
         "@echo off",
         "del /f /q \"C:\\Windows\\Panther\\unattend.xml\" \"C:\\Windows\\Panther\\unattend-original.xml\" \
          \"C:\\Windows\\Panther\\autounattend.xml\" \"C:\\Windows\\Panther\\Unattend\\unattend.xml\" \
          \"C:\\Windows\\Panther\\Unattend\\autounattend.xml\" \"C:\\Windows\\System32\\Sysprep\\unattend.xml\" >nul 2>&1",
+        "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v AutoLogonCount /f >nul 2>&1",
+        "powercfg /change standby-timeout-ac 0 >nul 2>&1",
+        "powercfg /change monitor-timeout-ac 0 >nul 2>&1",
+        "powercfg /setacvalueindex SCHEME_CURRENT SUB_NONE CONSOLELOCK 0 >nul 2>&1",
+        "powercfg /setactive SCHEME_CURRENT >nul 2>&1",
         &format!(
             "reg add \"HKLM\\SOFTWARE\\Microsoft\\Virtual Machine\\Guest\" /v {DONE_KVP_NAME} /t REG_SZ /d {DONE_KVP_VALUE} /f >nul 2>&1"
         ),
@@ -230,6 +242,8 @@ mod tests {
         assert!(xml.contains("<TimeZone>Korea Standard Time</TimeZone>"));
         assert!(xml.contains("<Name>agent</Name>"));
         assert!(xml.contains("<PlainText>false</PlainText>"));
+        assert!(xml.contains("<AutoLogon>"));
+        assert!(xml.contains("<Username>agent</Username>"));
         assert!(!xml.contains("P&ss"));
         assert!(!xml.contains("ProductKey"));
         // The answer file's encoding of the password, as Windows SIM writes it.
@@ -291,6 +305,8 @@ mod tests {
         let s = setup_complete();
         assert!(s.contains("Panther\\unattend.xml"));
         assert!(s.contains("Virtual Machine\\Guest\" /v AgettalkSetup"));
+        assert!(s.contains("/v AutoLogonCount /f"));
+        assert!(s.contains("CONSOLELOCK 0"));
         assert!(s.ends_with("\r\n"));
     }
 }

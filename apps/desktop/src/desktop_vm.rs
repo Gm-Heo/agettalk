@@ -125,8 +125,20 @@ impl Default for VmPanel {
     }
 }
 
-const CHECK_EVERY: Duration = Duration::from_secs(30);
-const STATUS_EVERY: Duration = Duration::from_secs(4);
+/// How often the PC's state (a PowerShell run) and the helper's status are read: while an action
+/// or a helper job runs, at rest, and at rest with the window in the background.
+const BUSY: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(4));
+const RESTING: (Duration, Duration) = (Duration::from_secs(180), Duration::from_secs(20));
+const BACKGROUND: (Duration, Duration) = (Duration::from_secs(600), Duration::from_secs(60));
+
+/// (check every, status every).
+fn intervals(busy: bool, focused: bool) -> (Duration, Duration) {
+    match (busy, focused) {
+        (true, _) => BUSY,
+        (false, true) => RESTING,
+        (false, false) => BACKGROUND,
+    }
+}
 
 /// A helper refusal in Korean.
 pub fn refusal_text(r: &Refusal) -> String {
@@ -195,9 +207,21 @@ impl VmPanel {
         if reread {
             self.refresh_soon();
         }
-        let want_check = due(self.last_check, CHECK_EVERY);
-        let helper_running = matches!(&self.lock().check, Some(Ok(c)) if c.helper_running());
-        let want_status = helper_running && due(self.last_status, STATUS_EVERY);
+        let focused = ctx.input(|i| {
+            let v = i.viewport();
+            v.focused != Some(false) && v.minimized != Some(true)
+        });
+        let (helper_running, busy) = {
+            let s = self.lock();
+            (
+                matches!(&s.check, Some(Ok(c)) if c.helper_running()),
+                s.running.is_some()
+                    || matches!(&s.status, Some(Ok(st)) if st.busy || st.stage.working()),
+            )
+        };
+        let (check_every, status_every) = intervals(busy, focused);
+        let want_check = due(self.last_check, check_every);
+        let want_status = helper_running && due(self.last_status, status_every);
         {
             let mut s = self.lock();
             if s.refreshing || !(want_check || want_status) {
@@ -360,5 +384,18 @@ impl VmPanel {
         };
         self.form.wipe_secrets();
         self.request(ctx, "Windows 설치 시작", Request::Install(req));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BACKGROUND, BUSY, RESTING, intervals};
+
+    #[test]
+    fn reads_are_frequent_only_while_something_runs() {
+        assert_eq!(intervals(true, true), BUSY);
+        assert_eq!(intervals(true, false), BUSY);
+        assert_eq!(intervals(false, true), RESTING);
+        assert_eq!(intervals(false, false), BACKGROUND);
     }
 }

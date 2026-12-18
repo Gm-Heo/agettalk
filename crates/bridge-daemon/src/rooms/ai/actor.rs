@@ -66,7 +66,7 @@ use super::limits::{AiLimits, PendingRoom, ProcessSlot};
 use super::output::{
     ANSWER_WATCH, Budget, CONFIRM_MAX, CONFIRM_QUIET, CONFIRM_WINDOW, DETECT_SETTLE, GAP_IDS,
     PromptBudget, Prompts, TwoStep, answer_bytes, arrow_target, echo_shown, region_digest,
-    selector_on, two_step,
+    selector_on, trust_highlighted, two_step,
 };
 use super::queue::{InputItem, InputQueue, TaskWrite};
 use super::reply::{Reply, ReplyPlan, ReplySource, ScreenGate, chunks};
@@ -2584,6 +2584,7 @@ impl Actor {
             TwoStep::Arrows { .. } => {
                 selector_on(&c.before, c.region, c.target, &self.conv.row_texts())
             }
+            TwoStep::TrustNumber => trust_highlighted(c.region, &self.conv.row_texts()),
         };
         let core = self.core.clone();
         let target = Target::Interaction(c.request_id.clone(), true);
@@ -2691,6 +2692,7 @@ impl Actor {
             {
                 let (first, target) = match step {
                     TwoStep::Letter(letter) => (vec![letter], 0),
+                    TwoStep::TrustNumber => (b"1".to_vec(), 0),
                     TwoStep::Arrows { up, count } => {
                         // Where the arrows lead from the menu shown now. None (cannot happen:
                         // the region is the one detected, unchanged): nothing is written.

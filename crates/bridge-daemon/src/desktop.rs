@@ -17,6 +17,9 @@
 //!   screenshot is `desktop.bad_argument`.
 //! * **A VM that is off** is started in the background; the agent gets `desktop.starting` at once,
 //!   and so do its screen and input calls until the start has ended.
+//! * **An idle VM** is shut down after [`IDLE_OFF`] without agent calls, phone views or control,
+//!   and a VM window of the owner ([`DesktopManager::watch_idle`]); agent calls made while it
+//!   goes down hear `desktop.stopping`.
 //! * **Text**: printable ASCII only (Hyper-V's synthetic keyboard). Anything else is refused with
 //!   `desktop.text_not_ascii`, never typed as something else.
 //! * **The phone** (`desktop.view.v1`, gate `desktop_live_view`): the browser live view's hub
@@ -32,7 +35,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use bridge_vm::proto::{DesktopInput, MouseButton, Refusal, Request, Response, Screen};
+use bridge_vm::proto::{
+    DesktopInput, MouseButton, Refusal, Request, Response, Screen, Stage, Status,
+};
 use serde_json::json;
 
 use crate::browser::Driver;
@@ -66,6 +71,74 @@ const VIEW_GAP: Duration = Duration::from_millis(300);
 const VIEW_RETRY: Duration = Duration::from_secs(2);
 /// The rooms' contexts are dropped this long after the last view closed.
 const VIEW_LINGER: Duration = Duration::from_secs(60);
+
+/// The VM is shut down after this long without use (owner, 2026-12-18: the memory it holds;
+/// first 30 minutes, then one hour).
+const IDLE_OFF: Duration = Duration::from_secs(60 * 60);
+/// How often the idle watch looks.
+const IDLE_TICK: Duration = Duration::from_secs(60);
+/// With no use, the helper is asked again at most this often when its last answer was "off",
+/// "not set up" or none (the owner may start the VM from the PC app; asking spawns PowerShell in
+/// the helper).
+const IDLE_RECHECK: Duration = IDLE_OFF;
+
+/// Whether a set-up, running VM that nothing used for [`IDLE_OFF`] is to be shut down.
+fn idle_off_due(s: &Status) -> bool {
+    s.stage == Stage::Ready
+        && !s.busy
+        && s.vm.as_ref().is_some_and(|v| {
+            v.state.eq_ignore_ascii_case("running") && v.uptime_s >= IDLE_OFF.as_secs()
+        })
+}
+
+/// Whether `s` shows a set-up VM that runs.
+fn vm_runs(s: &Status) -> bool {
+    s.stage == Stage::Ready
+        && s.vm
+            .as_ref()
+            .is_some_and(|v| v.state.eq_ignore_ascii_case("running"))
+}
+
+/// When the helper is to be asked again after `s` was not [`idle_off_due`].
+fn idle_recheck(s: &Status) -> Duration {
+    let running = vm_runs(s);
+    match s.vm.as_ref() {
+        // A job of the helper runs: look again soon.
+        _ if s.busy => IDLE_TICK,
+        // Running for a short time (started from the PC app): when it has run long enough.
+        Some(v) if running => IDLE_OFF
+            .saturating_sub(Duration::from_secs(v.uptime_s))
+            .max(IDLE_TICK),
+        _ => IDLE_RECHECK,
+    }
+}
+
+/// Whether the owner has a VM window (`vmconnect.exe`) open: then the VM is in use. An unknown
+/// answer counts as open (never shut down under the owner's hands).
+#[cfg(windows)]
+fn vm_window_open() -> bool {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let tasklist = std::path::Path::new(&root)
+        .join("System32")
+        .join("tasklist.exe");
+    std::process::Command::new(tasklist)
+        .args(["/NH", "/FI", "IMAGENAME eq vmconnect.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_or(true, |o| {
+            !o.status.success()
+                || String::from_utf8_lossy(&o.stdout)
+                    .to_ascii_lowercase()
+                    .contains("vmconnect.exe")
+        })
+}
+
+#[cfg(not(windows))]
+fn vm_window_open() -> bool {
+    false
+}
 
 /// Why a helper call did not get an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +280,16 @@ struct St {
     starting: bool,
     /// Why the last background start failed (told to the next agent that finds the VM off).
     start_failed: Option<StartFailure>,
+    /// The last use of the VM by an agent or the phone (see [`DesktopManager::watch_idle`]).
+    last_use: Option<Instant>,
+    /// The idle watch is shutting the VM down: agent calls are answered `desktop.stopping`
+    /// and nothing starts it meanwhile. Set together with the last look at the uses.
+    stopping: bool,
+    /// The idle watch asks the helper again only from then on.
+    idle_next: Option<Instant>,
+    /// A helper answer showed the VM running and none since showed it off: the idle watch looks
+    /// for the owner's VM window on every tick.
+    vm_running: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +314,8 @@ pub struct DesktopManager {
     control_op: Mutex<()>,
     /// The emergency lock (unset: off).
     locked: OnceLock<crate::pairing_http::LockProbe>,
+    /// Whether the owner has a VM window open (unset: [`vm_window_open`]; tests set a fake).
+    window_probe: OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
     lease_idle: Duration,
     /// [`CALL_TIMEOUT`] (shorter in tests).
     call_timeout: Duration,
@@ -318,6 +403,14 @@ fn starting() -> ToolOutcome {
     )
 }
 
+fn stopping() -> ToolOutcome {
+    err(
+        "desktop.stopping",
+        "the desktop VM was idle and is shutting down now: wait about a minute (desktop_wait), \
+         then try again (it starts again then)",
+    )
+}
+
 fn human_driving() -> ToolOutcome {
     err(
         "desktop.human_driving",
@@ -368,6 +461,7 @@ impl DesktopManager {
             rooms_op: Mutex::new(()),
             control_op: Mutex::new(()),
             locked: OnceLock::new(),
+            window_probe: OnceLock::new(),
             lease_idle,
             call_timeout,
             rt: tokio::runtime::Handle::current(),
@@ -382,6 +476,135 @@ impl DesktopManager {
 
     fn lock(&self) -> MutexGuard<'_, St> {
         self.st.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shuts the VM down (through the guest) once [`IDLE_OFF`] passes with no agent call (a
+    /// `desktop_wait` counts), no phone view or control, and no VM window of the owner. The next
+    /// `desktop_*` call starts it again. Call inside the runtime.
+    pub fn watch_idle(&self) {
+        self.lock().last_use = Some(Instant::now());
+        let me = self.me.clone();
+        self.rt.spawn(async move {
+            loop {
+                tokio::time::sleep(IDLE_TICK).await;
+                let Some(me) = me.upgrade() else {
+                    return;
+                };
+                me.idle_tick(Instant::now()).await;
+            }
+        });
+    }
+
+    /// Marks the VM as used now.
+    fn used(&self) {
+        self.lock().last_use = Some(Instant::now());
+    }
+
+    /// What the helper's answer to `req` says about whether the VM runs.
+    fn note_running(&self, req: &Request, r: &Result<Response, CallError>) {
+        let running = match (req, r) {
+            (Request::Stop {}, Ok(Response::Done | Response::Accepted)) => false,
+            (Request::Status {}, Ok(Response::Status(s))) => vm_runs(s),
+            // Unknown: not looked for until an answer shows it running.
+            (Request::Status {}, _) => false,
+            (
+                _,
+                Ok(Response::Refused {
+                    reason: Refusal::VmOff,
+                }),
+            ) => false,
+            (Request::Stop {}, _) => return,
+            (_, Ok(Response::Screen(_) | Response::Done)) => true,
+            _ => return,
+        };
+        self.lock().vm_running = running;
+    }
+
+    /// Asks, off the async thread, whether the owner has a VM window open.
+    async fn window_open(&self) -> bool {
+        let probe = self.window_probe.get().cloned();
+        tokio::task::spawn_blocking(move || match probe {
+            Some(p) => p(),
+            None => vm_window_open(),
+        })
+        .await
+        .unwrap_or(true)
+    }
+
+    /// One look of the idle watch at `now` (tests pass a later time).
+    async fn idle_tick(&self, now: Instant) {
+        if self.human_driving() {
+            self.lock().last_use = Some(now);
+            return;
+        }
+        let running = {
+            let mut s = self.lock();
+            if s.agent_calls > 0 || !s.streaming.is_empty() {
+                s.last_use = Some(now);
+                return;
+            }
+            s.vm_running
+        };
+        // Every tick while the VM runs: a window closed later still counted until now.
+        if running && self.window_open().await {
+            self.lock().last_use = Some(now);
+            return;
+        }
+        let seen = {
+            let s = self.lock();
+            let idle = s
+                .last_use
+                .is_some_and(|t| now.saturating_duration_since(t) >= IDLE_OFF);
+            if !idle || s.stopping || s.idle_next.is_some_and(|t| now < t) {
+                return;
+            }
+            s.last_use
+        };
+        let status = match self.helper(Request::Status {}, Who::Background).await {
+            Ok(Response::Status(status)) => status,
+            // The helper is off or old: asked again later.
+            _ => {
+                self.lock().idle_next = Some(now + IDLE_RECHECK);
+                return;
+            }
+        };
+        if !idle_off_due(&status) {
+            self.lock().idle_next = Some(now + idle_recheck(&status));
+            return;
+        }
+        // The status was the first to show the VM running: the window was not looked for yet.
+        if !running && self.window_open().await {
+            self.lock().last_use = Some(now);
+            return;
+        }
+        // The last look at the uses and the stop mark as one step: a use that came in while the
+        // helper and the window were asked keeps the VM on; an agent call after this hears
+        // `desktop.stopping` (it set `last_use` before it looks at the mark).
+        {
+            let mut s = self.lock();
+            if s.last_use != seen
+                || s.agent_calls > 0
+                || !s.streaming.is_empty()
+                || s.starting
+                || s.stopping
+            {
+                return;
+            }
+            s.stopping = true;
+        }
+        let r = self.helper(Request::Stop {}, Who::Background).await;
+        {
+            let mut s = self.lock();
+            s.stopping = false;
+            // Done or not: not tried again before then.
+            s.idle_next = Some(now + IDLE_RECHECK);
+        }
+        match r {
+            Ok(Response::Done | Response::Accepted) => {
+                tracing::info!("the desktop VM was idle for an hour: shut it down");
+            }
+            _ => tracing::warn!("the idle desktop VM could not be shut down"),
+        }
     }
 
     /// The owner controls the VM from a phone now.
@@ -411,9 +634,12 @@ impl DesktopManager {
         let deadline = Instant::now() + self.call_timeout;
         // A background call waits for its answer (the pipe client has its own limit).
         if who == Who::Background {
-            return tokio::task::spawn_blocking(move || client.call(&req))
+            let asked = req.clone();
+            let r = tokio::task::spawn_blocking(move || client.call(&asked))
                 .await
                 .unwrap_or_else(|_| Err(CallError::Failed("the call ended".into())));
+            self.note_running(&req, &r);
+            return r;
         }
         let input = matches!(req, Request::Input(_));
         let state = Arc::new(AtomicU8::new(WAITING));
@@ -450,6 +676,7 @@ impl DesktopManager {
                 return Err(CallError::Expired);
             }
             let r = client.call(&req);
+            m.note_running(&req, &r);
             // The VM answers: an old start error is no longer true.
             if matches!(r, Ok(Response::Screen(_) | Response::Done)) {
                 m.lock().start_failed = None;
@@ -502,6 +729,7 @@ impl DesktopManager {
     /// Takes or refreshes the lease of `holder`; `false`: another agent drives.
     fn take_lease(&self, holder: &(String, String), now: Instant) -> bool {
         let mut s = self.lock();
+        s.last_use = Some(now);
         match &mut s.lease {
             Some(l) if l.holder == *holder => {
                 l.until = now + self.lease_idle;
@@ -529,7 +757,10 @@ impl DesktopManager {
 
     async fn handle(&self, caller: &Binding, call: DesktopCall) -> ToolOutcome {
         if let DesktopCall::Wait { ms } = call {
+            // An agent waiting for the VM uses it (the idle watch).
+            self.used();
             tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
+            self.used();
             return ToolOutcome::ok(format!("waited {ms} ms"), None);
         }
         if let DesktopCall::Type { text } = &call
@@ -552,9 +783,16 @@ impl DesktopManager {
                 "another agent is using the desktop VM; try again in a minute or do other work",
             );
         }
-        // Nothing reaches a VM that is still starting.
-        if self.lock().starting {
-            return starting();
+        // Nothing reaches a VM that is still starting or is being shut down (`take_lease` marked
+        // the use first, so the idle watch can't set `stopping` after this look).
+        {
+            let s = self.lock();
+            if s.stopping {
+                return stopping();
+            }
+            if s.starting {
+                return starting();
+            }
         }
         let (req, action) = match call {
             DesktopCall::Screenshot => (
@@ -767,6 +1005,8 @@ impl DesktopManager {
     fn set_streaming(&self, room: &str, on: bool) {
         let start = {
             let mut s = self.lock();
+            // A view opened or closed is a use (the idle watch looks at both under this lock).
+            s.last_use = Some(Instant::now());
             if on {
                 s.streaming.insert(room.to_owned());
             } else {
@@ -976,6 +1216,7 @@ impl DesktopManager {
     /// sideways: the VM's mouse has no horizontal wheel). `Err`: text that is not ASCII, or no
     /// frame yet.
     fn control_request(&self, input: ControlInput) -> Result<Option<Request>, &'static str> {
+        self.used();
         let guest = self.lock().view_guest;
         let at = |x: f64, y: f64| -> Result<(u32, u32), &'static str> {
             let (gw, gh) = guest.ok_or("desktop.no_frame")?;

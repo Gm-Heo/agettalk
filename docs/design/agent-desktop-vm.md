@@ -78,7 +78,16 @@ language = the image's default language, Korean keyboard and formats, the host's
 screens hidden, one local account in Administrators with the owner's password in the answer file's encoding
 (Base64 of UTF-16LE + "Password": **not encryption**). The specialize pass copies `AGTSETUP.CMD` from the answer media
 to `C:\Windows\Setup\Scripts\SetupComplete.cmd`; that script deletes the answer file copies Setup leaves under
-`C:\Windows\Panther` and `Sysprep`, sets the done signal and deletes itself. The media is an ISO 9660 + Joliet image
+`C:\Windows\Panther` and `Sysprep`, sets the done signal and deletes itself. **Auto sign-in and no sleep (owner,
+2026-12-18; new installs only)**: the agents need a signed-in, awake screen without the owner, so the answer file has
+`AutoLogon` for the account (same encoding as its password) and `SetupComplete.cmd` deletes `AutoLogonCount` (the
+sign-in stays on for good), sets sleep and screen-off to never (`powercfg /change standby-timeout-ac 0`,
+`monitor-timeout-ac 0`) and turns off the lock on wake (`CONSOLELOCK 0`). Consequence: the password is stored
+inside the guest (Winlogon `DefaultPassword` or the LSA secret, recoverable by anyone with administrator rights in the
+guest, i.e. by the agents): use a password used nowhere else (e.g. the "만들기" one). VMs
+installed before this change are not changed. Where `SetupComplete.cmd` does not run (some OEM-key installs, §11)
+the sign-in count of 1 from the answer file applies and sleep/lock stay at Windows' defaults. Not verified by a real
+install (§11). The media is an ISO 9660 + Joliet image
 written by `iso9660.rs` (no IMAPI, no script). Edge is the browser (built in; nothing extra is downloaded).
 
 ## 5. Progress, limits, restart
@@ -231,18 +240,29 @@ checked at every start) is slice "isolation" below.
   its turn comes, and an agent's call checks the emergency lock and the owner's control again right before it is sent.
   A point outside the caller's latest screenshot is `desktop.bad_argument`. A VM that is off is started in the
   background by the first call, which gets `desktop.starting` at once (a failed start is told to the next call).
+- **Idle shutdown (owner, 2026-12-18: the memory the VM holds; first 30 minutes, then one hour)**: the daemon shuts the
+  VM down through the guest (the helper's `stop`) after **one hour** without use. Uses: an agent's `desktop_*` call
+  (including `desktop_wait` and calls refused as `desktop.busy`), an open phone view or its control input, and a VM
+  window of the owner (`vmconnect.exe` running; an unknown answer counts as open; once a helper answer has shown
+  the VM running, the window is looked for every minute, so the hour counts from the last minute it was seen open;
+  after a daemon restart with no `desktop_*` call, only from the first status, an hour later). It also needs the helper's status to
+  say `Ready`, not busy, running for at least an hour. The last look at the uses and the "stopping" mark are one step
+  under the manager's lock; an agent call made while the VM goes down gets `desktop.stopping` (try again in a minute)
+  and starts nothing; the next call after it starts the VM again. While the VM is off, not set up, or the helper does
+  not answer, the helper's status is asked at most once an hour (it runs PowerShell); a VM started from the PC app
+  is looked at again when it has run an hour. **Not counted**: work inside the VM that runs without `desktop_*` calls
+  (a long download or install an agent started and left): it is shut down after an hour like any idle VM.
 - Pipe deadlines: the helper drops a client that does not read its answer within 10 s, and the client gives a request
   and its answer 30 s (`CancelSynchronousIo` on the blocked thread), so neither side keeps a thread or a pipe instance.
 - **Korean text is not supported yet**: `Msvm_Keyboard.TypeText` types ASCII only, so `desktop_type` refuses anything
   else (`desktop.text_not_ascii`) instead of typing something wrong. Agents are told to ask the owner in the chat.
   What it needs: a guest-side helper running in the signed-in guest session that types Unicode with `SendInput`
   (`KEYEVENTF_UNICODE`), reached over a Hyper-V socket with a secret placed at creation (or the KVP channel), installed
-  by the unattended setup or added to an installed VM; and a decision on how that session starts (auto sign-in stores
-  the password in the guest registry, which slice 1 avoided). Pressing 한/영 and typing the jamo keys is not offered
+  by the unattended setup or added to an installed VM (the session now starts by auto sign-in, §4.2). Pressing 한/영 and typing the jamo keys is not offered
   as a fallback: it depends on the guest IME state and silently types wrong text when that state is unknown.
 - Transport Bridge ↔ guest helper: Hyper-V socket (AF_HYPERV), one-time secret placed at creation. The guest helper
-  runs without administrator rights in the signed-in guest session. Auto sign-in is **not** configured in slice 1
-  (it would store the password in the guest's registry); the guest-helper slice decides how its session starts.
+  runs without administrator rights in the signed-in guest session (auto sign-in since 2026-12-18, §4.2; slice 1
+  did not configure it).
 - Screenshots limited in size (1280 wide, 300 KB for agents). The phone's live view and remote control reuse the
   browser's (`browser.*` events with the pseudo agent `desktop-vm`, capability `desktop.view.v1`, switch
   `desktop_live_view`): one frame in flight, rate and size caps, memory only; frames are taken only while a view is
@@ -293,6 +313,14 @@ parses and its commands resolve from the system modules, and the worker's WMI me
 `TargetSystem` as a CIM instance, the mouse button indexes 1/2/3, the double click's 60 ms gap, the wheel
 units and sign of `SetScrollPosition`, the thumbnail's largest size and timing, `TypeText` speed, whether the absolute
 position is in guest pixels for every resolution), and the daemon against the real helper.
+
+Auto sign-in, no sleep and the idle shutdown (2026-12-18), verified here: unit tests only (the answer file holds
+`AutoLogon`, `SetupComplete.cmd` holds the registry and `powercfg` lines; the idle watch with a fake helper and a fake
+window check: shutdown after an hour, uses that keep the VM on, a use during the look, `desktop.stopping` during the
+shutdown, no polling while off). **Not run anywhere**: a real install with `AutoLogon` (whether the `AutoLogon`
+password encoding is accepted, whether deleting `AutoLogonCount` in `SetupComplete.cmd` keeps the sign-in on after
+the first sign-in, whether the `powercfg` lines take effect for the signed-in session), the helper's `stop` timing on
+a real VM, and the `tasklist` window check.
 
 Open: the license of the owner's key is the owner's matter; RAM on a 16 GB PC (the screen warns); whether the VM may
 reach the internet by default (owner, isolation slice).

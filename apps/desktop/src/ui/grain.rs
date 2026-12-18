@@ -7,6 +7,8 @@
 //!   backdrop asks for frames about [`WAVE_FRAME`] apart while the window is seen (not
 //!   minimized, hidden or in the background); hover pushes gently, a press pushes further, and a
 //!   push asks for every frame until the dots are home.
+//! - After [`REST_AFTER`] without any pointer or keyboard input the wave rests (the dots stop
+//!   and no frame is asked for) until the next input.
 //! - With motion off ([`super::motion`]) the dots are still, react to nothing and ask for no
 //!   frame (the app's own 250 ms refresh is not this module's).
 //! - Not in the accessibility tree: it is painted, not a widget, and senses only hover, so
@@ -37,9 +39,44 @@ const MAX_ALPHA_DARK: f32 = 0.26;
 const MAX_ALPHA_LIGHT: f32 = 0.20;
 const LAYERS: [(f32, f32); 3] = [(1.0, 0.75), (0.62, 0.65), (0.30, 0.55)];
 
-/// How far apart the idle wave's frames are (about 20 a second): each one redraws the whole
+/// How far apart the idle wave's frames are (about 10 a second): each one redraws the whole
 /// window, and the wave is slow enough (some 10 px a second) to stay smooth.
-pub const WAVE_FRAME: Duration = Duration::from_millis(50);
+pub const WAVE_FRAME: Duration = Duration::from_millis(100);
+
+/// How long without input before the idle wave rests.
+pub const REST_AFTER: Duration = Duration::from_secs(30);
+
+/// A backdrop's wave clock: it runs only while the wave does, so resting or being out of sight
+/// never makes the dots jump.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    wave_time: f64,
+    drawn_at: f64,
+    input_at: f64,
+}
+
+/// Steps the clock of the backdrop `id`. Returns the wave's time and whether it rests.
+fn wave_clock(ctx: &egui::Context, id: Id) -> (f64, bool) {
+    let (now, input) = ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down()));
+    ctx.data_mut(|d| {
+        let c = d.get_temp_mut_or_insert_with(id.with("clock"), || Clock {
+            wave_time: 0.0,
+            drawn_at: now,
+            input_at: now,
+        });
+        let gap = now - c.drawn_at;
+        c.drawn_at = now;
+        // Shown again after not being drawn (another screen): that took input too.
+        if input || gap > 1.0 {
+            c.input_at = now;
+        }
+        let resting = now - c.input_at >= REST_AFTER.as_secs_f64();
+        if !resting {
+            c.wave_time += gap.clamp(0.0, 0.25);
+        }
+        (c.wave_time, resting)
+    })
+}
 
 /// Half the side of a square as large as a disc of radius 1 (sqrt(pi) / 2): a dot drawn as a
 /// square is as bright as the round one was.
@@ -105,7 +142,8 @@ pub fn shapes(ui: &Ui, rect: Rect, id: Id, look: Look) -> Vec<Shape> {
             1.0
         },
     });
-    let (dt, time) = ctx.input(|i| (i.stable_dt, i.time));
+    let dt = ctx.input(|i| i.stable_dt);
+    let (time, resting) = wave_clock(&ctx, id);
     let p = *theme::palette(ui);
     let max_alpha = if ui.visuals().dark_mode {
         MAX_ALPHA_DARK
@@ -151,7 +189,7 @@ pub fn shapes(ui: &Ui, rect: Rect, id: Id, look: Look) -> Vec<Shape> {
     });
     if needs_frame {
         ctx.request_repaint();
-    } else if waving && window_seen(&ctx) {
+    } else if waving && !resting && window_seen(&ctx) {
         ctx.request_repaint_after(WAVE_FRAME);
     }
     if mesh.is_empty() {
@@ -184,7 +222,7 @@ mod tests {
         self, Event, Id, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, pos2, vec2,
     };
 
-    use super::{Look, WAVE_FRAME, paint_behind, reserve};
+    use super::{Look, REST_AFTER, WAVE_FRAME, paint_behind, reserve};
     use admin_view::grain::{Grain, GrainShape};
 
     struct Backdrop {
@@ -339,6 +377,33 @@ mod tests {
             .ctx
             .data(|d| d.get_temp::<std::sync::Arc<egui::Mesh>>(id().with("mesh")));
         assert!(mesh.is_some_and(|m| !m.is_empty()), "no mesh");
+    }
+
+    #[test]
+    fn the_wave_rests_without_input_and_goes_on_at_the_next() {
+        let mut b = Backdrop::new(true);
+        b.run(Vec::new());
+        b.run(Vec::new());
+        // Frames a wave apart, as the app draws them, until past the rest time.
+        for _ in 0..(REST_AFTER.as_millis() / 250 + 2) {
+            b.time += 0.25 - 1.0 / 60.0;
+            b.run(Vec::new());
+        }
+        let still = b.dots();
+        b.time += 0.25;
+        assert_eq!(
+            b.run(Vec::new()),
+            Duration::MAX,
+            "at rest: asked for a frame"
+        );
+        assert_eq!(b.dots(), still, "at rest: a dot moved");
+        // Input elsewhere in the window wakes it.
+        b.run(vec![Event::PointerMoved(pos2(10.0, 180.0))]);
+        // (egui itself asks for a frame or two after input.)
+        b.run(Vec::new());
+        b.run(Vec::new());
+        assert!(throttled(b.run(Vec::new())));
+        assert_ne!(b.dots(), still);
     }
 
     #[test]

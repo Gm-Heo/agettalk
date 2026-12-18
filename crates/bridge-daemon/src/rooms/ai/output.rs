@@ -94,7 +94,13 @@ pub fn answer_bytes(
             .options
             .iter()
             .filter(|o| o.id.len() == 1 && matches!(o.id.as_bytes()[0], b'1'..=b'8'))
-            .map(|o| (o.id.clone(), o.label.clone(), o.id.as_bytes().to_vec()))
+            .map(|o| {
+                let mut bytes = o.id.as_bytes().to_vec();
+                if o.id == "1" && o.label == CODEX_TRUST_LABEL {
+                    bytes.push(b'\r');
+                }
+                (o.id.clone(), o.label.clone(), bytes)
+            })
             .collect(),
         InteractionKind::CursorMenu { selected } => {
             let (up, down): (&[u8], &[u8]) = if application_cursor {
@@ -128,7 +134,15 @@ pub(super) enum TwoStep {
     /// A cursor menu's arrows: `count` times up or down, then the Enter only after
     /// [`selector_on`].
     Arrows { up: bool, count: usize },
+    /// Codex's folder trust screen: `1` only highlights "Trust and continue", the Enter only
+    /// after [`trust_highlighted`].
+    TrustNumber,
 }
+
+/// Item 1 of Codex's folder trust screen (0.175: the number highlights, Enter confirms). Only
+/// this screen gets an Enter after its number: elsewhere a left-over Enter could approve the
+/// next question.
+const CODEX_TRUST_LABEL: &str = "Trust and continue";
 
 /// How `bytes` (an answer's) are written in two steps. `None`: in one step (Enter alone, a menu
 /// number).
@@ -137,6 +151,9 @@ pub(super) fn two_step(bytes: &[u8]) -> Option<TwoStep> {
         && letter.is_ascii_alphabetic()
     {
         return Some(TwoStep::Letter(*letter));
+    }
+    if bytes == b"1\r" {
+        return Some(TwoStep::TrustNumber);
     }
     let keys = bytes.strip_suffix(b"\r")?;
     if keys.is_empty() || keys.len() % 3 != 0 {
@@ -179,6 +196,21 @@ pub fn selector_on(
         }
         _ => false,
     }
+}
+
+/// Whether the question's region (`region`, rows of `rows_now`) still shows Codex's folder
+/// trust screen with "1. Trust and continue" highlighted (the `›` in front of it). Anything else
+/// (the screen gone, the highlight elsewhere) is no Enter.
+pub(super) fn trust_highlighted(region: (u16, u16), rows_now: &[String]) -> bool {
+    let (a, b) = (usize::from(region.0), usize::from(region.1));
+    rows_now.get(a..=b).is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row.trim()
+                .strip_prefix('›')
+                .and_then(|r| r.trim_start().strip_prefix("1. "))
+                .is_some_and(|label| label.trim() == CODEX_TRUST_LABEL)
+        })
+    })
 }
 
 /// The item a cursor menu answer's arrows lead to from the menu shown in `before` (the
@@ -693,6 +725,43 @@ mod tests {
         assert_eq!(two_step(b"\r"), None);
         assert_eq!(two_step(b"1"), None);
         assert_eq!(two_step(b"yes\r"), None);
+    }
+
+    /// Codex's folder trust screen: item 1 is `1` then a checked Enter; item 2 and every other
+    /// numbered menu stay the number alone.
+    #[test]
+    fn codex_trust_screen_gets_an_enter_after_its_number() {
+        use bridge_pty::detect::detect;
+        let blank = |_: usize| false;
+        let screen = |lines: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = lines.iter().map(|s| (*s).to_owned()).collect();
+            v.resize(10, String::new());
+            v
+        };
+        let r = screen(&[
+            "  Folder access",
+            "",
+            "› 1. Trust and continue",
+            "  2. Quit",
+            "",
+            "  enter continue · esc quit",
+        ]);
+        let c = detect(&r, (9, 0), &blank).expect("a candidate");
+        let b: Vec<_> = answer_bytes(&c, &r, (9, 0), false)
+            .into_iter()
+            .map(|(_, _, b)| b)
+            .collect();
+        assert_eq!(b, [b"1\r".to_vec(), b"2".to_vec()]);
+        assert_eq!(two_step(&b[0]), Some(TwoStep::TrustNumber));
+        assert!(trust_highlighted(c.rows, &r));
+        let moved = screen(&["  Folder access", "", "  1. Trust and continue", "› 2. Quit"]);
+        assert!(!trust_highlighted(c.rows, &moved));
+        assert!(!trust_highlighted(c.rows, &screen(&["> ready"])));
+        let other = screen(&["› 1. Yes", "  2. No", "", "  enter continue"]);
+        let c = detect(&other, (9, 0), &blank).expect("a candidate");
+        for (_, _, bytes) in answer_bytes(&c, &other, (9, 0), false) {
+            assert_eq!(two_step(&bytes), None);
+        }
     }
 
     /// A cursor menu (no numbers): the selected item is Enter alone, another one the arrows
