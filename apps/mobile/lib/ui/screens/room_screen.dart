@@ -59,9 +59,6 @@ class _RoomScreenState extends State<RoomScreen> {
   void initState() {
     super.initState();
     PrivacyChannel.retainSecure();
-    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
   }
 
   @override
@@ -142,6 +139,19 @@ class _RoomScreenState extends State<RoomScreen> {
     if (mounted) setState(() {});
   }
 
+  /// 시간이 흐르며 달라지는 것(남은 시간, 실행 중인 명령의 경과, 승인 요청 만료)이 있는 동안에만
+  /// 1초마다 다시 그린다(서버 타이머가 기준).
+  void _syncTick(bool counting) {
+    if (counting) {
+      _tick ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      _tick?.cancel();
+      _tick = null;
+    }
+  }
+
   Duration? _remaining(RoomView r) {
     if (!(r.stage == ConnectStage.connected ||
         r.stage == ConnectStage.detached)) {
@@ -158,6 +168,7 @@ class _RoomScreenState extends State<RoomScreen> {
       builder: (context, _) {
         final r = repo.room(widget.roomId);
         if (r == null) {
+          _syncTick(false);
           return Scaffold(
             appBar: AppBar(),
             body: const Center(child: Text('방이 없습니다 (삭제되었거나 목록에 없음)')),
@@ -177,6 +188,11 @@ class _RoomScreenState extends State<RoomScreen> {
             connected &&
             (r.expiringSoon ||
                 (remaining != null && remaining <= kExpiryWarning));
+        _syncTick(
+          (remaining != null && remaining > Duration.zero) ||
+              _waitingApproval(r) != null ||
+              r.timeline.any((e) => e is CommandEntry && !e.isFinished && commandRunOf(e) != null),
+        );
         final now = repo.monotonicNow();
         final entries = r.timeline.reversed.toList();
         _jump.observeNewest(entries.isEmpty ? null : entries.first);

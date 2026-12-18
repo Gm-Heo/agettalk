@@ -26,6 +26,10 @@ struct Fake {
     screen: AtomicU8,
     /// Calls running now.
     running: AtomicUsize,
+    /// How long the VM has run (`status`), in seconds.
+    uptime_s: AtomicU64,
+    /// `stop` takes this long (ms).
+    stop_ms: AtomicU64,
 }
 
 const JPEG: [u8; 8] = [0xff, 0xd8, 0xff, 0xe0, 0, 0, 0xff, 0xd9];
@@ -45,6 +49,9 @@ impl VmClient for Fake {
         if matches!(req, Request::Start {}) {
             std::thread::sleep(Duration::from_millis(self.start_ms.load(Ordering::SeqCst)));
         }
+        if matches!(req, Request::Stop {}) {
+            std::thread::sleep(Duration::from_millis(self.stop_ms.load(Ordering::SeqCst)));
+        }
         self.running.fetch_sub(1, Ordering::SeqCst);
         if self.helper_off.load(Ordering::SeqCst) {
             return Err(CallError::HelperOff);
@@ -61,6 +68,25 @@ impl VmClient for Fake {
             },
             Request::Start {} => {
                 self.off.store(false, Ordering::SeqCst);
+                Response::Done
+            }
+            Request::Status {} => Response::Status(Box::new(Status {
+                stage: Stage::Ready,
+                vm: Some(bridge_vm::proto::VmView {
+                    id: "vm".into(),
+                    state: if off { "Off" } else { "Running" }.into(),
+                    uptime_s: if off {
+                        0
+                    } else {
+                        self.uptime_s.load(Ordering::SeqCst)
+                    },
+                    memory_mb: 4096,
+                    vhd_bytes: 0,
+                }),
+                ..Status::default()
+            })),
+            Request::Stop {} => {
+                self.off.store(true, Ordering::SeqCst);
                 Response::Done
             }
             _ if off => Response::Refused {
@@ -687,4 +713,177 @@ async fn an_unchanged_screen_is_not_sent_again() {
     // The screen changes: the phone gets it.
     fake.screen.store(1, Ordering::SeqCst);
     until(|| sent("phone").len() == 2).await;
+}
+
+// ------------------------------------------------------------------ the idle watch
+
+fn count(f: &Fake, which: fn(&Request) -> bool) -> usize {
+    f.seen.lock().unwrap().iter().filter(|r| which(r)).count()
+}
+
+fn is_status(r: &Request) -> bool {
+    matches!(r, Request::Status {})
+}
+
+fn is_stop(r: &Request) -> bool {
+    matches!(r, Request::Stop {})
+}
+
+/// A manager whose VM has run two hours, last used now, with no VM window open.
+fn idle_setup() -> (Arc<Fake>, Arc<DesktopManager>, Arc<AtomicBool>) {
+    let fake = Arc::new(Fake::default());
+    fake.uptime_s.store(2 * 3600, Ordering::SeqCst);
+    let m = DesktopManager::new(fake.clone());
+    let window = Arc::new(AtomicBool::new(false));
+    let w = window.clone();
+    let _ = m
+        .window_probe
+        .set(Arc::new(move || w.load(Ordering::SeqCst)));
+    m.used();
+    (fake, m, window)
+}
+
+fn later(minutes: u64) -> Instant {
+    Instant::now() + Duration::from_secs(minutes * 60)
+}
+
+/// An hour without use: the VM is shut down; then the helper is not asked every minute while
+/// the VM is off; the next agent call starts it again.
+#[tokio::test]
+async fn an_idle_vm_is_shut_down_and_not_polled_while_off() {
+    let (fake, m, _) = idle_setup();
+    // Not yet an hour.
+    m.idle_tick(later(59)).await;
+    assert_eq!(count(&fake, is_status), 0);
+    m.idle_tick(later(61)).await;
+    assert_eq!(count(&fake, is_stop), 1);
+    assert!(fake.off.load(Ordering::SeqCst));
+    assert!(!m.lock().stopping);
+    // Off: the next minutes do not ask the helper.
+    for min in 62..100 {
+        m.idle_tick(later(min)).await;
+    }
+    assert_eq!(count(&fake, is_status), 1);
+    // Much later it is asked again (the owner may have started it from the PC app).
+    m.idle_tick(later(122)).await;
+    assert_eq!(count(&fake, is_status), 2);
+    // The next agent call starts it.
+    let a = caller("lane-a", "agent-a");
+    let o = run(&m, &a, DesktopCall::Screenshot).await;
+    assert_eq!(code(&o), Some("desktop.starting"));
+    until(|| !m.lock().starting).await;
+    assert!(!fake.off.load(Ordering::SeqCst));
+}
+
+/// Agent calls, a `desktop_wait`, an open phone view, the owner's VM window and a VM that has
+/// not run an hour yet keep it on.
+#[tokio::test]
+async fn uses_keep_the_vm_on() {
+    let (fake, m, window) = idle_setup();
+    let a = caller("lane-a", "agent-a");
+    // A desktop_wait is a use.
+    m.lock().last_use = Some(Instant::now() - Duration::from_secs(1));
+    let before = m.lock().last_use;
+    assert!(!run(&m, &a, DesktopCall::Wait { ms: 1 }).await.is_error);
+    assert!(m.lock().last_use > before);
+    // An agent call under way.
+    m.lock().agent_calls = 1;
+    m.idle_tick(later(61)).await;
+    m.lock().agent_calls = 0;
+    assert_eq!(count(&fake, is_status), 0);
+    // An open view.
+    m.lock().streaming.insert("room-1".into());
+    m.idle_tick(later(122)).await;
+    m.lock().streaming.clear();
+    assert_eq!(count(&fake, is_status), 0);
+    // The owner's VM window.
+    window.store(true, Ordering::SeqCst);
+    m.idle_tick(later(183)).await;
+    assert_eq!(count(&fake, is_status), 1);
+    window.store(false, Ordering::SeqCst);
+    // Started 10 minutes ago (from the PC app): asked again when it has run an hour.
+    fake.uptime_s.store(600, Ordering::SeqCst);
+    m.idle_tick(later(244)).await;
+    assert_eq!(count(&fake, is_status), 2);
+    m.idle_tick(later(250)).await;
+    assert_eq!(count(&fake, is_status), 2);
+    fake.uptime_s.store(2 * 3600, Ordering::SeqCst);
+    m.idle_tick(later(295)).await;
+    assert_eq!(count(&fake, is_status), 3);
+    assert_eq!(count(&fake, is_stop), 1);
+}
+
+/// A use while the helper is asked keeps the VM on.
+#[tokio::test]
+async fn a_use_during_the_look_keeps_the_vm_on() {
+    let (fake, m, _) = idle_setup();
+    fake.delay_ms.store(300, Ordering::SeqCst);
+    let m1 = m.clone();
+    let tick = tokio::spawn(async move { m1.idle_tick(later(61)).await });
+    until(|| fake.running.load(Ordering::SeqCst) == 1).await;
+    // A phone view opens meanwhile, and closes again before the last look.
+    m.set_streaming("room-1", true);
+    m.lock().streaming.clear();
+    tick.await.unwrap();
+    assert_eq!(count(&fake, is_status), 1);
+    assert_eq!(count(&fake, is_stop), 0);
+    assert!(!fake.off.load(Ordering::SeqCst));
+}
+
+/// Agent calls while the VM goes down hear `desktop.stopping` and start nothing; after it, the
+/// next call starts it.
+#[tokio::test]
+async fn calls_during_the_shutdown_hear_stopping() {
+    let (fake, m, _) = idle_setup();
+    fake.stop_ms.store(500, Ordering::SeqCst);
+    let m1 = m.clone();
+    let tick = tokio::spawn(async move { m1.idle_tick(later(61)).await });
+    until(|| m.lock().stopping).await;
+    let a = caller("lane-a", "agent-a");
+    for call in [DesktopCall::Screenshot, click(1, 1)] {
+        assert_eq!(code(&run(&m, &a, call).await), Some("desktop.stopping"));
+    }
+    tick.await.unwrap();
+    assert!(!m.lock().stopping);
+    assert_eq!(count(&fake, |r| matches!(r, Request::Start {})), 0);
+    assert!(fake.inputs().is_empty());
+    assert_eq!(m.lock().start_failed, None);
+    let o = run(&m, &a, DesktopCall::Screenshot).await;
+    assert_eq!(code(&o), Some("desktop.starting"));
+    until(|| !m.lock().starting).await;
+    assert!(!run(&m, &a, DesktopCall::Screenshot).await.is_error);
+}
+
+/// The owner's VM window is looked for on every tick while the VM runs: closed after the hour has
+/// nearly passed, the VM stays on until an hour after the last tick that saw it open. Once the VM
+/// is off, it is not looked for.
+#[tokio::test]
+async fn a_closed_vm_window_counts_until_it_was_last_seen() {
+    let fake = Arc::new(Fake::default());
+    fake.uptime_s.store(2 * 3600, Ordering::SeqCst);
+    let m = DesktopManager::new(fake.clone());
+    let window = Arc::new(AtomicBool::new(true));
+    let looks = Arc::new(AtomicUsize::new(0));
+    let (w, l) = (window.clone(), looks.clone());
+    let _ = m.window_probe.set(Arc::new(move || {
+        l.fetch_add(1, Ordering::SeqCst);
+        w.load(Ordering::SeqCst)
+    }));
+    // A screenshot shows that the VM runs.
+    let a = caller("lane-a", "agent-a");
+    assert!(!run(&m, &a, DesktopCall::Screenshot).await.is_error);
+    m.idle_tick(later(30)).await;
+    m.idle_tick(later(55)).await;
+    assert_eq!(looks.load(Ordering::SeqCst), 2);
+    window.store(false, Ordering::SeqCst);
+    for min in [56, 61, 114] {
+        m.idle_tick(later(min)).await;
+    }
+    assert_eq!(count(&fake, is_status), 0);
+    assert_eq!(count(&fake, is_stop), 0);
+    m.idle_tick(later(116)).await;
+    assert_eq!(count(&fake, is_stop), 1);
+    let seen = looks.load(Ordering::SeqCst);
+    m.idle_tick(later(117)).await;
+    assert_eq!(looks.load(Ordering::SeqCst), seen);
 }

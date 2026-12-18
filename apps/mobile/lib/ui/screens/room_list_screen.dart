@@ -53,13 +53,16 @@ class _RoomListScreenState extends State<RoomListScreen> {
 
   RoomRepository get repo => widget.repo;
 
-  @override
-  void initState() {
-    super.initState();
-    // 남은 시간 표시만 갱신한다(서버 타이머가 기준).
-    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
+  /// 남은 시간이 보이는 방이 있는 동안에만 1초마다 다시 그린다(서버 타이머가 기준).
+  void _syncTick(bool counting) {
+    if (counting) {
+      _tick ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      _tick?.cancel();
+      _tick = null;
+    }
   }
 
   @override
@@ -236,6 +239,7 @@ class _RoomListScreenState extends State<RoomListScreen> {
       listenable: Listenable.merge([repo, ?scope?.panes]),
       builder: (context, _) {
         final rooms = repo.rooms;
+        _syncTick(rooms.any((r) => (_timeLeft(r, repo.monotonicNow()) ?? Duration.zero) > Duration.zero));
         // AI 는 채팅방마다 한 줄(Bridge 가 `ai.group.v1` 을 알릴 때만), 최근 대화가 위로.
         final showTalk = repo.talks.supported;
         final talks = showTalk ? _byRecent(repo.talks.rooms) : const <AiTalkController>[];
@@ -574,6 +578,12 @@ class _ApprovalKeyPanel extends StatelessWidget {
   _ => (Tone.warn, false),
 };
 
+/// 방 목록에 보이는 남은 시간. 연결이 살아 있을 때만.
+Duration? _timeLeft(RoomView r, Duration now) {
+  final live = r.stage == ConnectStage.connected || r.stage == ConnectStage.detached;
+  return live ? r.remaining?.remainingAt(now) : null;
+}
+
 class _RoomTile extends StatelessWidget {
   const _RoomTile({
     required this.room,
@@ -596,8 +606,7 @@ class _RoomTile extends StatelessWidget {
     final theme = Theme.of(context);
     final p = AppPalette.of(context);
     final prod = r.info.envLabel == EnvLabel.prod;
-    final live = r.stage == ConnectStage.connected || r.stage == ConnectStage.detached;
-    final left = live ? r.remaining?.remainingAt(now) : null;
+    final left = _timeLeft(r, now);
     // 이 폰이 시작한 흐름이 없으면 Bridge 가 본 세션 상태(다른 기기 세션 포함)를 보여 준다.
     final other = r.stage == ConnectStage.idle && r.session.isLive;
     final state = other

@@ -266,6 +266,21 @@ void main() {
       expect(steps, inInclusiveRange(3, 4));
     });
 
+    testWidgets('without touch the wave rests after a while; a touch anywhere wakes it', (t) async {
+      await t.pumpWidget(_app(_grain()));
+      final state = _grainState(t);
+      await t.pump(GrainBackdropState.restAfter + const Duration(seconds: 1));
+      expect(state.debugIdleActive, isFalse);
+      final rested = state.debugWaveTime;
+      await t.pump(const Duration(seconds: 5));
+      expect(state.debugWaveTime, rested);
+      // 배경 밖을 터치해도 다시 흐른다(멈춘 시각에서 이어서).
+      await t.tapAt(const Offset(2, 2));
+      expect(state.debugIdleActive, isTrue);
+      await _frames(t, 10);
+      expect(state.debugWaveTime, greaterThan(rested));
+    });
+
     testWidgets('a covered route stops the wave (TickerMode)', (t) async {
       await t.pumpWidget(_app(TickerMode(enabled: false, child: _grain())));
       final state = _grainState(t);

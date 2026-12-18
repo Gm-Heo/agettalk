@@ -303,9 +303,9 @@ fn desktop_manager() -> Option<Arc<crate::desktop::DesktopManager>> {
     }
     #[cfg(windows)]
     {
-        Some(crate::desktop::DesktopManager::new(Arc::new(
-            crate::desktop::HelperClient,
-        )))
+        let manager = crate::desktop::DesktopManager::new(Arc::new(crate::desktop::HelperClient));
+        manager.watch_idle();
+        Some(manager)
     }
     #[cfg(not(windows))]
     {
