@@ -23,6 +23,7 @@ use bridge_admin::proto::{
 };
 use eframe::egui::{Checkbox, ComboBox, RichText, TextEdit, Ui};
 
+use super::pick::{Pick, browse};
 use super::{Frame, Probe, UiAction, agent_icon, earlier_results, result_lines, theme};
 use crate::cli_detect::CliScan;
 use crate::model::{ActionKind, Model};
@@ -416,11 +417,18 @@ fn profile_form(
             ui.radio_value(&mut form.tls, TlsChoice::Path, "PC의 인증서 파일");
         });
         if form.tls == TlsChoice::Path {
-            ui.add(
-                TextEdit::singleline(&mut form.tls_path)
-                    .hint_text("D:\\certs\\db-ca.pem")
-                    .desired_width(360.0),
-            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut form.tls_path)
+                        .hint_text("D:\\certs\\db-ca.pem")
+                        .desired_width(360.0),
+                );
+                let kind = Pick::File {
+                    name: "인증서",
+                    exts: &["pem", "cer", "crt", "der"],
+                };
+                browse(ui, "tls", &mut form.tls_path, kind);
+            });
             ui.weak("DER 또는 PEM 인증서 하나. Bridge가 파일을 직접 읽습니다(링크·바로가기 거부).");
         }
         ui.horizontal_wrapped(|ui| {
@@ -715,6 +723,11 @@ fn exec_form(
                 })
                 .desired_width(360.0),
         );
+        let kind = Pick::File {
+            name: "실행 파일",
+            exts: &[],
+        };
+        browse(ui, "exec", &mut form.path, kind);
     });
     ui.weak(text::EXEC_PATH_NOTE);
     if form.runs_as_shell() == Some(true) {
@@ -947,6 +960,11 @@ pub fn ssh_keys(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, 
                     .hint_text("D:\\keys\\id_ed25519")
                     .desired_width(320.0),
             );
+            let kind = Pick::File {
+                name: "키 파일",
+                exts: &[],
+            };
+            browse(ui, "key", &mut state.key_path, kind);
         });
         let checked = ConfigTarget::key_import(&state.key_name, &state.key_path);
         if let (Err(problem), false) = (&checked, state.key_path.is_empty()) {
@@ -998,6 +1016,11 @@ pub fn ssh_keys(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, 
                                 .hint_text("D:\\keys\\id_ed25519_new")
                                 .desired_width(320.0),
                         );
+                        let kind = Pick::File {
+                            name: "키 파일",
+                            exts: &[],
+                        };
+                        browse(ui, "key-replace", &mut state.replace_path, kind);
                     });
                     let checked =
                         ConfigTarget::key_replace(key, &state.replace_path, list.instance);
@@ -1749,11 +1772,19 @@ pub fn backup(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, fr
         }
         ui.add_space(4.0);
         ui.label(text::BACKUP_PATH_LABEL);
-        ui.add(
-            TextEdit::singleline(&mut state.backup_path)
-                .hint_text(r"D:\backups\agettalk.agtbak")
-                .desired_width(420.0),
-        );
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut state.backup_path)
+                    .hint_text(r"D:\backups\agettalk.agtbak")
+                    .desired_width(420.0),
+            );
+            // A save dialog: it also picks a backup that exists (to inspect it).
+            let kind = Pick::Save {
+                name: "백업 파일",
+                exts: &["agtbak"],
+            };
+            browse(ui, "backup", &mut state.backup_path, kind);
+        });
         ui.weak(text::BACKUP_PASSPHRASE_NOTE);
         let create = ConfigTarget::backup_create(&state.backup_path, run);
         let inspect = ConfigTarget::backup_inspect(&state.backup_path, run);
@@ -1890,15 +1921,18 @@ pub fn ai_chat(ui: &mut Ui, state: &mut ConfigUi, model: &Model, now: Instant, f
         ui.add_enabled_ui(fresh, |ui| {
             ui.add_space(4.0);
             ui.label(text::AI_ROOT_PATH_LABEL);
-            ui.add(
-                TextEdit::singleline(&mut state.ai_root_path)
-                    .hint_text(if cfg!(windows) {
-                        r"D:\ai"
-                    } else {
-                        "/home/me/ai"
-                    })
-                    .desired_width(420.0),
-            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut state.ai_root_path)
+                        .hint_text(if cfg!(windows) {
+                            r"D:\ai"
+                        } else {
+                            "/home/me/ai"
+                        })
+                        .desired_width(420.0),
+                );
+                browse(ui, "ai-root", &mut state.ai_root_path, Pick::Folder);
+            });
             let checked = ConfigTarget::ai_root_set(&state.ai_root_path, view, settings.instance);
             if let (Err(problem), false) = (&checked, state.ai_root_path.trim().is_empty()) {
                 ui.label(theme::attention(ui, format!("▲ {problem}")));
@@ -2254,6 +2288,11 @@ fn ai_agent_form(
                 })
                 .desired_width(360.0),
         );
+        let kind = Pick::File {
+            name: "PNG 그림",
+            exts: &["png"],
+        };
+        browse(ui, "icon", &mut icon_path.0, kind);
     });
     ui.weak(text::AI_ICON_FILE_RULES);
     let file = ConfigTarget::ai_icon_file(&form.view, &icon_path.0, form.listed_in);

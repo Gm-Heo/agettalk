@@ -47,6 +47,11 @@ windows-sys = { workspace = true, features = [
 # add nothing; elsewhere they would pull GTK). The icon's pixels come from eframe's PNG reader.
 tray-icon = { version = "=0.28.0", default-features = false }
 
+# The "찾아보기…" file and folder dialogs (`ui/pick.rs`; owner approved 2026-12-18). Windows and
+# macOS only, no default features (on Linux they would pull Wayland/portal crates).
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+rfd = { version = "=0.18.0", default-features = false }
+
 [dev-dependencies]
 # Paused time for the worker tests.
 tokio = { workspace = true, features = ["test-util"] }

@@ -13,6 +13,7 @@ use bridge_vm::host::HyperV;
 use bridge_vm::proto::{Problem, ProblemKind, Stage, Status};
 use eframe::egui::{self, ComboBox, DragValue, ProgressBar, RichText, TextEdit, Ui};
 
+use super::pick::{Pick, browse};
 use super::theme;
 use crate::desktop_vm::VmPanel;
 
@@ -472,11 +473,18 @@ fn install_section(
                 });
         });
         ui.label("ISO 파일 경로");
-        ui.add(
-            TextEdit::singleline(&mut panel.form.iso_path)
-                .hint_text(r"D:\Downloads\Win11_Korean_x64.iso")
-                .desired_width(460.0),
-        );
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut panel.form.iso_path)
+                    .hint_text(r"D:\Downloads\Win11_Korean_x64.iso")
+                    .desired_width(460.0),
+            );
+            let kind = Pick::File {
+                name: "ISO 파일",
+                exts: &["iso"],
+            };
+            browse(ui, "iso", &mut panel.form.iso_path, kind);
+        });
         let path = panel.form.iso_path.trim().trim_matches('"').to_owned();
         let path_ok = check::iso_path(&path).is_ok();
         if !path.is_empty() && !path_ok {

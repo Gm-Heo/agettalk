@@ -14,6 +14,7 @@ pub mod help;
 pub mod mcp;
 pub mod motion;
 pub mod pairing;
+pub mod pick;
 pub mod qr;
 pub mod revoke;
 mod risky;
