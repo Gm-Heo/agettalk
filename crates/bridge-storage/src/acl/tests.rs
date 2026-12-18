@@ -959,6 +959,8 @@ fn the_daemons_own_folders_are_accepted() {
         fs::create_dir(data.join(sub)).unwrap();
         fs::write(data.join(sub).join("file"), b"x").unwrap();
     }
+    // The browser's profiles are trees: only their folder is checked.
+    fs::create_dir_all(data.join(crate::BROWSER_DIR).join(r"p-1\Default")).unwrap();
     dir.check().unwrap();
 }
 

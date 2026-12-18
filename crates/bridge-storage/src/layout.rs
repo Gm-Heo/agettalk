@@ -20,6 +20,11 @@ pub const MCP_BACKUP_DIR: &str = "mcp-backups";
 /// See [`SUBDIRS`]. The daemon keeps unsent phone uploads here.
 pub const ATTACH_STAGING_DIR: &str = "attach-staging";
 
+/// The agent browser's throwaway profiles (`bridge-daemon` `browser`). A browser profile is a
+/// tree of its own that the store never reads, so only the folder itself is checked, never what
+/// is in it. The same omission as above stopped a Bridge that had used the browser (2026-12-17).
+pub const BROWSER_DIR: &str = "browser";
+
 /// What the checked directory holds, judged by its names only. A name in another letter case is
 /// "something else", so it can never make a directory look emptier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

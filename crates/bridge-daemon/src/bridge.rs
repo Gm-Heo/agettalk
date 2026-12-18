@@ -3178,7 +3178,7 @@ impl PreparedBridge {
                 crate::rooms::ai::mcp_profiles::ExecMcpProfiles::new(&handle.ops.rooms),
             )),
             // The agent browser's folder (temporary profiles only; made on its first start).
-            browser_dir: config.data_dir.as_ref().map(|d| d.join("browser")),
+            browser_dir: config.data_dir.as_ref().map(|d| d.join(bridge_storage::BROWSER_DIR)),
             // Its saved logins (read only by a fill or a list, step 5).
             browser_store: Some(Arc::new(handle.ops.store.clone())),
             ..Default::default()

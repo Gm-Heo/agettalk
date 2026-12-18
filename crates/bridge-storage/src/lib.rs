@@ -56,7 +56,7 @@ pub mod history;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod layout;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub use layout::{ATTACH_STAGING_DIR, MCP_BACKUP_DIR};
+pub use layout::{ATTACH_STAGING_DIR, BROWSER_DIR, MCP_BACKUP_DIR};
 pub mod network;
 pub mod orchestration;
 pub mod protect;

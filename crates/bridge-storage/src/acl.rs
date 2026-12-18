@@ -68,7 +68,7 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 use crate::fsutil::{DirLock, LockError};
 pub(crate) use crate::layout::Layout;
-use crate::layout::{Names, SUBDIRS};
+use crate::layout::{BROWSER_DIR, Names, SUBDIRS};
 use crate::store::LOCK_FILE;
 #[cfg(test)]
 use crate::store::{STAGING_DIR, STORE_DIR};
@@ -1101,10 +1101,11 @@ impl CheckedDir {
             }
             let file = open_nofollow(&path).map_err(io_err("open", &path))?;
             let is_subdir = SUBDIRS.iter().any(|d| name == *d);
-            if !is_subdir {
+            let opaque = name == BROWSER_DIR;
+            if !is_subdir && !opaque {
                 self.refuse_directory(&path, &file)?;
             }
-            let real = self.check_entry(&path, &file, is_subdir, &self.real)?;
+            let real = self.check_entry(&path, &file, is_subdir || opaque, &self.real)?;
             if is_subdir {
                 for (path, _) in entries(&path)? {
                     let file = open_nofollow(&path).map_err(io_err("open", &path))?;

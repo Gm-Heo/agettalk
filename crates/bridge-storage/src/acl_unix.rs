@@ -59,7 +59,7 @@ use ring::digest;
 
 use crate::fsutil::{DirLock, LockError};
 pub(crate) use crate::layout::Layout;
-use crate::layout::{Names, SUBDIRS};
+use crate::layout::{BROWSER_DIR, Names, SUBDIRS};
 use crate::store::LOCK_FILE;
 
 // ---------------------------------------------------------------------------- path (pure)
@@ -464,7 +464,8 @@ impl CheckedDir {
                 lock_seen = true;
                 continue;
             }
-            if !SUBDIRS.iter().any(|d| name == *d) {
+            let opaque = name == BROWSER_DIR;
+            if !opaque && !SUBDIRS.iter().any(|d| name == *d) {
                 check_file(&self.dir, &name, &path, me, dev)?;
                 continue;
             }
@@ -472,6 +473,9 @@ impl CheckedDir {
             meta::check_private_dir(&seen, me).map_err(|v| violation(&path, v))?;
             if seen.dev != dev {
                 return Err(kind_err(&path, KindProblem::MountPoint));
+            }
+            if opaque {
+                continue;
             }
             let sub = self.dir.open_dir(&name).map_err(os_err("open", &path))?;
             if !check_private_dir(&sub, &path, me)?.same_object(&seen) {
