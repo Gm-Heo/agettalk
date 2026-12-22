@@ -298,6 +298,16 @@ fn spinners_and_progress_bars_are_left_out() {
     assert!(!is_noise("100% done"));
 }
 
+/// Claude Code's `· Combobulating…` / `* Combobulating…` frames count as noise; bullets do not.
+#[test]
+fn claude_code_spinner_words_are_noise() {
+    assert!(is_noise("· Combobulating…"));
+    assert!(is_noise("* Combobulating…"));
+    assert!(!is_noise("* another"));
+    assert!(!is_noise("* two words…"));
+    assert!(!is_noise("· a note"));
+}
+
 /// Blocks stay within 32 KiB; what does not fit goes on in the next block, nothing is lost.
 #[test]
 fn blocks_are_bounded_and_split() {

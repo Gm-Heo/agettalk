@@ -998,7 +998,7 @@ impl Assembler {
             || self.is_typed(line, now)
             || is_noise(line)
             || only_prompt(line)
-            || (self.strip_typed && self.status.drops(line))
+            || (self.strip_typed && (is_long_rule(line) || self.status.drops(line)))
         {
             return;
         }
@@ -1233,9 +1233,27 @@ pub fn is_noise(line: &str) -> bool {
             return true;
         }
     }
+    // Claude Code's own spinner frames: `· Combobulating…`, `* Combobulating…` (one word, then
+    // an ellipsis). A bullet such as `* item` has no such word, so it stays.
+    if matches!(first, '·' | '*' | '✳') && t.chars().count() <= 80 {
+        if let Some(word) = t[first.len_utf8()..].strip_prefix(' ') {
+            if let Some((verb, _)) = word.split_once('…') {
+                if !verb.is_empty() && !verb.contains(' ') {
+                    return true;
+                }
+            }
+        }
+    }
     let bar = t.chars().filter(|c| bar_glyph(*c)).count();
     let visible = t.chars().filter(|c| !c.is_whitespace()).count();
     bar >= 10 && bar * 10 >= visible * 4 && (t.contains('%') || has_fraction(t))
+}
+
+/// A horizontal rule of an agent CLI's screen (`──────…`, at least 20): not a table border,
+/// which has corners and joints.
+fn is_long_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.chars().count() >= 20 && t.chars().all(|c| matches!(c, '─' | '━' | '═'))
 }
 
 /// A line of a full-screen CLI's own UI, never part of what it answered (2026-12-14: a Claude
@@ -1297,6 +1315,13 @@ fn status_line(line: &str) -> Option<Status> {
     }
     if lower.ends_with("(ctrl+o to expand)") {
         return Some(Status::Tools);
+    }
+    // `⎿ Tip: You haven't used the frontend-design plugin lately…` under the spinner; its
+    // wrapped lines are indented deeper and go with it.
+    if let Some(rest) = lower.strip_prefix(['⎿', '└']) {
+        if rest.trim_start().starts_with("tip:") {
+            return Some(Status::Tools);
+        }
     }
     // A footer's parts are set apart by `·` or a wide gap.
     let parts = || {
