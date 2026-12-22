@@ -98,6 +98,7 @@ use bridge_protocol::schedule_frames::{self, ScheduleCommand};
 mod browser_cred;
 mod browser_view;
 mod confirm;
+mod vm_exchange;
 
 pub(crate) use browser_cred::SiteStore;
 pub(crate) use browser_view::VIEW_COMMANDS_PER_MINUTE;
@@ -130,6 +131,9 @@ pub(crate) struct OrchStartup {
     pub(crate) browser_dir: Option<std::path::PathBuf>,
     /// The store's saved logins (step 5); `None`: no credential fill.
     pub(crate) browser_store: Option<Arc<dyn SiteStore>>,
+    /// The owner's desktop VM idle time, as the PC's admin setting holds it; `None`: the
+    /// default (an hour).
+    pub(crate) desktop_idle: Option<Arc<crate::desktop::IdleOff>>,
     /// **Tests only**: an agent browser (a fake engine) whatever the build gate.
     #[cfg(test)]
     pub(crate) browser_for_test: Option<Arc<BrowserManager>>,
@@ -313,6 +317,29 @@ fn desktop_manager() -> Option<Arc<crate::desktop::DesktopManager>> {
     }
 }
 
+/// Several hooks told when lane sessions end (the agent browser and the desktop VM).
+struct EndedAll(Vec<Arc<dyn crate::rooms::ai::mcp_cred::LaneSessionsEnded>>);
+
+impl crate::rooms::ai::mcp_cred::LaneSessionsEnded for EndedAll {
+    fn ended(&self, sessions: &[(String, String)]) {
+        for h in &self.0 {
+            h.ended(sessions);
+        }
+    }
+
+    fn ended_all(&self, emergency: bool) {
+        for h in &self.0 {
+            h.ended_all(emergency);
+        }
+    }
+
+    fn device_revoked(&self, sessions: &[(String, String)]) {
+        for h in &self.0 {
+            h.device_revoked(sessions);
+        }
+    }
+}
+
 /// MCP audit entries go to the log (codes, tool and agent id only; no text, no token).
 struct LogAudit;
 
@@ -405,7 +432,6 @@ impl Live {
                     })
                 }),
             );
-            cred.set_sessions_ended(m.clone());
             m.set_cred_backend(Arc::new(browser_cred::GroupCred {
                 live: weak.clone(),
                 profiles: profiles.clone(),
@@ -435,6 +461,32 @@ impl Live {
             }));
             // Checked again right before an agent's call reaches the VM.
             d.set_lock_probe(locked.clone());
+            if let Some(idle) = &s.desktop_idle {
+                d.set_idle_off(idle.clone());
+            }
+            // `desktop_file_transfer`: the caller's room folder, `vm-exchange` only.
+            d.set_exchange(Arc::new(vm_exchange::GroupVmExchange {
+                live: weak.clone(),
+            }));
+            // `desktop_*_credential`: the PC's saved logins, with the desktop's rights.
+            d.set_cred_backend(Arc::new(browser_cred::GroupCred {
+                live: weak.clone(),
+                profiles: profiles.clone(),
+            }));
+        }
+        // Told when lane sessions lose their token: the browser's contexts end with them, the
+        // emergency lock ends the VM's jobs.
+        let mut ended: Vec<Arc<dyn crate::rooms::ai::mcp_cred::LaneSessionsEnded>> = Vec::new();
+        if let Some(m) = &browser {
+            ended.push(m.clone());
+        }
+        if let Some(d) = &desktop {
+            ended.push(d.clone());
+        }
+        match ended.len() {
+            0 => {}
+            1 => cred.set_sessions_ended(ended.remove(0)),
+            _ => cred.set_sessions_ended(Arc::new(EndedAll(ended))),
         }
         if let Some(m) = &browser {
             state = state.with_browser(Arc::new(m.clone()));

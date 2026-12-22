@@ -34,9 +34,11 @@ bridge-browser = { path = "../bridge-browser" }
 [target.'cfg(windows)'.dependencies]
 # Pipes: the helper's pipe and its client; Authorization: SDDL; Services: the service itself;
 # Threading/Security: tokens; Shell: the administrator prompt (ShellExecuteExW "runas", which needs
-# the Registry types); SystemInformation: GetSystemDirectoryW; Registry: the helper's owner value.
+# the Registry types); SystemInformation: GetSystemDirectoryW; Registry: the helper's owner value;
+# Networking_WinSock: the Hyper-V socket to the guest program (`hvsock.rs`).
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",

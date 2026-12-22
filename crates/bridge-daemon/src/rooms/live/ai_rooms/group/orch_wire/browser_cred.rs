@@ -9,6 +9,10 @@
 //!   in effect and the emergency lock is off. The fill is still only for the site's registered
 //!   origins (checked by the manager on the live page), its values are never shown to the agent
 //!   (masked), and every fill is audited (`browserCredentialFill`).
+//! * **The desktop VM** (owner decision 2026-12-21, design `agent-desktop-vm.md` D4): the same
+//!   sites for an agent whose profile has the desktop (`mcp.desktop`) while `mcp_desktop` and
+//!   `browser_credentials` are in effect (`*_vm`); the page and field checks are the guest
+//!   program's; the audit entry is the same event with `via=vm`.
 //! * The phone's `browser.credential.*` commands (PROTOCOL §13.9) are answered
 //!   `room.not_implemented`, and `browser.credential.v1` is not announced, so a phone never
 //!   asks. The stored `browser_approval` records of earlier builds stay in the store and are not
@@ -77,15 +81,33 @@ pub(crate) struct GroupCred {
     pub(crate) profiles: Arc<dyn McpProfileFlags>,
 }
 
+/// Where a saved login is filled: the agent browser, or the desktop VM's browser (design
+/// `agent-desktop-vm.md` D4). Each has its own profile right and switch; the store, the fill
+/// switch, the lock and the audit event are shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Browser,
+    Vm,
+}
+
 impl GroupCred {
-    /// Every saved site, when the caller may use saved logins: the feature in effect and the
-    /// caller's profile has the browser.
-    async fn sites_for(&self, caller: &Binding) -> Result<Vec<BrowserSiteRecord>, CredRefusal> {
+    /// Every saved site, when the caller may use saved logins there: the fill switch in effect
+    /// and the caller's profile has the browser (`mcp.browser`), or for the VM, the desktop
+    /// (`mcp.desktop`, with `mcp_desktop` in effect).
+    async fn sites_for(
+        &self,
+        caller: &Binding,
+        via: Via,
+    ) -> Result<Vec<BrowserSiteRecord>, CredRefusal> {
         let (l, _ai) = ctx(&self.live).ok_or(CredRefusal::Off)?;
         let w = l.orch_wire().ok_or(CredRefusal::Off)?;
-        if !w.gate.effective(Feature::BrowserCredentials)
-            || !self.profiles.browser_on(&caller.agent_id)
-        {
+        let allowed = match via {
+            Via::Browser => self.profiles.browser_on(&caller.agent_id),
+            Via::Vm => {
+                w.gate.effective(Feature::McpDesktop) && self.profiles.desktop_on(&caller.agent_id)
+            }
+        };
+        if !w.gate.effective(Feature::BrowserCredentials) || !allowed {
             return Err(CredRefusal::Off);
         }
         let store = w.site_store.clone().ok_or(CredRefusal::Off)?;
@@ -93,9 +115,30 @@ impl GroupCred {
         Ok(sites.into_values().collect())
     }
 
+    async fn list_via(&self, caller: &Binding, via: Via) -> Result<Vec<SiteSummary>, CredRefusal> {
+        let sites = match self.sites_for(caller, via).await {
+            Ok(x) => x,
+            Err(CredRefusal::Off) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(sites
+            .into_iter()
+            .map(|s| SiteSummary {
+                id: s.id.clone(),
+                label: s.label.clone(),
+                origins: s.origins.clone(),
+            })
+            .collect())
+    }
+
     /// The caller's site `site`, under the lock check.
-    async fn site(&self, caller: &Binding, site: &str) -> Result<BrowserSiteRecord, CredRefusal> {
-        let sites = self.sites_for(caller).await?;
+    async fn site(
+        &self,
+        caller: &Binding,
+        site: &str,
+        via: Via,
+    ) -> Result<BrowserSiteRecord, CredRefusal> {
+        let sites = self.sites_for(caller, via).await?;
         let (_, ai) = ctx(&self.live).ok_or(CredRefusal::Off)?;
         if ai.rooms.emergency() {
             return Err(CredRefusal::Locked);
@@ -119,8 +162,9 @@ impl GroupCred {
         caller: Arc<Binding>,
         site: String,
         field: CredField,
+        via: Via,
     ) -> Result<FillPlan, CredRefusal> {
-        let s = self.site(&caller, &site).await?;
+        let s = self.site(&caller, &site, via).await?;
         let patterns = Self::patterns(&s)?;
         let also_allow: Vec<Origin> = s
             .flags
@@ -149,25 +193,46 @@ impl GroupCred {
             secrets,
         })
     }
+
+    /// The audit entry (`browserCredentialFill`; a VM fill has `via=vm`).
+    fn audit(&self, caller: &Binding, r: FillResult<'_>, via: Via) {
+        let Some((l, ai)) = ctx(&self.live) else {
+            return;
+        };
+        let Some(store) = l.orch_wire().and_then(|w| w.site_store.clone()) else {
+            return;
+        };
+        let mut detail = format!(
+            "site={} field={} agent={}",
+            r.site_id,
+            r.field.as_str(),
+            caller.agent_id
+        );
+        if via == Via::Vm {
+            detail.push_str(" via=vm");
+        }
+        if let Some(o) = r.origin.and_then(|o| Origin::of_page(o).ok()) {
+            let host = o.host().to_string().replace(['[', ']'], "");
+            detail.push_str(&format!(
+                " scheme={} host={host} port={}",
+                o.scheme().as_str(),
+                o.port()
+            ));
+        }
+        match r.refused {
+            None => detail.push_str(" ok=1"),
+            Some(code) => detail.push_str(&format!(" ok=0 result={code}")),
+        }
+        let n = note(AuditEvent::BrowserCredentialFill, None, detail);
+        ai.runtime.spawn(async move {
+            store.audit(n).await;
+        });
+    }
 }
 
 impl CredBackend for GroupCred {
     fn list(&self, caller: Arc<Binding>) -> BoxFut<'_, Result<Vec<SiteSummary>, CredRefusal>> {
-        Box::pin(async move {
-            let sites = match self.sites_for(&caller).await {
-                Ok(x) => x,
-                Err(CredRefusal::Off) => return Ok(Vec::new()),
-                Err(e) => return Err(e),
-            };
-            Ok(sites
-                .into_iter()
-                .map(|s| SiteSummary {
-                    id: s.id.clone(),
-                    label: s.label.clone(),
-                    origins: s.origins.clone(),
-                })
-                .collect())
-        })
+        Box::pin(async move { self.list_via(&caller, Via::Browser).await })
     }
 
     fn prepare(
@@ -176,7 +241,24 @@ impl CredBackend for GroupCred {
         site: String,
         field: CredField,
     ) -> BoxFut<'_, Result<FillPlan, CredRefusal>> {
-        Box::pin(self.prepare_fill(caller, site, field))
+        Box::pin(self.prepare_fill(caller, site, field, Via::Browser))
+    }
+
+    fn list_vm(&self, caller: Arc<Binding>) -> BoxFut<'_, Result<Vec<SiteSummary>, CredRefusal>> {
+        Box::pin(async move { self.list_via(&caller, Via::Vm).await })
+    }
+
+    fn prepare_vm(
+        &self,
+        caller: Arc<Binding>,
+        site: String,
+        field: CredField,
+    ) -> BoxFut<'_, Result<FillPlan, CredRefusal>> {
+        Box::pin(self.prepare_fill(caller, site, field, Via::Vm))
+    }
+
+    fn finished_vm(&self, caller: &Binding, r: FillResult<'_>) {
+        self.audit(caller, r, Via::Vm);
     }
 
     fn page_plan(
@@ -186,7 +268,7 @@ impl CredBackend for GroupCred {
         _field: CredField,
     ) -> BoxFut<'_, Result<PagePlan, CredRefusal>> {
         Box::pin(async move {
-            let s = self.site(&caller, &site).await?;
+            let s = self.site(&caller, &site, Via::Browser).await?;
             Ok(PagePlan {
                 sites: Self::patterns(&s)?,
                 http_ok: s.flags.http_allowed,
@@ -222,33 +304,6 @@ impl CredBackend for GroupCred {
     }
 
     fn finished(&self, caller: &Binding, r: FillResult<'_>) {
-        let Some((l, ai)) = ctx(&self.live) else {
-            return;
-        };
-        let Some(store) = l.orch_wire().and_then(|w| w.site_store.clone()) else {
-            return;
-        };
-        let mut detail = format!(
-            "site={} field={} agent={}",
-            r.site_id,
-            r.field.as_str(),
-            caller.agent_id
-        );
-        if let Some(o) = r.origin.and_then(|o| Origin::of_page(o).ok()) {
-            let host = o.host().to_string().replace(['[', ']'], "");
-            detail.push_str(&format!(
-                " scheme={} host={host} port={}",
-                o.scheme().as_str(),
-                o.port()
-            ));
-        }
-        match r.refused {
-            None => detail.push_str(" ok=1"),
-            Some(code) => detail.push_str(&format!(" ok=0 result={code}")),
-        }
-        let n = note(AuditEvent::BrowserCredentialFill, None, detail);
-        ai.runtime.spawn(async move {
-            store.audit(n).await;
-        });
+        self.audit(caller, r, Via::Browser);
     }
 }

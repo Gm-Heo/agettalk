@@ -310,6 +310,28 @@ fn valid_args(t: Tool) -> Value {
         Tool::DesktopPressKey => json!({"key":"Ctrl+L"}),
         Tool::DesktopScroll => json!({"x":10,"y":20,"notches":3}),
         Tool::DesktopWait => json!({"ms":10}),
+        Tool::DesktopRun => json!({"command":"dir","shell":"cmd"}),
+        Tool::DesktopJobOutput => json!({"jobId":1,"since":0}),
+        Tool::DesktopJobKill => json!({"jobId":1}),
+        Tool::DesktopOpen => json!({"target":"notepad.exe"}),
+        Tool::DesktopProcesses | Tool::DesktopWindows => json!({}),
+        Tool::DesktopProcessKill => json!({"pid":4}),
+        Tool::DesktopFileRead => json!({"path":"C:\\a.txt"}),
+        Tool::DesktopFileWrite => json!({"path":"C:\\a.txt","content":"hi"}),
+        Tool::DesktopFileEdit => json!({"path":"C:\\a.txt","old":"a","new":"b"}),
+        Tool::DesktopFileList => json!({"path":"C:\\"}),
+        Tool::DesktopFileOp => json!({"op":"mkdir","path":"C:\\x"}),
+        Tool::DesktopWindow => json!({"window":1,"action":"focus"}),
+        Tool::DesktopUiTree => json!({"window":1}),
+        Tool::DesktopUiAct => json!({"window":1,"ref":"e1","action":"invoke"}),
+        Tool::DesktopPageRead => json!({"mode":"links"}),
+        Tool::DesktopFileTransfer => {
+            json!({"direction":"fromVm","name":"a.txt","vmPath":"C:\\a.txt"})
+        }
+        Tool::DesktopListSites => json!({}),
+        Tool::DesktopFillCredential => {
+            json!({"site":"site-00112233445566778899aabbccddeeff","field":"username"})
+        }
     }
 }
 

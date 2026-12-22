@@ -918,6 +918,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-vm-guest"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bridge-vm",
+ "hex",
+ "serde_json",
+ "sha2 0.11.0",
+ "windows",
+ "zeroize",
+]
+
+[[package]]
 name = "btoi"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

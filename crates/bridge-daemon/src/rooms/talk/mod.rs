@@ -35,6 +35,7 @@ use bridge_storage::exec_profiles::FileIdRecord;
 use bridge_storage::rooms::ChatFolderRecord;
 use serde::Deserialize;
 
+use crate::desktop::{ExchangeFault, VM_EXCHANGE_DIR};
 pub(crate) use crate::rooms::ai::CwdIdentity;
 use crate::rooms::live::BoxFut;
 
@@ -185,6 +186,141 @@ pub(crate) trait TalkStore: Send + Sync {
     fn record_audit(&self, _note: AuditNote) -> BoxFut<Result<(), StoreFail>> {
         Box::pin(async { Ok(()) })
     }
+    /// The desktop VM's file transfer (`crate::desktop::VmExchange`, blocking): a range of the
+    /// room folder's `vm-exchange/<name>` with the `read_room_file` rules, its size and ID.
+    fn exchange_read(
+        &self,
+        _root: &AiSettings,
+        _folder: &ChatFolderRecord,
+        _name: &str,
+        _offset: u64,
+        _len: usize,
+        _max_total: u64,
+    ) -> Result<(Vec<u8>, u64, FileIdRecord), ExchangeFault> {
+        Err(ExchangeFault::NoFolder)
+    }
+    /// Nothing is at `vm-exchange/<name>` yet (blocking).
+    fn exchange_free(
+        &self,
+        _root: &AiSettings,
+        _folder: &ChatFolderRecord,
+        _name: &str,
+    ) -> Result<(), ExchangeFault> {
+        Err(ExchangeFault::NoFolder)
+    }
+    /// A new `vm-exchange/<name>` with `bytes` (`create_room_file`), marked as downloaded from
+    /// the Internet; a file that can't be marked is removed again (blocking).
+    fn exchange_place(
+        &self,
+        _root: &AiSettings,
+        _folder: &ChatFolderRecord,
+        _name: &str,
+        _bytes: &[u8],
+    ) -> Result<u64, ExchangeFault> {
+        Err(ExchangeFault::NoFolder)
+    }
+}
+
+/// [`TalkStore::exchange_read`] over `chat_root`.
+pub(crate) fn chat_folder_exchange_read(
+    root: &AiSettings,
+    ctx: &bridge_os::chat_root::RootContext,
+    folder: &ChatFolderRecord,
+    name: &str,
+    offset: u64,
+    len: usize,
+    max_total: u64,
+) -> Result<(Vec<u8>, u64, FileIdRecord), ExchangeFault> {
+    use bridge_os::chat_root::{self, RoomFileError};
+    let room = exchange_room(root, ctx, folder)?;
+    let rel = format!("{VM_EXCHANGE_DIR}/{name}");
+    match chat_root::read_room_file_part(&room.path, &rel, offset, len, max_total) {
+        Ok((data, seen)) => Ok((data, seen.size, file_id_record(seen.file_id))),
+        Err(RoomFileError::TooLarge) => Err(ExchangeFault::TooLarge),
+        Err(RoomFileError::Changed) => Err(ExchangeFault::Changed),
+        Err(RoomFileError::Unreadable) if exchange_missing(&room.path, name) => {
+            Err(ExchangeFault::NotFound)
+        }
+        Err(_) => Err(ExchangeFault::Refused),
+    }
+}
+
+/// [`TalkStore::exchange_free`] over `chat_root`.
+pub(crate) fn chat_folder_exchange_free(
+    root: &AiSettings,
+    ctx: &bridge_os::chat_root::RootContext,
+    folder: &ChatFolderRecord,
+    name: &str,
+) -> Result<(), ExchangeFault> {
+    let room = exchange_room(root, ctx, folder)?;
+    let dir = room.path.join(VM_EXCHANGE_DIR);
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => return Err(ExchangeFault::Refused),
+    }
+    match std::fs::symlink_metadata(dir.join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(ExchangeFault::Exists),
+        Err(_) => Err(ExchangeFault::Refused),
+    }
+}
+
+/// [`TalkStore::exchange_place`] over `chat_root`: the volume keeps [`attach::MIN_FREE_BYTES`]
+/// free.
+pub(crate) fn chat_folder_exchange_place(
+    root: &AiSettings,
+    ctx: &bridge_os::chat_root::RootContext,
+    folder: &ChatFolderRecord,
+    name: &str,
+    bytes: &[u8],
+) -> Result<u64, ExchangeFault> {
+    use bridge_os::chat_root::{self, PlaceError};
+    let room = exchange_room(root, ctx, folder)?;
+    let free = chat_root::free_space(&room.path).map_err(|_| ExchangeFault::Disk)?;
+    if free.saturating_sub(bytes.len() as u64) < attach::MIN_FREE_BYTES {
+        return Err(ExchangeFault::Disk);
+    }
+    let placed = chat_root::create_room_file(&room, VM_EXCHANGE_DIR, name, &mut &bytes[..])
+        .map_err(|e| match e {
+            PlaceError::Exists => ExchangeFault::Exists,
+            PlaceError::Refused | PlaceError::Folder => ExchangeFault::Refused,
+            PlaceError::Write => ExchangeFault::Write,
+            PlaceError::NotRemoved => {
+                tracing::warn!("a partly written VM transfer could not be removed");
+                ExchangeFault::Write
+            }
+        })?;
+    let rel = format!("{VM_EXCHANGE_DIR}/{name}");
+    if placed.bytes != bytes.len() as u64
+        || !chat_root::mark_room_file_from_internet(&room.path, &rel, placed.file_id)
+    {
+        if !chat_root::remove_room_file(&room.path, &rel, placed.file_id) {
+            tracing::warn!("an unmarked VM transfer could not be removed");
+        }
+        return Err(ExchangeFault::Write);
+    }
+    Ok(placed.bytes)
+}
+
+/// The room folder for a transfer (opened as for a lane start).
+fn exchange_room(
+    root: &AiSettings,
+    ctx: &bridge_os::chat_root::RootContext,
+    folder: &ChatFolderRecord,
+) -> Result<bridge_os::chat_root::ResolvedProject, ExchangeFault> {
+    use bridge_os::chat_root;
+    let h = chat_root::open_root_checked(&saved_root(root)).map_err(|_| ExchangeFault::NoFolder)?;
+    chat_root::open_chat_folder(&h, ctx, &folder.name, file_id_of(folder.file_id))
+        .map_err(|_| ExchangeFault::NoFolder)
+}
+
+/// `vm-exchange/<name>` is not there (only for telling "not found" from a refusal).
+fn exchange_missing(room: &std::path::Path, name: &str) -> bool {
+    matches!(
+        std::fs::symlink_metadata(room.join(VM_EXCHANGE_DIR).join(name)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// A staged upload to place ([`TalkStore::place_uploads`]).

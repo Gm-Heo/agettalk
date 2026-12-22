@@ -32,6 +32,12 @@ pub const DONE_KVP_VALUE: &str = "done";
 /// File names on the answer media (ISO 9660 names are upper-case).
 pub const ANSWER_FILE: &str = "AUTOUNATTEND.XML";
 pub const SETUP_COMPLETE_FILE: &str = "AGTSETUP.CMD";
+/// The guest program on the answer media ([`crate::guest_tools::GUEST_FILE`]).
+pub use crate::guest_tools::GUEST_FILE;
+/// Where the specialize pass puts the guest program for `SetupComplete.cmd` (next to it).
+pub const GUEST_STAGED: &str = "agtguest.exe";
+/// The longest `RunSynchronousCommand` path Windows Setup takes.
+pub const MAX_COMMAND_PATH: usize = 259;
 
 /// The edition-selecting key used when the owner types none: Microsoft's **KMS client setup keys
 /// (GVLK)** for Windows 11, as published in "Key Management Services (KMS) client activation and
@@ -149,18 +155,23 @@ pub fn autounattend(a: &Answer<'_>) -> Result<zeroize::Zeroizing<String>, check:
         &(disk.to_owned() + &image + &user_data),
     );
 
-    // Copy SetupComplete.cmd from the answer media (any drive letter) into the new Windows.
-    let copy = esc(&format!(
-        "cmd.exe /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\\{SETUP_COMPLETE_FILE} \
-         (mkdir C:\\Windows\\Setup\\Scripts 2>nul & copy /y %d:\\{SETUP_COMPLETE_FILE} C:\\Windows\\Setup\\Scripts\\SetupComplete.cmd)"
-    ));
+    // Copy SetupComplete.cmd and the guest program from the answer media (any drive letter)
+    // into the new Windows: two commands, each within Setup's path limit.
+    let commands: String = specialize_commands()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            format!(
+                "        <RunSynchronousCommand wcm:action=\"add\">\n          \
+                 <Order>{}</Order>\n          <Path>{}</Path>\n        </RunSynchronousCommand>\n",
+                i + 1,
+                esc(c)
+            )
+        })
+        .collect();
     let specialize = component(
         "Microsoft-Windows-Deployment",
-        &format!(
-            "      <RunSynchronous>\n        <RunSynchronousCommand wcm:action=\"add\">\n          \
-             <Order>1</Order>\n          <Path>{copy}</Path>\n        </RunSynchronousCommand>\n      \
-             </RunSynchronous>\n"
-        ),
+        &format!("      <RunSynchronous>\n{commands}      </RunSynchronous>\n"),
     );
 
     let shell = format!(
@@ -174,7 +185,7 @@ pub fn autounattend(a: &Answer<'_>) -> Result<zeroize::Zeroizing<String>, check:
          <Group>Administrators</Group>\n            <Password><Value>{}</Value><PlainText>false</PlainText></Password>\n          \
          </LocalAccount>\n        </LocalAccounts>\n      </UserAccounts>\n      <AutoLogon>\n        \
          <Password><Value>{}</Value><PlainText>false</PlainText></Password>\n        \
-         <Enabled>true</Enabled>\n        <LogonCount>1</LogonCount>\n        <Username>{account}</Username>\n      \
+         <Enabled>true</Enabled>\n        <LogonCount>999</LogonCount>\n        <Username>{account}</Username>\n      \
          </AutoLogon>\n",
         esc(a.time_zone),
         password.as_str(),
@@ -192,14 +203,42 @@ pub fn autounattend(a: &Answer<'_>) -> Result<zeroize::Zeroizing<String>, check:
     )))
 }
 
-/// `SetupComplete.cmd`: runs as SYSTEM after setup, before the first sign-in. Deletes the answer
-/// file copies that setup leaves (they hold the encoded password and the key), keeps the
-/// automatic sign-in from the answer file on for good (dropping its sign-in count), turns off
-/// sleep, screen-off and the lock on wake so agents can always use the screen (owner,
-/// 2026-12-18), tells the host that setup is done (a guest-to-host key-value item), then deletes
-/// itself.
-pub fn setup_complete() -> String {
+/// The specialize pass's commands (unescaped): `SetupComplete.cmd`, then the guest program
+/// next to it (as [`GUEST_STAGED`]), then OOBE's "no network" allowance (the VM has none until the
+/// install ends, so that OOBE never stops at an update). Each is at most [`MAX_COMMAND_PATH`] characters.
+/// The second always exits 0: a failed copy of the guest program must not abort Windows Setup.
+pub fn specialize_commands() -> [String; 3] {
+    const DRIVES: &str = "D E F G H I J K L M N O P Q R S T U V W X Y Z";
     [
+        format!(
+            "cmd.exe /c for %d in ({DRIVES}) do @if exist %d:\\{SETUP_COMPLETE_FILE} \
+             (mkdir C:\\Windows\\Setup\\Scripts 2>nul & copy /y %d:\\{SETUP_COMPLETE_FILE} C:\\Windows\\Setup\\Scripts\\SetupComplete.cmd)"
+        ),
+        format!(
+            "cmd.exe /c (for %d in ({DRIVES}) do @if exist %d:\\{GUEST_FILE} \
+             copy /y %d:\\{GUEST_FILE} C:\\Windows\\Setup\\Scripts\\{GUEST_STAGED}) & exit /b 0"
+        ),
+        "cmd.exe /c reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE \
+         /v BypassNRO /t REG_DWORD /d 1 /f"
+            .to_owned(),
+    ]
+}
+
+/// `SetupComplete.cmd`: runs as SYSTEM after setup, before the first sign-in. Deletes the answer
+/// file copies that setup leaves (they hold the encoded password and the key), writes the
+/// automatic sign-in into Winlogon itself (owner, 2026-12-19: the password is then readable in
+/// plain text by an administrator inside the VM) and drops its sign-in count, turns off
+/// sleep, screen-off and the lock on wake so agents can always use the screen (owner,
+/// 2026-12-18), installs the guest program for `account` (`crate::guest_tools::install_lines`:
+/// the program, its logon task, no UAC prompt for administrators), tells the host that setup is
+/// done (a guest-to-host key-value item), then deletes itself and the program's copy.
+pub fn setup_complete(
+    account: &str,
+    password: &str,
+) -> Result<zeroize::Zeroizing<String>, check::Invalid> {
+    check::account(account)?;
+    check::password(password, account)?;
+    let mut lines: Vec<String> = [
         "@echo off",
         "del /f /q \"C:\\Windows\\Panther\\unattend.xml\" \"C:\\Windows\\Panther\\unattend-original.xml\" \
          \"C:\\Windows\\Panther\\autounattend.xml\" \"C:\\Windows\\Panther\\Unattend\\unattend.xml\" \
@@ -209,13 +248,39 @@ pub fn setup_complete() -> String {
         "powercfg /change monitor-timeout-ac 0 >nul 2>&1",
         "powercfg /setacvalueindex SCHEME_CURRENT SUB_NONE CONSOLELOCK 0 >nul 2>&1",
         "powercfg /setactive SCHEME_CURRENT >nul 2>&1",
-        &format!(
-            "reg add \"HKLM\\SOFTWARE\\Microsoft\\Virtual Machine\\Guest\" /v {DONE_KVP_NAME} /t REG_SZ /d {DONE_KVP_VALUE} /f >nul 2>&1"
-        ),
-        "del /f /q \"%~f0\" >nul 2>&1",
-        "",
     ]
-    .join("\r\n")
+    .iter()
+    .map(|l| (*l).to_owned())
+    .collect();
+    // The password goes through Base64: cmd gives many of its characters a meaning.
+    let secret = encoded_password(password, "");
+    lines.push(format!(
+        "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command \
+         \"$k='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon';\
+         Set-ItemProperty $k AutoAdminLogon '1';Set-ItemProperty $k DefaultUserName '{account}';\
+         Set-ItemProperty $k DefaultDomainName '.';Set-ItemProperty $k DefaultPassword \
+         ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{}')))\" >nul 2>&1",
+        secret.as_str()
+    ));
+    // The guest program, when the specialize pass found it on the media. The account name
+    // passed its check (letters, digits, `-_.`): nothing in it means anything to cmd.
+    lines.push(format!("set \"AGT_USER={account}\""));
+    lines.push(format!("set \"AGT_SRC=%~dp0{GUEST_STAGED}\""));
+    lines.push("set AGT_FAIL=".into());
+    lines.push(format!("if exist \"%~dp0{GUEST_STAGED}\" ("));
+    lines.extend(crate::guest_tools::install_lines());
+    // Setup's last steps sign the account out again: the guest program's minute task undoes it.
+    lines.push(format!(
+        r#"if not defined AGT_FAIL schtasks /Create /TN AgettalkAutoLogon /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F /TR "\"%ProgramFiles%\agettalk-guest\agettalk-vm-guest.exe\" --keep-signed-in {account}" >nul 2>&1"#
+    ));
+    lines.push(format!("del /f /q \"%~dp0{GUEST_STAGED}\" >nul 2>&1"));
+    lines.push(")".into());
+    lines.push(format!(
+        "reg add \"HKLM\\SOFTWARE\\Microsoft\\Virtual Machine\\Guest\" /v {DONE_KVP_NAME} /t REG_SZ /d {DONE_KVP_VALUE} /f >nul 2>&1"
+    ));
+    lines.push("del /f /q \"%~f0\" >nul 2>&1".into());
+    lines.push(String::new());
+    Ok(zeroize::Zeroizing::new(lines.join("\r\n")))
 }
 
 #[cfg(test)]
@@ -302,11 +367,78 @@ mod tests {
 
     #[test]
     fn setup_complete_deletes_answer_copies_and_signals() {
-        let s = setup_complete();
+        let s = setup_complete("agent", "longenough").unwrap();
         assert!(s.contains("Panther\\unattend.xml"));
         assert!(s.contains("Virtual Machine\\Guest\" /v AgettalkSetup"));
         assert!(s.contains("/v AutoLogonCount /f"));
+        assert!(s.contains("Set-ItemProperty $k AutoAdminLogon '1'"));
+        assert!(s.contains(encoded_password("longenough", "").as_str()));
+        assert!(!s.contains("longenough"));
         assert!(s.contains("CONSOLELOCK 0"));
         assert!(s.ends_with("\r\n"));
+        assert!(s.is_ascii());
+        assert!(setup_complete("bad name", "longenough").is_err());
+        assert!(setup_complete("a&b", "longenough").is_err());
+    }
+
+    /// Setup signs the account out again after `SetupComplete.cmd`: the minute task undoes that.
+    #[test]
+    fn setup_complete_keeps_the_account_signed_in() {
+        let s = setup_complete("agent", "longenough").unwrap();
+        let task = s.find("/TN AgettalkAutoLogon").unwrap();
+        assert!(task < s.find("/v AgettalkSetup").unwrap());
+        assert!(s.contains(r#"agettalk-vm-guest.exe\" --keep-signed-in agent""#));
+    }
+
+    /// The guest program goes in before the done signal (which ends the install and ejects
+    /// the media), for the auto-signed-in account, through the shared install steps.
+    #[test]
+    fn setup_complete_installs_the_guest_program() {
+        let s = setup_complete("agent", "longenough").unwrap();
+        let start = s.find("if exist \"%~dp0agtguest.exe\" (\r\n").unwrap();
+        let signal = s.find("/v AgettalkSetup").unwrap();
+        assert!(start < signal);
+        assert!(s.contains("set \"AGT_USER=agent\"\r\n"));
+        assert!(s.contains("set \"AGT_SRC=%~dp0agtguest.exe\"\r\n"));
+        let block = &s[start..signal];
+        for line in crate::guest_tools::install_lines() {
+            assert!(block.contains(&format!("\r\n{line}\r\n")), "{line}");
+        }
+        assert!(block.contains("del /f /q \"%~dp0agtguest.exe\""));
+        assert!(block.contains(&format!(
+            "Register-ScheduledTask -TaskName {}",
+            crate::guest_proto::TASK_NAME
+        )));
+        assert!(block.contains("-ExecutionTimeLimit ([TimeSpan]::Zero)"));
+        assert!(block.contains("-RunLevel Highest"));
+        // Not at logon only: the first automatic sign-in may be before the registration.
+        assert!(block.contains("-RepetitionInterval (New-TimeSpan -Minutes 1)"));
+        assert!(block.contains("-Trigger @($t,$r)"));
+        assert!(block.contains("ConsentPromptBehaviorAdmin /t REG_DWORD /d 0"));
+        // SYSTEM has no one to start it for: the logon task does, at the auto sign-in.
+        assert!(!s.contains("schtasks /Run"));
+    }
+
+    #[test]
+    fn specialize_copies_both_files_within_setups_path_limit() {
+        let cmds = specialize_commands();
+        for c in &cmds {
+            assert!(c.len() <= MAX_COMMAND_PATH, "{}: {c}", c.len());
+        }
+        assert!(
+            cmds[0].contains(
+                "copy /y %d:\\AGTSETUP.CMD C:\\Windows\\Setup\\Scripts\\SetupComplete.cmd"
+            )
+        );
+        assert!(
+            cmds[1].contains("copy /y %d:\\AGTGUEST.EXE C:\\Windows\\Setup\\Scripts\\agtguest.exe")
+        );
+        assert!(cmds[1].starts_with("cmd.exe /c (for %d in ("));
+        assert!(cmds[1].ends_with("\\agtguest.exe) & exit /b 0"));
+        let xml = autounattend(&answer(None, "agent", "longenough")).unwrap();
+        assert!(xml.contains("<Order>1</Order>"));
+        assert!(xml.contains("<Order>2</Order>"));
+        assert!(xml.contains("<Order>3</Order>") && xml.contains("BypassNRO"));
+        assert!(xml.contains("copy /y %d:\\AGTGUEST.EXE"));
     }
 }

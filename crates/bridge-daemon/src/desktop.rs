@@ -17,11 +17,20 @@
 //!   screenshot is `desktop.bad_argument`.
 //! * **A VM that is off** is started in the background; the agent gets `desktop.starting` at once,
 //!   and so do its screen and input calls until the start has ended.
-//! * **An idle VM** is shut down after [`IDLE_OFF`] without agent calls, phone views or control,
-//!   and a VM window of the owner ([`DesktopManager::watch_idle`]); agent calls made while it
-//!   goes down hear `desktop.stopping`.
-//! * **Text**: printable ASCII only (Hyper-V's synthetic keyboard). Anything else is refused with
-//!   `desktop.text_not_ascii`, never typed as something else.
+//! * **An idle VM** is shut down after the owner's idle time ([`IdleOff`], an hour until set; or
+//!   never) without agent calls, phone views or control, and a VM window of the owner
+//!   ([`DesktopManager::watch_idle`]); agent calls made while it goes down hear
+//!   `desktop.stopping`.
+//! * **Text**: through the guest program (any Unicode, [`guest`]); while it does not answer or the
+//!   secure desktop shows, printable ASCII through Hyper-V's synthetic keyboard, anything else
+//!   refused with `desktop.text_not_ascii`, never typed as something else.
+//! * **The guest program** (`desktop_run`, `desktop_file_*`, `desktop_ui_*`, ..., [`guest`]):
+//!   `Request::Guest` through the same pipe, queue, lease and checks as the screen and input;
+//!   its answers are untrusted data, shown to agents between nonce markers. Kept at the
+//!   helper's copy by `Request::GuestUpdate` (rate-limited, from the idle watch only while
+//!   nobody uses the VM, never while the guest's jobs run). File transfer ([`xfer`]): only the
+//!   calling room's `vm-exchange` folder, through [`VmExchange`]. Saved site logins ([`cred`]):
+//!   the PC's store, typed by the guest program after its own checks, masked afterwards.
 //! * **The phone** (`desktop.view.v1`, gate `desktop_live_view`): the browser live view's hub
 //!   (`crate::browser::live`), a second instance with its own port: one context per chat room
 //!   (lane [`LANE`], session = the room's id) shown as the pseudo agent [`VIEW_AGENT`]. Frames
@@ -30,7 +39,7 @@
 //!   same hub; one device controls the VM at a time.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -72,22 +81,55 @@ const VIEW_RETRY: Duration = Duration::from_secs(2);
 /// The rooms' contexts are dropped this long after the last view closed.
 const VIEW_LINGER: Duration = Duration::from_secs(60);
 
-/// The VM is shut down after this long without use (owner, 2026-12-18: the memory it holds;
-/// first 30 minutes, then one hour).
-const IDLE_OFF: Duration = Duration::from_secs(60 * 60);
+/// The VM is shut down after this long without use until the owner chooses another time
+/// (owner, 2026-12-18: the memory it holds; first 30 minutes, then one hour, then a setting).
+const IDLE_OFF_DEFAULT_MINUTES: u32 = 60;
 /// How often the idle watch looks.
 const IDLE_TICK: Duration = Duration::from_secs(60);
-/// With no use, the helper is asked again at most this often when its last answer was "off",
-/// "not set up" or none (the owner may start the VM from the PC app; asking spawns PowerShell in
-/// the helper).
-const IDLE_RECHECK: Duration = IDLE_OFF;
 
-/// Whether a set-up, running VM that nothing used for [`IDLE_OFF`] is to be shut down.
-fn idle_off_due(s: &Status) -> bool {
+/// The owner's idle time ([`IdleOff::minutes`]; `None`: never), shared by the PC's admin setting
+/// (`desktopVmSet`) and the manager, which reads it on every look of the idle watch. The time is
+/// always counted from the last use, so a shorter one never cuts a use short.
+#[derive(Debug)]
+pub struct IdleOff(AtomicU32);
+
+/// [`IdleOff`]'s value for "never".
+const IDLE_NEVER: u32 = 0;
+
+impl IdleOff {
+    /// `None`: the VM is never shut down for being idle.
+    pub fn new(minutes: Option<u32>) -> Self {
+        IdleOff(AtomicU32::new(minutes.unwrap_or(IDLE_NEVER)))
+    }
+
+    pub fn set(&self, minutes: Option<u32>) {
+        self.0
+            .store(minutes.unwrap_or(IDLE_NEVER), Ordering::SeqCst);
+    }
+
+    /// The minutes, `None` for never.
+    pub fn minutes(&self) -> Option<u32> {
+        Some(self.0.load(Ordering::SeqCst)).filter(|m| *m != IDLE_NEVER)
+    }
+
+    fn duration(&self) -> Option<Duration> {
+        self.minutes()
+            .map(|m| Duration::from_secs(u64::from(m) * 60))
+    }
+}
+
+impl Default for IdleOff {
+    fn default() -> Self {
+        IdleOff::new(Some(IDLE_OFF_DEFAULT_MINUTES))
+    }
+}
+
+/// Whether a set-up, running VM that nothing used for `idle_off` is to be shut down.
+fn idle_off_due(s: &Status, idle_off: Duration) -> bool {
     s.stage == Stage::Ready
         && !s.busy
         && s.vm.as_ref().is_some_and(|v| {
-            v.state.eq_ignore_ascii_case("running") && v.uptime_s >= IDLE_OFF.as_secs()
+            v.state.eq_ignore_ascii_case("running") && v.uptime_s >= idle_off.as_secs()
         })
 }
 
@@ -99,17 +141,18 @@ fn vm_runs(s: &Status) -> bool {
             .is_some_and(|v| v.state.eq_ignore_ascii_case("running"))
 }
 
-/// When the helper is to be asked again after `s` was not [`idle_off_due`].
-fn idle_recheck(s: &Status) -> Duration {
+/// When the helper is to be asked again after `s` was not [`idle_off_due`] (off, not set up:
+/// after `idle_off`).
+fn idle_recheck(s: &Status, idle_off: Duration) -> Duration {
     let running = vm_runs(s);
     match s.vm.as_ref() {
         // A job of the helper runs: look again soon.
         _ if s.busy => IDLE_TICK,
         // Running for a short time (started from the PC app): when it has run long enough.
-        Some(v) if running => IDLE_OFF
+        Some(v) if running => idle_off
             .saturating_sub(Duration::from_secs(v.uptime_s))
             .max(IDLE_TICK),
-        _ => IDLE_RECHECK,
+        _ => idle_off,
     }
 }
 
@@ -287,9 +330,18 @@ struct St {
     stopping: bool,
     /// The idle watch asks the helper again only from then on.
     idle_next: Option<Instant>,
+    /// The idle time `idle_next` was set under: another one (the owner changed it) asks again
+    /// at once.
+    idle_next_for: Option<Duration>,
     /// A helper answer showed the VM running and none since showed it off: the idle watch looks
     /// for the owner's VM window on every tick.
     vm_running: bool,
+    /// The guest program as last seen (hello, updates, not answering).
+    guest: guest::GuestSt,
+    /// A file transfer that ran out of its call's time and goes on with the next same call.
+    xfer: Option<xfer::Xfer>,
+    /// A file transfer call runs (one at a time).
+    xfer_running: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +368,15 @@ pub struct DesktopManager {
     locked: OnceLock<crate::pairing_http::LockProbe>,
     /// Whether the owner has a VM window open (unset: [`vm_window_open`]; tests set a fake).
     window_probe: OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// The owner's idle time (unset: [`IdleOff::default`], an hour).
+    idle_off: OnceLock<Arc<IdleOff>>,
+    /// The rooms' `vm-exchange` folders (unset: every file transfer is refused).
+    exchange: OnceLock<Arc<dyn VmExchange>>,
+    /// The PC's saved logins (unset: none; [`cred`]).
+    cred: OnceLock<Arc<dyn crate::browser::cred::CredBackend>>,
+    /// Every value of a site filled into the VM: masked in every guest text an agent gets from
+    /// then on, until the Bridge ends ([`cred`]).
+    filled: Mutex<bridge_browser::redact::Redactor>,
     lease_idle: Duration,
     /// [`CALL_TIMEOUT`] (shorter in tests).
     call_timeout: Duration,
@@ -366,6 +427,8 @@ fn refusal(r: &Refusal) -> ToolOutcome {
             "desktop.failed",
             "the VM did not do it; take a desktop_screenshot and try again",
         ),
+        // Guest requests map their faults themselves (`guest::DesktopManager::guest_ask`).
+        Refusal::Guest(_) => guest::guest_unavailable(),
     }
 }
 
@@ -418,6 +481,18 @@ fn human_driving() -> ToolOutcome {
     )
 }
 
+/// A request whose guest text is wiped when it is dropped (after its helper call, or when the
+/// call was not made).
+struct WipeGuestBody(Request);
+
+impl Drop for WipeGuestBody {
+    fn drop(&mut self) {
+        if let Request::Guest { body } = &mut self.0 {
+            zeroize::Zeroize::zeroize(body);
+        }
+    }
+}
+
 /// While alive: an agent's helper call is under way (see [`DesktopManager::agent_call`]).
 struct AgentCall<'a>(&'a DesktopManager);
 
@@ -462,6 +537,10 @@ impl DesktopManager {
             control_op: Mutex::new(()),
             locked: OnceLock::new(),
             window_probe: OnceLock::new(),
+            idle_off: OnceLock::new(),
+            exchange: OnceLock::new(),
+            cred: OnceLock::new(),
+            filled: Mutex::new(bridge_browser::redact::Redactor::new()),
             lease_idle,
             call_timeout,
             rt: tokio::runtime::Handle::current(),
@@ -478,9 +557,37 @@ impl DesktopManager {
         self.st.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Shuts the VM down (through the guest) once [`IDLE_OFF`] passes with no agent call (a
-    /// `desktop_wait` counts), no phone view or control, and no VM window of the owner. The next
-    /// `desktop_*` call starts it again. Call inside the runtime.
+    /// The owner's idle time, as the PC's admin setting holds it (set once when the rooms are
+    /// wired; the setting changes it in place).
+    pub fn set_idle_off(&self, idle_off: Arc<IdleOff>) {
+        let _ = self.idle_off.set(idle_off);
+    }
+
+    /// The rooms' `vm-exchange` folders for `desktop_file_transfer` (set once when the rooms are
+    /// wired).
+    pub fn set_exchange(&self, exchange: Arc<dyn VmExchange>) {
+        let _ = self.exchange.set(exchange);
+    }
+
+    /// The PC's saved logins for `desktop_list_sites` and `desktop_fill_credential` (set once
+    /// when the rooms are wired).
+    pub fn set_cred_backend(&self, cred: Arc<dyn crate::browser::cred::CredBackend>) {
+        let _ = self.cred.set(cred);
+    }
+
+    /// The idle time in effect now; `None`: never.
+    fn idle_off(&self) -> Option<Duration> {
+        match self.idle_off.get() {
+            Some(i) => i.duration(),
+            None => IdleOff::default().duration(),
+        }
+    }
+
+    /// Shuts the VM down (through the guest) once the owner's idle time passes with no agent
+    /// call (a `desktop_wait` counts), no phone view or control, and no VM window of the owner.
+    /// The uses are tracked the same way while the time is "never", so a time chosen later
+    /// still counts from the last use. The next `desktop_*` call starts it again. Call inside
+    /// the runtime.
     pub fn watch_idle(&self) {
         self.lock().last_use = Some(Instant::now());
         let me = self.me.clone();
@@ -514,7 +621,7 @@ impl DesktopManager {
                 }),
             ) => false,
             (Request::Stop {}, _) => return,
-            (_, Ok(Response::Screen(_) | Response::Done)) => true,
+            (_, Ok(Response::Screen(_) | Response::Done | Response::Guest { .. })) => true,
             _ => return,
         };
         self.lock().vm_running = running;
@@ -537,6 +644,8 @@ impl DesktopManager {
             self.lock().last_use = Some(now);
             return;
         }
+        // A pending update of the guest program, while nobody uses the VM (its own checks).
+        self.update_when_idle(now).await;
         let running = {
             let mut s = self.lock();
             if s.agent_calls > 0 || !s.streaming.is_empty() {
@@ -550,11 +659,20 @@ impl DesktopManager {
             self.lock().last_use = Some(now);
             return;
         }
+        // Never: the uses above are still noted, nothing is asked or shut down.
+        let Some(idle_off) = self.idle_off() else {
+            return;
+        };
         let seen = {
-            let s = self.lock();
+            let mut s = self.lock();
+            // The owner chose another time: the wait set under the old one no longer holds.
+            if s.idle_next_for != Some(idle_off) {
+                s.idle_next = None;
+                s.idle_next_for = Some(idle_off);
+            }
             let idle = s
                 .last_use
-                .is_some_and(|t| now.saturating_duration_since(t) >= IDLE_OFF);
+                .is_some_and(|t| now.saturating_duration_since(t) >= idle_off);
             if !idle || s.stopping || s.idle_next.is_some_and(|t| now < t) {
                 return;
             }
@@ -564,12 +682,12 @@ impl DesktopManager {
             Ok(Response::Status(status)) => status,
             // The helper is off or old: asked again later.
             _ => {
-                self.lock().idle_next = Some(now + IDLE_RECHECK);
+                self.lock().idle_next = Some(now + idle_off);
                 return;
             }
         };
-        if !idle_off_due(&status) {
-            self.lock().idle_next = Some(now + idle_recheck(&status));
+        if !idle_off_due(&status, idle_off) {
+            self.lock().idle_next = Some(now + idle_recheck(&status, idle_off));
             return;
         }
         // The status was the first to show the VM running: the window was not looked for yet.
@@ -587,6 +705,8 @@ impl DesktopManager {
                 || !s.streaming.is_empty()
                 || s.starting
                 || s.stopping
+                // A time saved while we asked: the next look goes by the new one.
+                || self.idle_off() != Some(idle_off)
             {
                 return;
             }
@@ -597,11 +717,14 @@ impl DesktopManager {
             let mut s = self.lock();
             s.stopping = false;
             // Done or not: not tried again before then.
-            s.idle_next = Some(now + IDLE_RECHECK);
+            s.idle_next = Some(now + idle_off);
         }
         match r {
             Ok(Response::Done | Response::Accepted) => {
-                tracing::info!("the desktop VM was idle for an hour: shut it down");
+                tracing::info!(
+                    minutes = idle_off.as_secs() / 60,
+                    "the desktop VM was idle: shut it down"
+                );
             }
             _ => tracing::warn!("the idle desktop VM could not be shut down"),
         }
@@ -628,10 +751,20 @@ impl DesktopManager {
     /// while the owner controls the VM; for a phone input, not under the lock and only while its
     /// control is live. [`Who::Background`] is sent at once, without a turn.
     async fn helper(&self, req: Request, who: Who) -> Result<Response, CallError> {
+        self.helper_for(req, who, self.call_timeout).await
+    }
+
+    /// [`Self::helper`] with its own limit (a file transfer's chunk within the call's time left).
+    async fn helper_for(
+        &self,
+        req: Request,
+        who: Who,
+        limit: Duration,
+    ) -> Result<Response, CallError> {
         let client = self.client.clone();
         let op = self.op.clone();
         let me = self.me.clone();
-        let deadline = Instant::now() + self.call_timeout;
+        let deadline = Instant::now() + limit;
         // A background call waits for its answer (the pipe client has its own limit).
         if who == Who::Background {
             let asked = req.clone();
@@ -641,11 +774,16 @@ impl DesktopManager {
             self.note_running(&req, &r);
             return r;
         }
-        let input = matches!(req, Request::Input(_));
+        // A guest request may run, write or type something: like an input, once sent it may
+        // have been done.
+        let input = matches!(req, Request::Input(_) | Request::Guest { .. });
         let state = Arc::new(AtomicU8::new(WAITING));
         let _abandon = Abandon(state.clone());
         let turn = state.clone();
         let job = tokio::task::spawn_blocking(move || {
+            // A guest request's text (a saved login's value, typed text) is wiped once done.
+            let req = WipeGuestBody(req);
+            let req = &req.0;
             let _one = op.lock().unwrap_or_else(PoisonError::into_inner);
             if Instant::now() >= deadline {
                 return Err(CallError::Expired);
@@ -675,15 +813,18 @@ impl DesktopManager {
             if !leave_waiting(&turn, SENT) {
                 return Err(CallError::Expired);
             }
-            let r = client.call(&req);
-            m.note_running(&req, &r);
+            let r = client.call(req);
+            m.note_running(req, &r);
             // The VM answers: an old start error is no longer true.
-            if matches!(r, Ok(Response::Screen(_) | Response::Done)) {
+            if matches!(
+                r,
+                Ok(Response::Screen(_) | Response::Done | Response::Guest { .. })
+            ) {
                 m.lock().start_failed = None;
             }
             r
         });
-        match tokio::time::timeout(self.call_timeout, job).await {
+        match tokio::time::timeout(limit, job).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err(CallError::Failed("the call ended".into())),
             Err(_) if leave_waiting(&state, GIVEN_UP) => Err(CallError::Expired),
@@ -756,44 +897,26 @@ impl DesktopManager {
     }
 
     async fn handle(&self, caller: &Binding, call: DesktopCall) -> ToolOutcome {
-        if let DesktopCall::Wait { ms } = call {
-            // An agent waiting for the VM uses it (the idle watch).
-            self.used();
-            tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
-            self.used();
-            return ToolOutcome::ok(format!("waited {ms} ms"), None);
-        }
-        if let DesktopCall::Type { text } = &call
-            && !bridge_vm::desktop::text_ok(text)
-        {
-            return err(
-                "desktop.text_not_ascii",
-                "desktop_type types printable ASCII, line breaks and tabs only (Hyper-V's \
-                 keyboard): Korean and other text can't be typed. Ask the owner in the chat to \
-                 type it, or use ASCII.",
-            );
-        }
-        if self.human_driving() {
-            return human_driving();
-        }
-        let holder = (caller.lane_room_id.clone(), caller.agent_id.clone());
-        if !self.take_lease(&holder, Instant::now()) {
-            return err(
-                "desktop.busy",
-                "another agent is using the desktop VM; try again in a minute or do other work",
-            );
-        }
-        // Nothing reaches a VM that is still starting or is being shut down (`take_lease` marked
-        // the use first, so the idle watch can't set `stopping` after this look).
-        {
-            let s = self.lock();
-            if s.stopping {
-                return stopping();
+        match call {
+            DesktopCall::Wait { ms } => {
+                // An agent waiting for the VM uses it (the idle watch).
+                self.used();
+                tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
+                self.used();
+                return ToolOutcome::ok(format!("waited {ms} ms"), None);
             }
-            if s.starting {
-                return starting();
+            DesktopCall::Guest(req) => return self.guest_tool(caller, req).await,
+            DesktopCall::Transfer(t) => return self.transfer(caller, t).await,
+            DesktopCall::ListSites => return self.list_sites(caller).await,
+            DesktopCall::FillCredential { site, field } => {
+                return self.fill_credential(caller, site, field).await;
             }
+            _ => {}
         }
+        let holder = match self.admit(caller) {
+            Ok(h) => h,
+            Err(o) => return o,
+        };
         let (req, action) = match call {
             DesktopCall::Screenshot => (
                 Request::Screen {
@@ -802,13 +925,7 @@ impl DesktopManager {
                 },
                 None,
             ),
-            DesktopCall::Type { text } => (
-                Request::Input(DesktopInput::Text { text }),
-                // Never the text itself (it may be a code the owner gave).
-                Some(ViewAction::Type {
-                    text: String::new(),
-                }),
-            ),
+            DesktopCall::Type { text } => return self.type_text(&holder, text).await,
             DesktopCall::PressKey(k) => (
                 Request::Input(DesktopInput::Keys {
                     modifiers: k.modifiers,
@@ -870,17 +987,59 @@ impl DesktopManager {
                     Some(ViewAction::Scroll),
                 )
             }
-            DesktopCall::Wait { .. } => unreachable!("answered above"),
+            DesktopCall::Wait { .. }
+            | DesktopCall::Guest(_)
+            | DesktopCall::Transfer(_)
+            | DesktopCall::ListSites
+            | DesktopCall::FillCredential { .. } => {
+                unreachable!("answered above")
+            }
         };
+        self.send(&holder, req, action).await
+    }
+
+    /// The checks of every agent call that uses the VM, in this order: the owner does not
+    /// control it from the phone, the caller holds (or takes) the lease (a use, for the idle
+    /// watch), and the VM is neither starting nor being shut down. `Ok`: the lease's holder.
+    fn admit(&self, caller: &Binding) -> Result<(String, String), ToolOutcome> {
+        if self.human_driving() {
+            return Err(human_driving());
+        }
+        let holder = (caller.lane_room_id.clone(), caller.agent_id.clone());
+        if !self.take_lease(&holder, Instant::now()) {
+            return Err(err(
+                "desktop.busy",
+                "another agent is using the desktop VM; try again in a minute or do other work",
+            ));
+        }
+        // Nothing reaches a VM that is still starting or is being shut down (`take_lease` marked
+        // the use first, so the idle watch can't set `stopping` after this look).
+        let s = self.lock();
+        if s.stopping {
+            return Err(stopping());
+        }
+        if s.starting {
+            return Err(starting());
+        }
+        Ok(holder)
+    }
+
+    /// A screen or input request of the lease's holder, and its answer for the agent.
+    async fn send(
+        &self,
+        holder: &(String, String),
+        req: Request,
+        action: Option<ViewAction>,
+    ) -> ToolOutcome {
         let screen = matches!(req, Request::Screen { .. });
         let r = {
             let _driving = self.agent_call();
             self.helper(req, Who::Agent).await
         };
         // The owner may have taken control while the call ran: its answer still counts.
-        let _ = self.take_lease(&holder, Instant::now());
+        let _ = self.take_lease(holder, Instant::now());
         match r {
-            Ok(Response::Screen(s)) if screen => self.screenshot(&holder, &s),
+            Ok(Response::Screen(s)) if screen => self.screenshot(holder, &s),
             Ok(Response::Done) => {
                 if let Some(a) = &action {
                     self.show_action(a);
@@ -1273,6 +1432,14 @@ impl DesktopManager {
         self.hub.device_gone(device);
     }
 
+    /// **Tests only**: the saved-login backend the rooms set.
+    #[cfg(test)]
+    pub(crate) fn cred_backend_for_test(
+        &self,
+    ) -> Option<Arc<dyn crate::browser::cred::CredBackend>> {
+        self.cred.get().cloned()
+    }
+
     /// **Tests only**: the lease's holder.
     #[cfg(test)]
     pub(crate) fn holder_for_test(&self) -> Option<(String, String)> {
@@ -1315,6 +1482,12 @@ impl DesktopTools for Arc<DesktopManager> {
         Box::pin(async move { self.handle(&caller, call).await })
     }
 }
+
+mod cred;
+mod guest;
+mod xfer;
+
+pub use xfer::{ExchangeFault, ExchangeFuture, ExchangeSeen, VM_EXCHANGE_DIR, VmExchange};
 
 #[cfg(test)]
 mod tests;

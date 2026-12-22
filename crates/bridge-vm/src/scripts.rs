@@ -89,7 +89,13 @@ $s.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
 foreach($x in 'S-1-5-18','S-1-5-32-544'){$s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$x,'FullControl','ContainerInherit,ObjectInherit','None','Allow')))}
 if($users){$s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545','ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow')))}
 $s}
-function Get-FinalPath([IntPtr]$h){
+"#;
+
+/// The delete half of the folder functions (`Get-FinalPath`, `Lock-Dir`, `Remove-Pinned`,
+/// `Remove-VmFolder`, see [`FOLDER_FUNCTIONS`]): in the helper scripts, and in an elevated script
+/// only if it calls `Remove-VmFolder` ([`crate::ps::elevated_text`]), which keeps the install's
+/// command line short.
+pub const FOLDER_DELETE_FUNCTIONS: &str = r#"function Get-FinalPath([IntPtr]$h){
 if(-not $script:fpn){$t=[AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'fpn'),'Run').DefineDynamicModule('fpn').DefineType('Fpn','Public,Class')
 $t.DefinePInvokeMethod('GetFinalPathNameByHandleW','kernel32.dll','Public,Static','Standard',[int],[Type[]]@([IntPtr],[Text.StringBuilder],[int],[int]),'Winapi','Unicode').SetImplementationFlags('PreserveSig')
 $script:fpn=$t.CreateType()}
@@ -149,7 +155,7 @@ if($d.DriveType -ne 'Fixed' -or @('NTFS','ReFS') -notcontains $d.DriveFormat){th
 Test-ParentSafe $r.Substring(0,3)
 if(-not(Test-Path -LiteralPath $r)){[void][IO.Directory]::CreateDirectory($r,(New-AdminOnlySecurity $false))}
 Test-AdminOnly $r
-$known=@('install.iso','answer.iso','disk.vhdx','agettalk-desktop')
+$known=@('install.iso','answer.iso','tools.iso','disk.vhdx','agettalk-desktop')
 foreach($c in Get-ChildItem -LiteralPath $r -Force){
 if($known -notcontains $c.Name){throw ('unexpected item in the VM folder: '+$c.Name)}
 if($c.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'link in the VM folder'}}
@@ -193,7 +199,7 @@ Out-Json @{ok=$true}
 };
 
 /// Helper: makes the VM (generation 2, Secure Boot with the Windows template, a virtual TPM with
-/// a local key protector, static memory, 2 processors, the Default Switch), puts the two ISOs in
+/// a local key protector, static memory, 2 processors, no network until [`CONNECT_NETWORK`]), puts the two ISOs in
 /// DVD drives with the install ISO first, lets the owner's account open its window, and removes
 /// what **this run** made if a step fails.
 pub const CREATE_VM: Script = Script {
@@ -207,9 +213,7 @@ try{
 New-VHD -Path $vhd -SizeBytes ([uint64]$in.diskGb*1GB) -Dynamic|Out-Null
 $madeVhd=$true
 $vm=New-VM -Name $name -Generation 2 -MemoryStartupBytes ([int64]$in.ramMb*1MB) -VHDPath $vhd -Path ([string]$in.root)
-Set-VM -VM $vm -ProcessorCount 2 -StaticMemory -AutomaticCheckpointsEnabled $false -AutomaticStartAction Nothing -AutomaticStopAction ShutDown -Notes 'agettalk desktop VM'
-$sw=Get-VMSwitch -Id 'c08cb7b8-9b3c-408e-8e30-5e16a3aeb444' -ErrorAction SilentlyContinue
-if($sw){Connect-VMNetworkAdapter -VMName $name -SwitchName $sw.Name}
+Set-VM -VM $vm -ProcessorCount ([Math]::Min(4,[Environment]::ProcessorCount)) -StaticMemory -AutomaticCheckpointsEnabled $false -AutomaticStartAction Nothing -AutomaticStopAction ShutDown -Notes 'agettalk desktop VM'
 Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows
 Set-VMKeyProtector -VM $vm -NewLocalKeyProtector
 Enable-VMTPM -VM $vm
@@ -275,6 +279,41 @@ pub const EJECT: Script = Script {
     name: "eject install media",
     body: r#"$vm=Get-VM -Id ([string]$in.id)
 foreach($d in Get-VMDvdDrive -VM $vm){if($d.Path){Set-VMDvdDrive -VMDvdDrive $d -Path $null}}
+Out-Json @{ok=$true}
+"#,
+};
+
+/// Helper: after the install, puts the VM's network adapter on the Default Switch.
+pub const CONNECT_NETWORK: Script = Script {
+    name: "connect network",
+    body: r#"$vm=Get-VM -Id ([string]$in.id)
+$sw=Get-VMSwitch -Id 'c08cb7b8-9b3c-408e-8e30-5e16a3aeb444' -ErrorAction SilentlyContinue
+if($sw){Get-VMNetworkAdapter -VM $vm|Connect-VMNetworkAdapter -SwitchName $sw.Name}
+Out-Json @{ok=$true}
+"#,
+};
+
+/// Helper: puts the tools disc (`X:\AGETTALK-VM\tools.iso`, written by the helper) into an
+/// empty DVD drive of the VM (the install's two drives stay after [`EJECT`]), else adds a
+/// drive. The VM may run (a media change).
+pub const ATTACH_TOOLS: Script = Script {
+    name: "attach tools disc",
+    body: r#"$p=[string]$in.iso
+if($p -cnotmatch '^[A-Z]:\\AGETTALK-VM\\tools\.iso$'){throw 'bad tools disc path'}
+$vm=Get-VM -Id ([string]$in.id)
+$d=Get-VMDvdDrive -VM $vm|Where-Object{-not $_.Path}|Select-Object -First 1
+if($d){Set-VMDvdDrive -VMDvdDrive $d -Path $p}else{Add-VMDvdDrive -VM $vm -Path $p}
+Out-Json @{ok=$true}
+"#,
+};
+
+/// Helper: takes the tools disc out of every DVD drive that holds it (only that file; a disc
+/// the owner put in stays). A VM that is gone has nothing to take out.
+pub const EJECT_TOOLS: Script = Script {
+    name: "eject tools disc",
+    body: r#"$p=[string]$in.iso
+$vm=Get-VM -Id ([string]$in.id) -ErrorAction SilentlyContinue
+if($vm){foreach($d in Get-VMDvdDrive -VM $vm){if($d.Path -and ([string]$d.Path -eq $p)){Set-VMDvdDrive -VMDvdDrive $d -Path $null}}}
 Out-Json @{ok=$true}
 "#,
 };
@@ -459,27 +498,30 @@ pub const EXIT_UNSAFE_FOLDER: i64 = 13;
 pub const EXIT_VM_EXISTS: i64 = 14;
 pub const EXIT_FAILED: i64 = 20;
 
-/// Elevated (one administrator prompt): copies the helper from the per-user install into an
-/// admin-only `%ProgramFiles%\agettalk-vm-helper` (created with its descriptor), checks that the
-/// copy has the SHA-256 that was **built into the GUI**, records the owner's SID in HKLM, and
+/// Elevated (one administrator prompt): copies the helper and the guest program from the
+/// per-user install into an admin-only `%ProgramFiles%\agettalk-vm-helper` (created with its
+/// descriptor), checks that each copy has the SHA-256 that was **built into the GUI** (both are
+/// checked before either replaces an earlier copy), records the owner's SID in HKLM, and
 /// (re)creates and starts the service with a quoted path and restart-on-failure. On any failure
 /// the earlier helper (if any) is started again.
 pub const INSTALL_HELPER: Script = Script {
     name: "install helper",
     body: r#"try{$code=@(& {
-$sid=[string]$j.sid;$hash=[string]$j.sha256;$src=[string]$j.source
-if($sid -cnotmatch '^S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}$' -or $hash -cnotmatch '^[0-9a-f]{64}$'){return 10}
-if(-not [IO.Path]::IsPathRooted($src) -or [IO.Path]::GetFileName($src) -ne 'agettalk-vm-helper.exe' -or $src.StartsWith('\\')){return 10}
+$sid=[string]$j.sid;$hash=[string]$j.sha256;$src=[string]$j.source;$ghash=[string]$j.guestSha256;$gsrc=[string]$j.guestSource
+if($sid -cnotmatch '^S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}$' -or $hash -cnotmatch '^[0-9a-f]{64}$' -or $ghash -cnotmatch '^[0-9a-f]{64}$'){return 10}
+foreach($x in @($src,'agettalk-vm-helper.exe'),@($gsrc,'agettalk-vm-guest.exe')){if(-not [IO.Path]::IsPathRooted($x[0]) -or [IO.Path]::GetFileName($x[0]) -ne $x[1] -or $x[0].StartsWith('\\')){return 10}}
 Stop-Helper
 if(Test-Path -LiteralPath $dir){
 if((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){return 13}
 Set-Acl -LiteralPath $dir -AclObject (New-AdminOnlySecurity $true)}
 else{[void][IO.Directory]::CreateDirectory($dir,(New-AdminOnlySecurity $true))}
 Test-AdminOnly $dir
-$tmp=Join-Path $dir 'agettalk-vm-helper.exe.new'
+$tmp=$exe+'.new';$gexe=Join-Path $dir 'agettalk-vm-guest.exe';$gtmp=$gexe+'.new'
 Copy-Item -LiteralPath $src -Destination $tmp -Force
-if((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash){Remove-Item -LiteralPath $tmp -Force;return 11}
+Copy-Item -LiteralPath $gsrc -Destination $gtmp -Force
+if((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash -or (Get-FileHash -LiteralPath $gtmp -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ghash){Remove-Item -LiteralPath $tmp,$gtmp -Force;return 11}
 Move-Item -LiteralPath $tmp -Destination $exe -Force
+Move-Item -LiteralPath $gtmp -Destination $gexe -Force
 New-Item -Path 'HKLM:\SOFTWARE\AGETTALK\VmHelper' -Force|Out-Null
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\AGETTALK\VmHelper' -Name OwnerSid -Value $sid
 if(-not(Get-Service -Name $svcName -ErrorAction SilentlyContinue)){
@@ -492,7 +534,8 @@ return 0
 "#,
 };
 
-/// Elevated: stops and deletes the service, its folder (with the stored stage), its HKLM key and
+/// Elevated: stops and deletes the service, its folder (with the stored stage), its HKLM key, the
+/// guest program's Hyper-V socket registration (made by the helper at start, `crate::hvsock`) and
 /// a VM folder without a VM (an imported ISO). Refuses (exit 14) while a VM of the helper exists:
 /// delete the VM first, so that it is never left without the record that the delete script needs.
 pub const REMOVE_HELPER: Script = Script {
@@ -508,6 +551,8 @@ if(Test-Path -LiteralPath $root){try{Remove-VmFolder $root}catch{if("$_" -like '
 if(Get-Service -Name $svcName -ErrorAction SilentlyContinue){& $sc delete $svcName|Out-Null}
 if(Test-Path -LiteralPath $dir){if((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){return 13};Remove-Item -LiteralPath $dir -Recurse -Force}
 if(Test-Path 'HKLM:\SOFTWARE\AGETTALK\VmHelper'){Remove-Item -Path 'HKLM:\SOFTWARE\AGETTALK\VmHelper' -Recurse -Force}
+$gk='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices\985905f5-bae7-4995-aa87-2a7c3f45ca9c'
+if(Test-Path -LiteralPath $gk){Remove-Item -LiteralPath $gk -Recurse -Force}
 return 0
 })[-1]}catch{$code=20}finally{if($code -ne 0){Restore-Helper}}
 "#,
@@ -546,7 +591,7 @@ return 0
 mod tests {
     use super::*;
 
-    pub const HELPER_SCRIPTS: [Script; 12] = [
+    pub const HELPER_SCRIPTS: [Script; 15] = [
         HOST_CHECK,
         PREPARE_ROOT,
         ISO_INFO,
@@ -556,6 +601,9 @@ mod tests {
         BOOT_KEYS,
         VM_STATE,
         EJECT,
+        CONNECT_NETWORK,
+        ATTACH_TOOLS,
+        EJECT_TOOLS,
         START,
         STOP,
         DESKTOP_WORKER,
@@ -630,16 +678,79 @@ mod tests {
                 "{}",
                 s.name
             );
-            assert!(!s.body.contains("Remove-Item -LiteralPath $root"), "{}", s.name);
+            assert!(
+                !s.body.contains("Remove-Item -LiteralPath $root"),
+                "{}",
+                s.name
+            );
         }
-        assert!(!FOLDER_FUNCTIONS.contains("Set-Acl"));
-        assert!(!FOLDER_FUNCTIONS.contains("Remove-Item"));
-        assert!(!FOLDER_FUNCTIONS.contains("Add-Type"));
+        for f in [FOLDER_FUNCTIONS, FOLDER_DELETE_FUNCTIONS] {
+            assert!(!f.contains("Set-Acl"));
+            assert!(!f.contains("Remove-Item"));
+            assert!(!f.contains("Add-Type"));
+        }
         // Every refusal of the folder functions' delete is marked for exit 13.
-        let delete = &FOLDER_FUNCTIONS[FOLDER_FUNCTIONS.find("function Get-FinalPath").unwrap()..];
-        for t in delete.split("throw '").skip(1) {
+        assert!(FOLDER_DELETE_FUNCTIONS.starts_with("function Get-FinalPath"));
+        assert!(!FOLDER_FUNCTIONS.contains("function Get-FinalPath"));
+        for t in FOLDER_DELETE_FUNCTIONS.split("throw '").skip(1) {
             assert!(t.starts_with("unsafe: "), "{t}");
         }
+        // The elevated scripts that delete get the delete functions; the install does not.
+        let data = serde_json::json!({});
+        for s in [REMOVE_HELPER, DELETE_VM] {
+            assert!(crate::ps::elevated_text(&s, &data).contains(FOLDER_DELETE_FUNCTIONS));
+        }
+        let install = crate::ps::elevated_text(&INSTALL_HELPER, &data);
+        assert!(!install.contains("function Remove-VmFolder"));
+        assert!(!INSTALL_HELPER.body.contains("Remove-VmFolder"));
+        assert!(install.contains("function Test-AdminOnly"));
+        assert!(install.contains("function New-AdminOnlySecurity"));
+    }
+
+    /// The install copies both programs into the admin-only folder and checks **both** copies
+    /// against the hashes built into the GUI before either replaces an earlier copy; the removal
+    /// deletes the whole folder (both programs).
+    #[test]
+    fn install_checks_both_programs_and_removal_deletes_them() {
+        let b = INSTALL_HELPER.body;
+        let check = b.find("Get-FileHash").unwrap();
+        let first_move = b.find("Move-Item").unwrap();
+        assert!(check < first_move);
+        assert!(b.contains("$ghash -cnotmatch '^[0-9a-f]{64}$'"));
+        assert!(b.contains("'agettalk-vm-guest.exe'"));
+        assert!(b.contains(
+            "(Get-FileHash -LiteralPath $gtmp -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ghash"
+        ));
+        assert!(b.contains("Move-Item -LiteralPath $gtmp -Destination $gexe -Force"));
+        assert_eq!(crate::proto::GUEST_EXE, "agettalk-vm-guest.exe");
+        assert!(
+            REMOVE_HELPER
+                .body
+                .contains("Remove-Item -LiteralPath $dir -Recurse -Force")
+        );
+        // The tools disc is one of the helper's names in the VM folder.
+        assert!(PREPARE_ROOT.body.contains("'tools.iso'"));
+        assert!(
+            ATTACH_TOOLS
+                .body
+                .contains(r"^[A-Z]:\\AGETTALK-VM\\tools\.iso$")
+        );
+    }
+
+    /// The removal deletes exactly the key that the helper registers.
+    #[test]
+    fn removal_deletes_the_guest_service_key() {
+        let key = format!(
+            r"HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices\{}",
+            crate::guest_proto::SERVICE_ID
+        );
+        assert!(REMOVE_HELPER.body.contains(&format!("$gk='{key}'")));
+        #[cfg(windows)]
+        assert!(key.ends_with(&format!(
+            r"{}\{}",
+            crate::hvsock::SERVICES_KEY,
+            crate::guest_proto::SERVICE_ID
+        )));
     }
 
     #[test]

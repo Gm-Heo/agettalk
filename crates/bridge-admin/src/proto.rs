@@ -4598,6 +4598,12 @@ strict_enum! {
         BrowserSiteRemove(BrowserSiteRef) = "browserSiteRemove",
         /// Revoke a remembered phone approval (narrows).
         BrowserApprovalRevoke(BrowserApprovalRef) = "browserApprovalRevoke",
+        /// The agent desktop VM's idle time, from memory.
+        DesktopVmGet(Empty) = "desktopVmGet",
+        /// Save the desktop VM's idle time, with a `configChanged` audit entry in the same
+        /// commit. The running Bridge uses it from then on. Allowed during the emergency lock
+        /// (it changes no access).
+        DesktopVmSet(DesktopVmSpec) = "desktopVmSet",
     }
 }
 
@@ -6155,7 +6161,8 @@ impl OkResult {
             | OkResult::McpReview(_)
             | OkResult::ScheduleList(_)
             | OkResult::ScheduleRefused(_)
-            | OkResult::BrowserSiteList(_) => None,
+            | OkResult::BrowserSiteList(_)
+            | OkResult::DesktopVm(_) => None,
         }
     }
 }
@@ -7091,6 +7098,34 @@ impl RetentionSpec {
     }
 }
 
+/// The idle times the owner may choose for the desktop VM, in minutes (or `null`: never).
+pub const DESKTOP_IDLE_OFF_CHOICES: [u32; 4] = [15, 30, 60, 120];
+/// The idle time until the owner sets one.
+pub const DESKTOP_IDLE_OFF_DEFAULT: u32 = 60;
+
+strict_struct! {
+    /// The agent desktop VM's setting (design `agent-desktop-vm.md` §7).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DesktopVmSpec {
+        /// Minutes without use before the Bridge shuts the VM down: one of
+        /// [`DESKTOP_IDLE_OFF_CHOICES`]. `null`: never.
+        pub idle_off_minutes: Option<u32> = "idleOffMinutes",
+    }
+    check = DesktopVmSpec::check;
+}
+
+impl DesktopVmSpec {
+    fn check(&self) -> Result<(), &'static str> {
+        if self
+            .idle_off_minutes
+            .is_some_and(|m| !DESKTOP_IDLE_OFF_CHOICES.contains(&m))
+        {
+            return Err("desktop VM idle time not offered");
+        }
+        Ok(())
+    }
+}
+
 // ------------------------------------------------------------------------------------------
 // Sensitive columns and the encrypted backup (L8, L5)
 // ------------------------------------------------------------------------------------------
@@ -7754,6 +7789,8 @@ strict_enum! {
         BrowserSiteEdited(BrowserSiteChanged) = "browserSiteEdited",
         BrowserSiteRemoved(BrowserSiteRef) = "browserSiteRemoved",
         BrowserApprovalRevoked(BrowserApprovalRef) = "browserApprovalRevoked",
+        /// The desktop VM setting as saved and in effect (idle time counted from the last use).
+        DesktopVmSaved(DesktopVmSpec) = "desktopVmSaved",
     }
 }
 
@@ -7854,6 +7891,8 @@ strict_enum! {
         ScheduleRefused(ScheduleRefusedView) = "scheduleRefused",
         /// Only in the answer to `browserSiteList`.
         BrowserSiteList(BrowserSiteListView) = "browserSiteList",
+        /// Only in the answer to `desktopVmGet`.
+        DesktopVm(DesktopVmSpec) = "desktopVm",
     }
 }
 
@@ -8003,6 +8042,7 @@ enum ConfigRead {
     McpPreview(u64),
     ScheduleList,
     BrowserSites,
+    DesktopVm,
 }
 
 /// Tells two transmissions' arguments apart **inside this process**, without keeping them:
@@ -8097,6 +8137,7 @@ enum ConfigCmd {
     BrowserSiteEdit(ArgsTag),
     BrowserSiteRemove(ArgsTag),
     BrowserApprovalRevoke(ArgsTag),
+    DesktopVmSet(ArgsTag),
 }
 
 impl ConfigCmd {
@@ -8215,6 +8256,10 @@ impl ConfigCmd {
                 self,
                 Self::BrowserApprovalRevoke(t) if t.1 == ArgsTag::id_tag(r.approval_id.as_str())
             ),
+            // Only the setting this command sent.
+            ConfigDone::DesktopVmSaved(s) => {
+                matches!(self, Self::DesktopVmSet(t) if t == ArgsTag::of(s))
+            }
         }
     }
 
@@ -8496,6 +8541,10 @@ impl Asked {
                     ArgsTag::id_tag(r.approval_id.as_str()),
                 )),
             ),
+            Command::DesktopVmGet(_) => Asked::ConfigRead(ConfigRead::DesktopVm),
+            Command::DesktopVmSet(s) => {
+                Asked::ConfigChange(ConfigCmd::DesktopVmSet(ArgsTag::of(s)))
+            }
         }
     }
 
@@ -8799,6 +8848,7 @@ impl SentRequest {
             }
             OkResult::ScheduleList(_) => asked == Asked::ConfigRead(ConfigRead::ScheduleList),
             OkResult::BrowserSiteList(_) => asked == Asked::ConfigRead(ConfigRead::BrowserSites),
+            OkResult::DesktopVm(_) => asked == Asked::ConfigRead(ConfigRead::DesktopVm),
             // Only about the schedule this command names.
             OkResult::ScheduleRefused(r) => matches!(
                 asked,
@@ -9035,6 +9085,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // elevation tool, a setuid or group-writable file on Unix).
         // Folder labels: one breaks the rule, or there are more than folders (`invalidProfile`).
         ErrorCode::InvalidProfile => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
@@ -9049,6 +9100,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | BackupCreate(_) | BackupInspect(_) | AiSettingsSet(_) | AiAgentIconClear(_)),
         ErrorCode::ForbiddenTarget => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
@@ -9066,6 +9118,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // a port below 1024 or both ports the same, a name that breaks the rule). Retention
         // periods out of range (H4).
         ErrorCode::InvalidSetting => decide!(change,
+            NotRun: DesktopVmSet(_),
             NotRun: BrowserSiteAdd(_) | BrowserSiteEdit(_),
             NotAllowed: BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
@@ -9089,6 +9142,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // for folder labels also a profile whose digest is not `expectedDigest` any more. For a
         // key replacement: no such key; for a history clear: no such AI room.
         ErrorCode::ItemNotFound => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotRun: BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: BrowserSiteAdd(_),
             // P4e: no such schedule (also a repeat of a lost delete).
@@ -9108,6 +9162,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // A TLS anchor file of a profile, or a key file. For an execution profile: the
         // executable, an entry file or a folder can't be opened and measured.
         ErrorCode::FileUnreadable => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             // P3g2: a config file that can't be used is an `mcpManual` answer, not this code.
@@ -9124,6 +9179,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconClear(_)),
         ErrorCode::KeyNotEncrypted | ErrorCode::KeyUnsupported => {
             decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
                 NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_)
@@ -9143,6 +9199,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // For `serverKeyPrepare`: a next key is already announced (cancel or switch first).
         ErrorCode::AlreadyExists => {
             decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
                 // P3g2: a version already verified; a static token already issued.
@@ -9161,6 +9218,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                     | AiSettingsSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_))
         }
         ErrorCode::KeyInUse => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
@@ -9176,6 +9234,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         ErrorCode::TooMany => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotRun: BrowserSiteAdd(_),
             NotAllowed: BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
@@ -9194,6 +9253,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // For the server key: no next key is announced, or it was announced too long ago
         // (`serverKeyActivate`), or none to cancel.
         ErrorCode::NotPending => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
@@ -9210,6 +9270,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         // For `serverKeyActivate`: another next key is announced than the one shown.
         ErrorCode::FingerprintMismatch => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
@@ -9225,6 +9286,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
                 | ServerKeyCancel(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         ErrorCode::CodeMismatch => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
@@ -9244,6 +9306,8 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
         // new key: refused too. Ending the CLIs, the retention periods and a history clear are
         // allowed during the lock.
         ErrorCode::ConfigLocked => decide!(change,
+            // The desktop VM idle time changes no access: allowed during the lock.
+            NotAllowed: DesktopVmSet(_),
             NotRun: BrowserSiteAdd(_) | BrowserSiteEdit(_),
             NotAllowed: BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             // P4e: resuming widens (refused during the lock); pausing and deleting narrow.
@@ -9267,6 +9331,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | BackupInspect(_)),
         // The write said that nothing was written, and nothing was put in effect.
         ErrorCode::ConfigNotSaved => decide!(change,
+            NotRun: DesktopVmSet(_),
             NotRun: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotRun: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotRun: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
@@ -9281,6 +9346,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | RetentionSet(_) | HistoryClear(_) | ServerCertRenew(_) | ServerKeyPrepare(_)
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         ErrorCode::ConfigSaveUnknown => decide!(change,
+            Unclear: DesktopVmSet(_),
             Unclear: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             Unclear: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             Unclear: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
@@ -9296,6 +9362,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         // A PC history clear (H4) while the room's process runs: stop it first.
         ErrorCode::RoomRunning => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)
@@ -9312,6 +9379,7 @@ fn config_error_rule(change: ConfigCmd, code: ErrorCode) -> Rule {
                 | ServerKeyCancel(_) | ServerKeyActivate(_) | DeviceCaReset(_) | ProfileSensitiveSet(_) | BackupCreate(_) | BackupInspect(_) | BackupRestore(_) | AiSettingsSet(_) | ExecProfileAgentSet(_) | ExecProfileModelSet(_) | AiAgentIconSet(_) | AiAgentIconClear(_)),
         // A backup file that doesn't open with this passphrase (or was changed).
         ErrorCode::WrongPassphrase => decide!(change,
+            NotAllowed: DesktopVmSet(_),
             NotAllowed: BrowserSiteAdd(_) | BrowserSiteEdit(_) | BrowserSiteRemove(_) | BrowserApprovalRevoke(_),
             NotAllowed: SchedulePause(_) | ScheduleResume(_) | ScheduleDelete(_),
             NotAllowed: McpFeatureSet(_) | McpPortSet(_) | CliVerifiedSet(_) | CliVerifiedRemove(_)

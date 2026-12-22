@@ -2560,6 +2560,8 @@ fn no_other_command_takes_the_arguments_of_a_forced_shutdown() {
             Command::BrowserSiteEdit(_) => "browserSiteEdit",
             Command::BrowserSiteRemove(_) => "browserSiteRemove",
             Command::BrowserApprovalRevoke(_) => "browserApprovalRevoke",
+            Command::DesktopVmGet(_) => "desktopVmGet",
+            Command::DesktopVmSet(_) => "desktopVmSet",
         };
         assert_eq!(known, name);
         // With any other spelling, or with the arguments of a forced stop, it doesn't decode.
@@ -4680,7 +4682,9 @@ fn every_command_is_a_read_or_a_change() {
             // P4e: the store, read only.
             | Command::ScheduleList(_)
             // Step 5: the store, read only (no value is read out).
-            | Command::BrowserSiteList(_) => Effect::Read,
+            | Command::BrowserSiteList(_)
+            // The desktop VM idle time, from memory.
+            | Command::DesktopVmGet(_) => Effect::Read,
             // They write the store and change what can connect or approve.
             Command::ProfileCreate(_)
             | Command::ProfileUpdate(_)
@@ -4739,7 +4743,9 @@ fn every_command_is_a_read_or_a_change() {
             | Command::BrowserSiteAdd(_)
             | Command::BrowserSiteEdit(_)
             | Command::BrowserSiteRemove(_)
-            | Command::BrowserApprovalRevoke(_) => Effect::Change,
+            | Command::BrowserApprovalRevoke(_)
+            // The desktop VM idle time: the store and its audit entry.
+            | Command::DesktopVmSet(_) => Effect::Change,
         };
         assert_eq!(effect(&request.cmd), expected, "{name}");
     }
@@ -10337,4 +10343,93 @@ fn a_site_secret_has_three_characters_at_least() {
     for ok in ["abc", "ééé", "pässwörd"] {
         assert!(new(ok).is_ok(), "{ok}");
     }
+}
+
+// ------------------------------------------------------------------------------------------
+// The agent desktop VM's idle time (design `agent-desktop-vm.md` §7).
+// ------------------------------------------------------------------------------------------
+
+fn desktop_vm_commands() -> Vec<(&'static str, String)> {
+    vec![
+        ("desktopVmGet", r#"{"desktopVmGet":{}}"#.to_owned()),
+        (
+            "desktopVmSet",
+            r#"{"desktopVmSet":{"idleOffMinutes":30}}"#.to_owned(),
+        ),
+    ]
+}
+
+#[test]
+fn the_desktop_vm_commands_decode_and_only_offered_times_pass() {
+    for (name, cmd) in desktop_vm_commands() {
+        let req = parse_request(&cmd);
+        let expected = match name {
+            "desktopVmGet" => Effect::Read,
+            _ => Effect::Change,
+        };
+        assert_eq!(effect(&req.cmd), expected, "{name}");
+        let extra = cmd.replacen("}}", r#","more":1}}"#, 1);
+        assert!(
+            decode_request(req_doc(&extra).as_bytes()).is_err(),
+            "{extra}"
+        );
+    }
+    for ok in ["15", "30", "60", "120", "null"] {
+        let doc = req_doc(&format!(r#"{{"desktopVmSet":{{"idleOffMinutes":{ok}}}}}"#));
+        assert!(decode_request(doc.as_bytes()).is_ok(), "{ok}");
+    }
+    for bad in ["0", "1", "45", "121", "1440", "\"30\""] {
+        let doc = req_doc(&format!(r#"{{"desktopVmSet":{{"idleOffMinutes":{bad}}}}}"#));
+        assert!(decode_request(doc.as_bytes()).is_err(), "{bad}");
+    }
+    // The field is required (null is "never", not "left out").
+    assert!(decode_request(req_doc(r#"{"desktopVmSet":{}}"#).as_bytes()).is_err());
+}
+
+#[test]
+fn the_desktop_vm_results_answer_only_their_own_command() {
+    let answers = [
+        (
+            "desktopVmGet",
+            r#"{"desktopVm":{"idleOffMinutes":null}}"#.to_owned(),
+        ),
+        (
+            "desktopVmSet",
+            r#"{"configSaved":{"change":{"desktopVmSaved":{"idleOffMinutes":30}},"save":"saved"}}"#
+                .to_owned(),
+        ),
+    ];
+    for (command, cmd) in desktop_vm_commands().into_iter().chain(commands()) {
+        let sent = SentRequest::of(&parse_request(&cmd));
+        for (owner, ok) in &answers {
+            let reply = decode_response(ok_doc(ok).as_bytes()).unwrap();
+            assert_eq!(
+                sent.may_answer(reply.instance_id, &reply.result),
+                *owner == command,
+                "{command} {owner}"
+            );
+        }
+    }
+    // A save of another time than the one sent does not answer it.
+    let sent = SentRequest::of(&parse_request(r#"{"desktopVmSet":{"idleOffMinutes":15}}"#));
+    let other = decode_response(ok_doc(&answers[1].1).as_bytes()).unwrap();
+    assert!(!sent.may_answer(other.instance_id, &other.result));
+}
+
+#[test]
+fn what_each_refusal_of_a_desktop_vm_change_means() {
+    let request = parse_request(&desktop_vm_commands()[1].1);
+    let judge = |code: &str| {
+        let reply = decode_response(error_doc(code).as_bytes()).unwrap();
+        judge_reply(SentRequest::of(&request), reply)
+    };
+    assert!(matches!(judge("invalidSetting"), Attempt::NotRun(_)));
+    assert!(matches!(judge("configNotSaved"), Attempt::NotRun(_)));
+    assert!(matches!(
+        judge("configSaveUnknown"),
+        Attempt::Unconfirmed(AttemptProblem::Refusal(_))
+    ));
+    // It changes no access: the emergency lock does not refuse it.
+    assert!(!matches!(judge("configLocked"), Attempt::NotRun(_)));
+    assert!(matches!(judge("rateLimited"), Attempt::NotRun(_)));
 }

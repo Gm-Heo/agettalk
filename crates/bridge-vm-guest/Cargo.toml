@@ -1,0 +1,58 @@
+[package]
+name = "bridge-vm-guest"
+description = "AGETTALK guest program: runs inside the agent desktop VM and answers the Bridge over a Hyper-V socket (docs/design/agent-desktop-vm.md §7)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+# Runs in the signed-in guest session of the agent VM (a logon task with the highest run level,
+# made by the install slice). Windows only: on other systems the program says so and exits.
+[[bin]]
+name = "agettalk-vm-guest"
+path = "src/main.rs"
+
+[dependencies]
+# The guest protocol (`bridge_vm::guest_proto`). Workspace crate.
+bridge-vm = { path = "../bridge-vm" }
+serde_json.workspace = true
+# xfer/stage chunks are standard Base64; PowerShell's -EncodedCommand.
+base64.workspace = true
+# The program's own SHA-256 (hello) and the staged update's check.
+sha2.workspace = true
+hex.workspace = true
+# `cred.fill`: the request's bytes and the typed key events are wiped. Workspace crate (already
+# a dependency of `bridge-vm`).
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Owner approval 2026-12-18: `windows` 0.62.2 (already in Cargo.lock) as a direct dependency of
+# this crate only; UI Automation (`win::uia`) uses its COM interfaces. Nothing new is
+# downloaded.
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

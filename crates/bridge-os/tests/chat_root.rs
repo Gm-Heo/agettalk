@@ -779,6 +779,36 @@ fn place(
     create_room_file(room, UPLOADS_DIR, name, &mut &bytes[..])
 }
 
+/// The desktop VM's pulled files: the Internet zone mark goes on the file just made, only once,
+/// and never on another file (a wrong file ID leaves no stream behind).
+#[cfg(windows)]
+#[test]
+fn a_placed_file_is_marked_as_from_the_internet() {
+    use bridge_os::chat_root::mark_room_file_from_internet;
+    let (_f, room) = chat_room("zone");
+    let a = create_room_file(&room, "vm-exchange", "a.docx", &mut &b"DOC"[..]).unwrap();
+    let b = create_room_file(&room, "vm-exchange", "b.docx", &mut &b"OTHER"[..]).unwrap();
+    let zone = |n: &str| {
+        let mut p = room.path.join("vm-exchange").join(n).into_os_string();
+        p.push(":Zone.Identifier");
+        fs::read(PathBuf::from(p))
+    };
+    assert!(mark_room_file_from_internet(&room.path, "vm-exchange/a.docx", a.file_id));
+    assert_eq!(zone("a.docx").unwrap(), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    assert_eq!(fs::read(room.path.join("vm-exchange").join("a.docx")).unwrap(), b"DOC");
+    // Made new only: a second mark is refused (the first stays).
+    assert!(!mark_room_file_from_internet(&room.path, "vm-exchange/a.docx", a.file_id));
+    assert!(zone("a.docx").is_ok());
+    // Another file's ID: nothing is left on `b.docx`.
+    assert!(!mark_room_file_from_internet(&room.path, "vm-exchange/b.docx", a.file_id));
+    assert!(zone("b.docx").is_err());
+    assert!(mark_room_file_from_internet(&room.path, "vm-exchange/b.docx", b.file_id));
+    // Path rules: outside, `..`, a stream name.
+    for bad in ["../x", "vm-exchange/../a.docx", "vm-exchange/a.docx:s"] {
+        assert!(!mark_room_file_from_internet(&room.path, bad, a.file_id), "{bad}");
+    }
+}
+
 /// SEC-ATT-01: an existing `Uploads` (another case) is the uploads folder where names ignore
 /// case; the file is placed in it (not refused as a changed folder), and never overwrites.
 #[test]

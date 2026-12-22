@@ -171,8 +171,9 @@ impl Screen {
             // it, and its results are those of the profile screen.
             Screen::Backup => Some(ConfigScreen::Profiles),
             Screen::Network => Some(ConfigScreen::Network),
+            // The Bridge's idle time for the VM (`desktopVmGet`), read when the screen opens.
+            Screen::DesktopVm => Some(ConfigScreen::DesktopVm),
             Screen::Status
-            | Screen::DesktopVm
             | Screen::Devices
             | Screen::Pairing
             | Screen::Audit
@@ -182,7 +183,7 @@ impl Screen {
     }
 
     fn config(self) -> bool {
-        self != Screen::Network && self.config_screen().is_some()
+        !matches!(self, Screen::Network | Screen::DesktopVm) && self.config_screen().is_some()
     }
 
     /// Screens with approvals or the buttons that open risky dialogs: they appear at once, with

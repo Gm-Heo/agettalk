@@ -583,6 +583,7 @@ pub fn ok_result(ok: &OkResult) -> String {
         OkResult::ExecProfiles(_) => "실행 프로필 목록을 읽었습니다.".to_owned(),
         OkResult::PcActivity(_) => "활동 현황을 읽었습니다.".to_owned(),
         OkResult::Retention(_) => "보관 기간을 읽었습니다.".to_owned(),
+        OkResult::DesktopVm(_) => "VM 자동 끄기 설정을 읽었습니다.".to_owned(),
         OkResult::ServerKeys(_) => "서버 키 정보를 읽었습니다.".to_owned(),
         OkResult::AiSettings(_) => "AI 루트 폴더 설정을 읽었습니다.".to_owned(),
         OkResult::AiRootReview(r) => format!(
@@ -704,6 +705,10 @@ pub fn config_saved(s: &ConfigSaved) -> String {
         ConfigDone::RetentionSaved(r) => format!(
             "보관 기간을 저장했습니다({}). 다음 정리(1시간 이내)부터 적용됩니다",
             retention_summary(r)
+        ),
+        ConfigDone::DesktopVmSaved(d) => format!(
+            "VM 자동 끄기를 저장했습니다({}). 바로 적용됩니다",
+            desktop_idle_label(d.idle_off_minutes)
         ),
         ConfigDone::HistoryCleared(r) => format!(
             "방 {}의 대화 기록을 지웠습니다. 감사 기록에 남았습니다",
@@ -1899,7 +1904,7 @@ pub fn audit_event(e: &Label<AuditEvent>) -> &'static str {
             "scheduleChanged" => "예약 작업 변경(일시정지·재개·삭제)",
             // Phone attachments (design `attachments.md` §5.2): ids, kind, size and digest only.
             "attachPlaced" => "휴대폰 첨부를 방 폴더에 저장",
-            "browserCredentialFill" => "에이전트 브라우저에 저장된 로그인 입력",
+            "browserCredentialFill" => "저장된 로그인 입력(에이전트 브라우저·데스크톱 VM)",
             "browserCredentialApproval" => "저장된 로그인 사용 승인·취소",
             "browserRemoteControl" => "휴대폰에서 에이전트 브라우저 직접 조작 시작·끝",
             _ => "알 수 없는 사건",
@@ -2047,6 +2052,7 @@ pub fn config_list_name(screen: ConfigScreen) -> &'static str {
         ConfigScreen::ExecProfiles => "AI CLI 프로필 목록",
         ConfigScreen::Activity => "활동 현황",
         ConfigScreen::Retention => "보관 기간",
+        ConfigScreen::DesktopVm => "VM 자동 끄기 설정",
         ConfigScreen::ServerKeys => "서버 키",
         ConfigScreen::AiChat => "AI 채팅 설정",
         ConfigScreen::AiSettings => "AI 루트 폴더 설정",
@@ -2847,6 +2853,37 @@ pub fn retention_days_unusable(t: &str) -> String {
     )
 }
 
+/// The desktop VM's idle time as the screen shows it.
+pub fn desktop_idle_label(minutes: Option<u32>) -> String {
+    match minutes {
+        None => "끄지 않음".to_owned(),
+        Some(m) if m >= 60 && m % 60 == 0 => format!("{}시간", m / 60),
+        Some(m) => format!("{m}분"),
+    }
+}
+
+/// Under the choice: what the time means.
+pub const DESKTOP_IDLE_NOTE: &str = "에이전트·휴대폰·VM 창 어느 쪽도 쓰지 않은 시간이 이만큼 지나면 VM을 끕니다. 마지막으로 쓴 때부터 셉니다.";
+
+pub fn desktop_vm_lines(
+    old: Option<&bridge_admin::proto::DesktopVmSpec>,
+    new: &bridge_admin::proto::DesktopVmSpec,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(old) = old {
+        lines.push(format!(
+            "지금: {}",
+            desktop_idle_label(old.idle_off_minutes)
+        ));
+    }
+    lines.push(format!(
+        "바꿀 값: {}",
+        desktop_idle_label(new.idle_off_minutes)
+    ));
+    lines.push(DESKTOP_IDLE_NOTE.to_owned());
+    lines
+}
+
 pub fn failure_reason(r: bridge_admin::proto::ConnectionFailureReason) -> &'static str {
     use bridge_admin::proto::ConnectionFailureReason as F;
     match r {
@@ -3375,11 +3412,11 @@ pub const BROWSER_SITE_USERNAME_PROMPT: &str = "사용자 이름(가려서 입�
 pub const BROWSER_SITE_PASSWORD_PROMPT: &str = "비밀번호(가려서 입력)";
 pub const BROWSER_SITE_SAVE_PROMPT: &str = "저장하려면 다음 말을 그대로 입력하세요";
 pub const BROWSER_SITE_REMOVE_PROMPT: &str = "삭제하려면 다음 말을 그대로 입력하세요";
-pub const BROWSER_SITE_SAVE_WARNING: &str = "에이전트는 값을 보지 못하지만, 브라우저 사용이 켜진 에이전트는 누구나 휴대폰 승인 없이 이 주소의 로그인 칸에 입력하게 할 수 있습니다. 믿을 수 있는 사이트만 저장하세요.";
+pub const BROWSER_SITE_SAVE_WARNING: &str = "에이전트는 값을 보지 못하지만, 브라우저나 데스크톱 VM 사용이 켜진 에이전트는 누구나 휴대폰 승인 없이 이 주소의 로그인 칸에 입력하게 할 수 있습니다. VM 안에서는 에이전트가 관리자라 마음먹으면 입력된 값을 읽을 수 있습니다. 믿을 수 있는 사이트만 저장하세요.";
 pub const BROWSER_SITES_TITLE: &str = "저장된 로그인";
 pub const BROWSER_SITES_NOTES: [&str; 3] = [
-    "에이전트 브라우저가 대신 입력할 로그인입니다. 값은 PC에서만 입력하고, 다시 보이지 않으며, 백업에 들어가지 않습니다.",
-    "브라우저 사용이 켜진 에이전트는 누구나 휴대폰 승인 없이 쓸 수 있습니다. 등록한 https 주소의 로그인 칸에만 입력되고, 입력할 때마다 감사 기록에 남습니다.",
+    "에이전트 브라우저와 데스크톱 VM 안의 브라우저에 대신 입력할 로그인입니다. 값은 PC에서만 입력하고, 다시 보이지 않으며, 백업에 들어가지 않습니다.",
+    "브라우저나 데스크톱 VM 사용이 켜진 에이전트는 누구나 휴대폰 승인 없이 쓸 수 있습니다. 등록한 https 주소의 로그인 칸에만 입력되고, 입력할 때마다 감사 기록에 남습니다.",
     "긴급 차단 중에는 입력·저장·수정이 되지 않고, 삭제만 됩니다.",
 ];
 pub const BROWSER_SITES_EMPTY: &str = "저장된 로그인이 없습니다.";
@@ -4825,7 +4862,7 @@ pub const AI_DESKTOP_ON_LABEL: &str = "데스크톱 VM 사용";
 /// One click: MCP and the desktop VM on (a reviewed change that also turns on its switches).
 pub const AI_DESKTOP_ON_BUTTON: &str = "데스크톱 VM 켜기…";
 pub const AI_DESKTOP_SWITCHES_OFF: &str = "데스크톱 VM 사용은 켜져 있지만 필요한 기능 스위치가 꺼져 있습니다. ‘데스크톱 VM 켜기…’로 다시 저장하면 확인 화면에서 함께 켭니다.";
-pub const AI_DESKTOP_NOTE: &str = "켜면 이 에이전트가 이 PC의 에이전트 데스크톱 VM(Windows 11) 화면을 보고 마우스·키보드로 조작할 수 있습니다. 브라우저를 막는 사이트(예: Google 로그인)는 VM 안의 브라우저로 합니다. VM은 모든 에이전트가 함께 쓰고 한 번에 한 에이전트만 조작합니다. 한글 입력은 아직 안 됩니다. 확인 화면에서 ‘재승인’을 입력하면 필요한 기능 스위치(MCP 서버, 에이전트 데스크톱 VM, 데스크톱 VM 화면 보기·조작)도 함께 켜집니다. VM 설치와 도우미 설치는 ‘에이전트 데스크톱 VM’ 화면에서 합니다. MCP를 켜야 쓸 수 있습니다.";
+pub const AI_DESKTOP_NOTE: &str = "켜면 이 에이전트가 이 PC의 에이전트 데스크톱 VM(Windows 11) 화면을 보고 마우스·키보드로 조작할 수 있습니다. 브라우저를 막는 사이트(예: Google 로그인)는 VM 안의 브라우저로 하고, ‘저장된 로그인’의 아이디·비밀번호는 Bridge가 대신 입력합니다(기능 스위치 ‘로그인 정보 입력’이 켜져 있을 때; 에이전트에게 값은 보이지 않지만 VM 안에서는 관리자라 마음먹으면 읽을 수 있습니다). VM은 모든 에이전트가 함께 쓰고 한 번에 한 에이전트만 조작합니다. 한글 입력은 아직 안 됩니다. 확인 화면에서 ‘재승인’을 입력하면 필요한 기능 스위치(MCP 서버, 에이전트 데스크톱 VM, 데스크톱 VM 화면 보기·조작)도 함께 켜집니다. VM 설치와 도우미 설치는 ‘에이전트 데스크톱 VM’ 화면에서 합니다. MCP를 켜야 쓸 수 있습니다.";
 pub const AI_MCP_NOTE: &str = "MCP를 켜면 승인 범위가 넓어지므로 확인 화면에서 ‘재승인’ 입력이 필요합니다. 끄는 것은 확인 문구 없이 바로 적용됩니다. MCP를 켠 에이전트는 프로젝트 폴더에 쓸 수 있습니다. 쓰기를 막는 것은 CLI 자체의 승인 요청(휴대폰으로 전달)이고, 같은 폴더에 두 에이전트가 동시에 쓰지 않도록 쓰기 잠금이 있습니다.";
 
 // The agent area of the AI CLI profile screen.

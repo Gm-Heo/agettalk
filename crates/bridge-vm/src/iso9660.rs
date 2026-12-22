@@ -64,6 +64,7 @@ fn padded(field: &mut [u8], text: &[u8], pad: &[u8]) {
 }
 
 fn descriptor(
+    label: &str,
     kind: u8,
     total: u32,
     root: &[u8],
@@ -76,9 +77,9 @@ fn descriptor(
     d[1..6].copy_from_slice(b"CD001");
     d[6] = 1;
     let (space, id): (&[u8], Vec<u8>) = if joliet {
-        (&[0, 0x20], ucs2be("AGT_ANSWER"))
+        (&[0, 0x20], ucs2be(label))
     } else {
-        (b" ", b"AGT_ANSWER".to_vec())
+        (b" ", label.as_bytes().to_vec())
     };
     padded(&mut d[8..40], &[], space);
     padded(&mut d[40..72], &id, space);
@@ -126,9 +127,25 @@ fn path_table(root: u32, big_endian: bool) -> Vec<u8> {
     t
 }
 
-/// An ISO image with `files` (name, content) in its root. Names: `A-Z 0-9 _` with one `.`, at
-/// most 30 characters (ISO 9660 level 2); Joliet carries the same name.
+/// The answer media's volume label.
+pub const ANSWER_LABEL: &str = "AGT_ANSWER";
+
+/// An ISO image labelled [`ANSWER_LABEL`] with `files` in its root ([`build_labeled`]).
 pub fn build(files: &[(&str, &[u8])]) -> Result<Vec<u8>, IsoError> {
+    build_labeled(ANSWER_LABEL, files)
+}
+
+/// An ISO image labelled `label` (`A-Z 0-9 _`, 1-16 characters, which fits both descriptors)
+/// with `files` (name, content) in its root. Names: `A-Z 0-9 _` with one `.`, at most 30
+/// characters (ISO 9660 level 2); Joliet carries the same name. Files: 16 MiB each at most.
+pub fn build_labeled(label: &str, files: &[(&str, &[u8])]) -> Result<Vec<u8>, IsoError> {
+    let label_ok = (1..=16).contains(&label.len())
+        && label
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if !label_ok {
+        return Err(IsoError::BadName);
+    }
     let mut files: Vec<&(&str, &[u8])> = files.iter().collect();
     files.sort_by(|a, b| a.0.cmp(b.0));
     for (name, _) in &files {
@@ -175,6 +192,7 @@ pub fn build(files: &[(&str, &[u8])]) -> Result<Vec<u8>, IsoError> {
 
     let mut img = vec![0u8; 16 * SECTOR];
     img.extend(descriptor(
+        label,
         1,
         total,
         &dir_record(&[0], ROOT_ISO, SECTOR as u32, true),
@@ -183,6 +201,7 @@ pub fn build(files: &[(&str, &[u8])]) -> Result<Vec<u8>, IsoError> {
         false,
     ));
     img.extend(descriptor(
+        label,
         2,
         total,
         &dir_record(&[0], ROOT_JOLIET, SECTOR as u32, true),
@@ -212,7 +231,7 @@ pub fn build(files: &[(&str, &[u8])]) -> Result<Vec<u8>, IsoError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn u32le(b: &[u8]) -> u32 {
@@ -220,7 +239,7 @@ mod tests {
     }
 
     /// Reads the root folder that a descriptor points at: (name bytes, content).
-    fn read_root(img: &[u8], descriptor_sector: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn read_root(img: &[u8], descriptor_sector: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         let d = &img[descriptor_sector * SECTOR..][..SECTOR];
         assert_eq!(&d[1..6], b"CD001");
         let root = &d[156..190];
@@ -279,5 +298,22 @@ mod tests {
         for bad in ["autounattend.xml", "A/B.XML", "NODOT", "A.B.C", ""] {
             assert_eq!(build(&[(bad, b"x")]), Err(IsoError::BadName), "{bad}");
         }
+        for bad in ["", "agt", "A B", "A2345678901234567"] {
+            assert_eq!(
+                build_labeled(bad, &[("A.B", b"x")]),
+                Err(IsoError::BadName),
+                "{bad}"
+            );
+        }
+        let img = build_labeled("AGT_TOOLS", &[("A.B", b"x")]).unwrap();
+        assert_eq!(&img[16 * SECTOR + 40..16 * SECTOR + 50], b"AGT_TOOLS ");
+        assert_eq!(
+            &img[17 * SECTOR + 40..17 * SECTOR + 60],
+            &[ucs2be("AGT_TOOLS"), vec![0, 0x20]].concat()[..]
+        );
+        assert_eq!(
+            build(&[("BIG.BIN", &vec![0u8; 16 * 1024 * 1024 + 1])]),
+            Err(IsoError::TooLarge)
+        );
     }
 }

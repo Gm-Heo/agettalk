@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::check;
+use crate::guest_tools;
 use crate::iso9660;
 use crate::proto::{
     Edition, InstallRequest, PROTOCOL_VERSION, Problem, ProblemKind, Refusal, Request, Response,
@@ -37,6 +38,9 @@ pub struct Stored {
     pub iso_name: String,
     #[serde(default)]
     pub iso_sha256: String,
+    /// The tools disc (`tools.iso`) is in the VM's DVD drive ([`Request::AttachGuestTools`]).
+    #[serde(default)]
+    pub tools_attached: bool,
 }
 
 /// What the helper needs from the system.
@@ -57,6 +61,13 @@ pub trait Env: Send + Sync {
     fn time_zone(&self) -> Result<String, String>;
     /// The SID recorded at install: the only user allowed on the pipe and given the VM window.
     fn owner_sid(&self) -> String;
+    /// The helper's own copy of the guest program (next to it, admin-only, hash-checked by the
+    /// elevated install): at most [`guest_tools::MAX_GUEST_EXE`] bytes.
+    fn guest_exe(&self) -> Result<Vec<u8>, String>;
+    /// That copy's SHA-256 as read when the helper started (empty if it has none).
+    fn guest_sha256(&self) -> String;
+    /// One request text to the guest program of the VM `vm_id` (`crate::guest_relay`).
+    fn guest(&self, vm_id: &str, body: &str) -> Response;
 }
 
 /// A long job, run on its own thread by the server.
@@ -91,6 +102,10 @@ pub fn iso_file(drive: char) -> String {
 pub fn answer_file(drive: char) -> String {
     format!("{}\\answer.iso", root(drive))
 }
+/// The tools disc ([`Request::AttachGuestTools`]).
+pub fn tools_file(drive: char) -> String {
+    format!("{}\\tools.iso", root(drive))
+}
 pub fn vhd_file(drive: char) -> String {
     format!("{}\\disk.vhdx", root(drive))
 }
@@ -102,6 +117,8 @@ struct Core {
     progress: Option<(u64, u64)>,
     vm: Option<VmView>,
     vm_read_at: u64,
+    /// A [`Request::GuestUpdate`] runs (one at a time; it does not make the helper busy).
+    updating: bool,
 }
 
 pub struct Helper<E: Env> {
@@ -230,6 +247,8 @@ impl<E: Env> Helper<E> {
             vm: core.vm.clone(),
             problem: core.stored.problem.clone(),
             busy: core.busy,
+            guest_sha256: self.env.guest_sha256(),
+            tools_attached: core.stored.tools_attached,
         }
     }
 
@@ -287,8 +306,13 @@ impl<E: Env> Helper<E> {
                     None,
                 )
             }
-            // Served by the helper's desktop session (`crate::desktop`), never a job.
-            Request::Screen { .. } | Request::Input(_) => (refused(Refusal::BadRequest), None),
+            // Served by the helper's desktop session (`crate::desktop`) or passed to the guest
+            // program (`crate::guest_relay`), never a job.
+            Request::Screen { .. } | Request::Input(_) | Request::Guest { .. } => {
+                (refused(Refusal::BadRequest), None)
+            }
+            Request::AttachGuestTools {} => (self.attach_tools(), None),
+            Request::GuestUpdate {} => (self.guest_update(), None),
         }
     }
 
@@ -638,11 +662,21 @@ impl<E: Env> Helper<E> {
             product_key: key.as_ref().map(|k| k.as_str()),
         })
         .map_err(|e| fail(Stage::Building, e.0))?;
-        let complete = unattend::setup_complete();
+        let complete = unattend::setup_complete(&req.account, req.password.expose())
+            .map_err(|e| fail(Stage::Building, e.0))?;
+        // The guest program goes in with Windows. Without the helper's copy the install stops
+        // here (installing the helper again brings it), rather than making a VM without it.
+        let guest = self.env.guest_exe().map_err(|e| {
+            fail(
+                Stage::Building,
+                format!("the guest program next to the helper: {e} (install the helper again)"),
+            )
+        })?;
         let image = zeroize::Zeroizing::new(
             iso9660::build(&[
                 (unattend::ANSWER_FILE, xml.as_bytes()),
                 (unattend::SETUP_COMPLETE_FILE, complete.as_bytes()),
+                (unattend::GUEST_FILE, &guest),
             ])
             .map_err(|e| fail(Stage::Building, e.to_string()))?,
         );
@@ -715,7 +749,7 @@ impl<E: Env> Helper<E> {
         Ok(())
     }
 
-    /// Ejects the media and deletes both ISO files: the stage is `Ready`.
+    /// Connects the network, ejects the media and deletes both ISO files: the stage is `Ready`.
     fn finish(&self) -> Result<(), String> {
         let (id, drive) = {
             let core = self.lock();
@@ -724,6 +758,8 @@ impl<E: Env> Helper<E> {
         let (Some(id), Some(drive)) = (id, drive) else {
             return Err("no VM".into());
         };
+        self.env
+            .ps(&scripts::CONNECT_NETWORK, &json!({ "id": id }))?;
         self.env.ps(&scripts::EJECT, &json!({ "id": id }))?;
         self.env.remove_file(&answer_file(drive));
         self.env.remove_file(&iso_file(drive));
@@ -766,6 +802,10 @@ impl<E: Env> Helper<E> {
                 })
             });
         }
+        if stage == Stage::Ready && !busy && self.lock().stored.tools_attached {
+            self.tools_tick();
+            return;
+        }
         let watching = stage == Stage::Installing
             && !busy
             && problem
@@ -788,7 +828,13 @@ impl<E: Env> Helper<E> {
                         INSTALLED_ESTIMATE_BYTES,
                     ));
                 }
-                if done {
+                // The done signal comes before the first sign-in: the install has ended only
+                // once the guest program answers (someone is signed in and it runs).
+                let answers = done
+                    && !off
+                    && guest_tools::read_hello(self.env.guest(&id, &guest_tools::hello_body()))
+                        .is_ok();
+                if answers {
                     {
                         let mut core = self.lock();
                         if core.busy || core.stored.stage != Stage::Installing {
@@ -832,6 +878,128 @@ impl<E: Env> Helper<E> {
         core.stored.problem = Some(problem);
         core.progress = None;
         self.env.save(&core.stored);
+    }
+
+    /// [`Request::AttachGuestTools`]: the tools disc into the installed VM (busy meanwhile). A
+    /// disc of an earlier attach is taken out and deleted first.
+    fn attach_tools(&self) -> Response {
+        let (id, drive) = {
+            let mut core = self.lock();
+            if core.busy {
+                return refused(Refusal::Busy);
+            }
+            match (
+                core.stored.stage,
+                core.stored.vm_id.clone(),
+                core.stored.drive,
+            ) {
+                (Stage::Ready, Some(id), Some(drive)) => {
+                    core.busy = true;
+                    (id, drive)
+                }
+                _ => return refused(Refusal::WrongStage),
+            }
+        };
+        let r = self.attach_tools_busy(&id, drive);
+        self.lock().busy = false;
+        match r {
+            Ok(()) => Response::Done,
+            Err(e) => refused(Refusal::Failed(e)),
+        }
+    }
+
+    fn attach_tools_busy(&self, id: &str, drive: char) -> Result<(), String> {
+        let exe = self
+            .env
+            .guest_exe()
+            .map_err(|e| format!("the guest program next to the helper: {e}"))?;
+        let image = guest_tools::tools_iso(&exe).map_err(|e| e.to_string())?;
+        let iso = tools_file(drive);
+        let data = json!({ "id": id, "iso": iso });
+        self.env.ps(&scripts::EJECT_TOOLS, &data)?;
+        self.env.remove_file(&iso);
+        self.set(|s| s.tools_attached = false);
+        // The folder is checked again before the helper writes into it.
+        self.prepare_root(
+            Stage::Ready,
+            drive,
+            image.len() as u64 + FREE_AFTER_ISO_BYTES,
+        )
+        .map_err(|p| p.detail)?;
+        self.env.write_file(&iso, &image)?;
+        if let Err(e) = self.env.ps(&scripts::ATTACH_TOOLS, &data) {
+            self.env.remove_file(&iso);
+            return Err(e);
+        }
+        self.set(|s| s.tools_attached = true);
+        Ok(())
+    }
+
+    /// While the tools disc is in: once the guest program answers `hello` (read through the
+    /// checked decoder only), the disc is taken out and deleted. Tried at every tick.
+    fn tools_tick(&self) {
+        let Ok(id) = self.desktop_vm() else {
+            return;
+        };
+        let answer = self.env.guest(&id, &guest_tools::hello_body());
+        if guest_tools::read_hello(answer).is_err() {
+            return;
+        }
+        let drive = {
+            let mut core = self.lock();
+            let s = &core.stored;
+            if core.busy
+                || s.stage != Stage::Ready
+                || !s.tools_attached
+                || s.vm_id.as_deref() != Some(id.as_str())
+            {
+                return;
+            }
+            let Some(drive) = s.drive else {
+                return;
+            };
+            core.busy = true;
+            drive
+        };
+        let iso = tools_file(drive);
+        let ejected = self
+            .env
+            .ps(&scripts::EJECT_TOOLS, &json!({ "id": id, "iso": iso }));
+        if ejected.is_ok() {
+            self.env.remove_file(&iso);
+            self.set(|s| s.tools_attached = false);
+        }
+        self.lock().busy = false;
+    }
+
+    /// [`Request::GuestUpdate`]: the guest program of the installed VM to the helper's copy
+    /// ([`guest_tools::push_update`] through [`Env::guest`]). One at a time; the helper is not
+    /// busy meanwhile (start, stop and the screen go on).
+    fn guest_update(&self) -> Response {
+        let id = match self.desktop_vm() {
+            Ok(id) => id,
+            Err(reason) => return refused(reason),
+        };
+        {
+            let mut core = self.lock();
+            if core.updating {
+                return refused(Refusal::Busy);
+            }
+            core.updating = true;
+        }
+        let r = self
+            .env
+            .guest_exe()
+            .map_err(|e| Refusal::Failed(format!("the guest program next to the helper: {e}")));
+        let r = r.and_then(|exe| {
+            let deadline = std::time::Instant::now() + guest_tools::UPDATE_WAIT;
+            guest_tools::push_update(&mut |body| self.env.guest(&id, body), &exe, deadline)
+        });
+        self.lock().updating = false;
+        match r {
+            Ok(_) => Response::Done,
+            Err(reason) => refused(reason),
+        }
     }
 
     /// The VM that screen and input requests act on: the helper's own, only once Windows is

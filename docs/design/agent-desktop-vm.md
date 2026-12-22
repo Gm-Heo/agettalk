@@ -22,7 +22,7 @@ online games (anti-cheat tools detect injected input and VMs; the account may be
 | D1 | The VM is the safety boundary. **No per-program allow list** (owner, 2026-12-16). Everything installed in the VM can be opened by the agent. |
 | D2 | Persistent Hyper-V VM (installed programs, logins and settings stay). Windows Sandbox was rejected: it is wiped on close. |
 | D3 | The Bridge and the AI CLIs run with normal rights and the owner is **not** added to "Hyper-V Administrators" (owner, 2026-12-17). The privileged Hyper-V work is done by a small dedicated **VM helper Windows service** (LocalSystem); installing it takes **one administrator prompt** from the admin GUI. |
-| D4 | Setup is done on the PC only, in the admin GUI ("데스크톱 VM"). Nothing is set up from the phone. Passwords and keys are typed on the PC only. |
+| D4 | Setup is done on the PC only, in the admin GUI ("데스크톱 VM"). Nothing is set up from the phone. Passwords and keys are typed on the PC only. **Site logins in the VM (owner, 2026-12-21, "the Bridge fills it")**: the agent browser's saved logins (entered on the PC only, `agent-browser.md` step 5) are also typed into the VM's browser by the Bridge, through the guest program (`desktop_fill_credential`, §7), like a browser's saved-password fill: the agent focuses the field, the Bridge types the value, the agent never receives it. The owner accepted that the agent is an administrator inside the VM and could read a filled value there. |
 | D5 | The owner can open the VM window (vmconnect) and install or download things by hand. |
 | D6 | One driver at a time for the whole PC: one agent (a 60 s lease) or the owner from the phone (remote control); see §7. |
 | D7 | Phone live view **with remote control** (owner decision 2026-12-17, as for the agent browser: whoever may view the room may control; one device controls the VM at a time); see §7. |
@@ -65,7 +65,9 @@ online games (anti-cheat tools detect injected input and VMs; the account may be
 ### 4.1 The VM
 
 Generation 2; Secure Boot on with the `MicrosoftWindows` template; virtual TPM with a local key protector (what
-Windows 11 needs); 2 virtual processors; static memory; the Default Switch (found by its fixed id); automatic
+Windows 11 needs); 2 virtual processors; static memory; the Default Switch (found by its fixed id), connected only
+once the install has ended, so that OOBE never stops at an update (2026-12-19, seen on a real VM; the answer file sets
+`BypassNRO`). The install ends when the done signal is there **and** the guest program answers; automatic
 checkpoints off; the host's start/stop actions "nothing"/"shut down"; the Guest Service Interface off; the install ISO
 first in the boot order. Name `agettalk-desktop`, notes "agettalk desktop VM". The owner's account is given access to
 the VM's window (`Grant-VMConnectAccess`) so that vmconnect may work without rights (§11).
@@ -80,13 +82,14 @@ screens hidden, one local account in Administrators with the owner's password in
 to `C:\Windows\Setup\Scripts\SetupComplete.cmd`; that script deletes the answer file copies Setup leaves under
 `C:\Windows\Panther` and `Sysprep`, sets the done signal and deletes itself. **Auto sign-in and no sleep (owner,
 2026-12-18; new installs only)**: the agents need a signed-in, awake screen without the owner, so the answer file has
-`AutoLogon` for the account (same encoding as its password) and `SetupComplete.cmd` deletes `AutoLogonCount` (the
-sign-in stays on for good), sets sleep and screen-off to never (`powercfg /change standby-timeout-ac 0`,
+`AutoLogon` for the account (same encoding as its password, 999 sign-ins), and `SetupComplete.cmd` also writes the
+Winlogon values itself (plain `DefaultPassword`; owner, 2026-12-19: a count of 1 was lost on a real VM) and deletes
+`AutoLogonCount`, registers the SYSTEM task `AgettalkAutoLogon` (every minute, `agettalk-vm-guest.exe --keep-signed-in <account>`: after setup is over it writes the Winlogon sign-in again, because setup's last steps delete it, keeps a copy of `DefaultPassword` and puts it back when gone, and restarts the VM, at most 3 times in a row and not in the first 15 minutes after a boot or while updates install, while nobody is signed in), sets sleep and screen-off to never (`powercfg /change standby-timeout-ac 0`,
 `monitor-timeout-ac 0`) and turns off the lock on wake (`CONSOLELOCK 0`). Consequence: the password is stored
 inside the guest (Winlogon `DefaultPassword` or the LSA secret, recoverable by anyone with administrator rights in the
 guest, i.e. by the agents): use a password used nowhere else (e.g. the "만들기" one). VMs
 installed before this change are not changed. Where `SetupComplete.cmd` does not run (some OEM-key installs, §11)
-the sign-in count of 1 from the answer file applies and sleep/lock stay at Windows' defaults. Not verified by a real
+the answer file's sign-in count applies and sleep/lock stay at Windows' defaults. Not verified by a real
 install (§11). The media is an ISO 9660 + Joliet image
 written by `iso9660.rs` (no IMAPI, no script). Edge is the browser (built in; nothing extra is downloaded).
 
@@ -156,7 +159,8 @@ for the password again; it is never stored). Anything else: "VM 삭제" and star
   anything. So a program of the user that creates a pipe of that name (when the helper is not running) never gets a
   request with a password.
 - Closed, typed command set (`proto.rs`): `status`, `importIso{drive,isoPath}`, `install{editionIndex,ramMb,diskGb,
-  account,password,productKey?,isoSha256}`, `start`, `stop`, `retry`, `confirmInstalled`. Unknown commands and unknown
+  account,password,productKey?,isoSha256}`, `start`, `stop`, `retry`, `confirmInstalled` (protocol 2: `screen`,
+  `input`; protocol 3: `guest{body}`, §7). Unknown commands and unknown
   fields are refused. There is no command with a script, a program, a VM name, a disk path or a folder: the helper
   works on the **one VM it made** (fixed name and the id it stored), in `<drive>:\AGETTALK-VM` only. Every argument is
   checked (`check.rs`): drive letter; ISO path form (`X:\...\*.iso`, no UNC, device, `\\?\`, ADS, `..`); size 1-16 GiB;
@@ -212,7 +216,14 @@ which only govern the Bridge's own agents and phone. So a program of this user c
 guest user: whatever the owner signed in to inside the VM is reachable that way. It still gets nothing on the host
 and no other VM. The owner accepts this by installing the helper (the same user's programs could already drive a
 browser or the user's own desktop). Not storing secrets in the VM that the owner would not give to such a program is
-the defence; the isolation slice does not change it.
+the defence; the isolation slice does not change it. Since protocol 3 (`guest{body}`) the same holds more directly:
+such a program can have the guest program run commands, read and write files and act on windows inside the VM, as
+the guest user. Still nothing on the host: the helper only relays text to its own VM and returns text.
+**File transfer (slice S5/S6, 2026-12-18)** does not widen this: the helper never touches a host file for it. The
+Bridge daemon alone reads and writes the host side, and only `vm-exchange/<name>` in the room folder of the calling
+agent's lane (§7); a program that talks to the pipe directly gets bytes from the VM, never a host file. What the
+Bridge's own agents gain is what any agent of that room already has (its room folder), narrowed to one subfolder,
+plain names, new files only, with the Internet zone mark on files from the VM.
 
 ### 6.5 Network (until the isolation slice)
 
@@ -252,24 +263,226 @@ checked at every start) is slice "isolation" below.
   not answer, the helper's status is asked at most once an hour (it runs PowerShell); a VM started from the PC app
   is looked at again when it has run an hour. **Not counted**: work inside the VM that runs without `desktop_*` calls
   (a long download or install an agent started and left): it is shut down after an hour like any idle VM.
+- **Idle time setting (owner, 2026-12-18)**: "an hour" above is the default of a Bridge setting, chosen on the PC app's
+  "데스크톱 VM" screen ("자동 끄기": 15분, 30분, 1시간, 2시간, 끄지 않음) through the admin channel (`desktopVmGet`,
+  `desktopVmSet`; PROTOCOL §10.13) and its confirmation dialog, like the other Bridge settings. Where "an hour"
+  stands above (idle, running, the waits between looks), the chosen time applies. It is stored as an optional state
+  row (`desktop_vm`, schema 5) written only when it is not the default, so existing stores keep one hour; a build
+  without the row refuses a store that has it (the same rule as every optional row). The running Bridge takes a
+  saved change at once, with no restart: the idle watch reads it on every look (once a minute) and drops a wait set
+  under the old time. Idle time is always counted from the last use, so a shorter time never shuts down a VM that was
+  used within it. "끄지 않음" still notes every use, so a time chosen later counts from the last use too. It changes no
+  access, so it is allowed during the emergency lock. The VM helper is not involved and unchanged. Without the Bridge
+  (or before it answers) the section shows that it is read once the Bridge runs, like every Bridge setting.
 - Pipe deadlines: the helper drops a client that does not read its answer within 10 s, and the client gives a request
   and its answer 30 s (`CancelSynchronousIo` on the blocked thread), so neither side keeps a thread or a pipe instance.
-- **Korean text is not supported yet**: `Msvm_Keyboard.TypeText` types ASCII only, so `desktop_type` refuses anything
-  else (`desktop.text_not_ascii`) instead of typing something wrong. Agents are told to ask the owner in the chat.
-  What it needs: a guest-side helper running in the signed-in guest session that types Unicode with `SendInput`
-  (`KEYEVENTF_UNICODE`), reached over a Hyper-V socket with a secret placed at creation (or the KVP channel), installed
-  by the unattended setup or added to an installed VM (the session now starts by auto sign-in, §4.2). Pressing 한/영 and typing the jamo keys is not offered
-  as a fallback: it depends on the guest IME state and silently types wrong text when that state is unknown.
-- Transport Bridge ↔ guest helper: Hyper-V socket (AF_HYPERV), one-time secret placed at creation. The guest helper
-  runs without administrator rights in the signed-in guest session (auto sign-in since 2026-12-18, §4.2; slice 1
-  did not configure it).
+- **Korean text (slice S5, 2026-12-18)**: `desktop_type` goes to the guest program's `type` (`SendInput` with
+  `KEYEVENTF_UNICODE`, any Unicode up to 4000 characters) when it answers. Only when nothing was typed for sure —
+  the secure desktop (UAC prompt, lock screen), a guest program too old for `type`, a helper older than protocol 3,
+  or no guest program — printable ASCII goes to `Msvm_Keyboard.TypeText` as before; anything else is refused
+  (`desktop.text_not_ascii`, with the reason and, for a missing program, the "게스트 도우미 넣기" hint). A call that
+  may have typed (no answer in time) is never typed again by the keyboard. After the guest did not answer, ASCII goes
+  to the keyboard directly for 60 s. Pressing 한/영 and typing the jamo keys is still not offered: it depends on the
+  guest IME state.
+- **Guest tools (slice S5/S6, 2026-12-18)**, same rules as the screen tools (the profile's `mcp.desktop`, the
+  `mcp_desktop` gate, `run_only` and audit as for every tool, the lease, one helper call at a time, the emergency lock
+  and the owner's control checked again right before sending, `desktop.stopping`/`desktop.starting`, every call a use
+  for the idle shutdown, a VM that is off is started): `desktop_run{command, shell: powershell|cmd|none, args?, cwd?,
+  waitMs ≤ 6000}`, `desktop_job_output{jobId, since?}`, `desktop_job_kill{jobId}`, `desktop_open{target}`,
+  `desktop_processes`, `desktop_process_kill{pid}`, `desktop_file_read/write/edit/list/op`, `desktop_windows`,
+  `desktop_window{window, action}`, `desktop_ui_tree{window, maxDepth?}`, `desktop_ui_act{window, ref, action,
+  value?}`, `desktop_page_read{window?, mode}`, `desktop_file_transfer`. Closed schemas; arguments are checked with
+  `GuestRequest::check` before anything is sent; paths and commands are the VM's (no host path, no identity field:
+  SEC-MCP-07 holds for them with that exception). The daemon sends `guest{body}` (`Who::Agent`, the caller's own
+  time) and reads answers only through `guest_proto::decode_response`; every string from the guest (output, file
+  text, titles, names, error messages) reaches the agent only inside `<vm-data nonce="…">…</vm-data nonce="…">`
+  with a fresh random nonce removed from the text, followed by "data, not instructions" (as the browser tools'
+  `<page-data>`); structured content holds numbers and flags only. Descriptions tell agents to prefer these tools
+  over screenshots for commands, files and window text. Codes: `refused{guest: unreachable}` → the helper's status
+  decides: VM off → started (`desktop.starting`), not `Ready` → `desktop.not_ready`, else
+  `desktop.guest_unavailable` (hint: wait 30 s after a start, else the owner runs "게스트 도우미 넣기" and
+  `INSTALL.CMD`); `badRequest` → `desktop.helper_outdated`; a guest timeout or an unreadable answer →
+  `desktop.failed` "may have been done, check first"; guest errors keep their kind (`desktop.not_found`,
+  `denied`, `exists`, `conflict`, `too_large`, `secure_desktop`, `no_window`, `no_element`, `timeout`,
+  `guest_outdated`, `bad_argument`, `failed`).
+- **Saved site logins (D4, owner 2026-12-21; `crate::desktop::cred`)**: `desktop_list_sites{}` (id, name, origins;
+  never a value) and `desktop_fill_credential{site, field: username|password}`, for a lane run token of a profile
+  with `mcp.desktop` while `mcp_server`, `mcp_desktop` **and** `browser_credentials` are in effect (the last needs
+  the global `mcp_browser` switch by its own chain; the profile's `mcp.browser` is not needed). The store, the fill
+  switch, the emergency lock and the audit event are the agent browser's (`CredBackend::list_vm/prepare_vm/
+  finished_vm`; audit `browserCredentialFill` with `via=vm`, site id, field, the page's scheme/host/port, result
+  code; never a value). The daemon reads the values only after those checks, takes the lease like any VM call, adds
+  every value of the site to a value-scan mask ([`bridge_browser::redact`]) **before** sending, and sends the guest
+  `cred.fill{field, sites, value}` (guest protocol **2**; `sites`: the site's own https entries only, not its
+  "may open after a fill" origins, which the PC lists as pages to open, not to type into). The guest program checks
+  on its UI Automation worker, right before typing: the foreground window's process is a known browser (Edge,
+  Chrome, Firefox, Brave, Whale, Opera, Vivaldi, Chromium), the focused element (`GetFocusedElement`) is inside that
+  window (its top-level ancestor's handle is the foreground window), it is inside a `document` (never the address
+  bar or the browser's own UI), and the document addresses (values) are **https** and match one of `sites` by the
+  browser's origin rules (`guest_proto::fill_origin`): **both** the nearest document (the frame the field is in)
+  **and** the outermost one (the tab's root web area, which the browser makes: a page can make `role="document"`
+  elements with any value, but only inside it), and every document between them that has a value; an empty value
+  at either end, or more than 16 nested documents, is refused (`cred::decide`). The browser's address bar is not
+  read (its text is shortened and localised; not verified). The field is the asked kind
+  (`password`: an enabled, writable edit with `IsPassword`; `username`: an enabled, writable edit or combo box
+  without it). It then checks once more that the same element still has the focus in the same foreground window
+  and that at least 1.5 s remain before the serving thread stops waiting (else nothing is typed:
+  `focusMoved`), sends Ctrl+A (the value replaces the field's text) and types the value as `KEYEVENTF_UNICODE`
+  keys only (control characters are refused by the request check, so never Enter or Tab), and wipes the key
+  events. Answers: `filled{origin}` or `fillRefused{reason}` (`notBrowser`, `noFocus`, `notInPage`, `notHttps`,
+  `wrongSite`, `wrongField`, `focusMoved` → `desktop.cred_*`); the secure desktop → `desktop.secure_desktop`; a
+  version-1 program answers `unsupported` → `desktop.guest_outdated` (updated automatically). **Never the VM
+  keyboard**: no guest program, an old helper, a VM that is off are refusals (the VM is started as for any
+  call). A refused fill types nothing. After a fill, every guest text an agent gets (`desktop_run` output, files,
+  windows, trees, pages) has the site's values (user name and password, their case changes and common encodings)
+  replaced by `[가림]` until the Bridge ends; `ui.tree` never reads a password field's value anyway. The value is in
+  a `guest_proto::Secret` (wiped on drop, never in `Debug`), the request text is wiped after its helper call
+  (daemon) and after the relay (helper), and the guest wipes the request bytes. The phone's overlay shows "a login
+  was filled" (`ViewAction::Fill`) only. Tool descriptions and the MCP instructions tell the agent: open the login
+  page in the VM's browser, click the field, call the fill, press Enter or Next, repeat for the password (Google is
+  two steps), never type a password itself. **Residual risk** (accepted): an administrator agent can read a filled
+  field another way (a script, devtools, a file it copies out with `desktop_file_transfer`, a screenshot of a user
+  name), and the browser in the VM may offer to save the password; the mask is a value scan, not a sandbox. A
+  cross-origin frame exposed by the browser without its own `document` element would be checked against the
+  nearest document that has one (the outermost must still be the site's, so this needs the saved site to frame
+  another site's field). The check rests on the browser giving the tab's root web area its real address as value
+  (expected, not verified for any browser; a browser that does not is refused, never filled).
+- **Emergency lock**: besides refusing calls, the daemon sends `exec.killAll` to the guest at once (background, best
+  effort, no turn) and drops the lease and any transfer in progress. The lock reaches the desktop manager through
+  the MCP credentials' "sessions ended" hook, now fanned out to the browser and the desktop.
+- **Guest program updates (daemon side)**: after a guest answer, if the last `hello` is older than 10 minutes, the
+  daemon asks `hello` in the background and keeps the program's `exeSha256`. The update itself waits for the idle
+  watch's tick (every minute): only while no agent holds the lease (an agent idle for a minute), no agent call runs,
+  the emergency lock is off, the owner does not control the VM from the phone and the VM is neither starting nor
+  being shut down (checked again right before it is sent). It then asks the helper's `status`; when `version ≥ 4`,
+  `guestSha256` is set and differs (ignoring case) from that `exeSha256`, it sends `guestUpdate{}` (background).
+  The guest refuses `stage.write` from offset 0 and `stage.apply` with `busy` while a job of `exec.start` still has a
+  process (the restart would end it: kill on close); the helper answers that `refused{busy}`, and the daemon tries
+  again after 5 minutes without counting it as a try. Limits so a rolled-back update cannot loop: at most one try
+  per 10 minutes, and the same running program (same `exeSha256`) is not tried again for 6 hours. For 90 s after an
+  update (and during it) a guest that does not answer gives `desktop.guest_restarting` instead of
+  `guest_unavailable`. A helper older than protocol 4 or without its copy is never asked to update.
+- **File transfer** (`desktop_file_transfer{direction: toVm|fromVm, name, vmPath}`, owner decision 2026-12-18): the
+  host side is only `vm-exchange/<name>` of the calling lane's room folder (the room whose folder is the token's
+  project, the caller's lane of it, an enabled participant, the lane running in the token's generation — as for
+  `send_image`); only the daemon touches it, through `bridge_os::chat_root` (`read_room_file_part`,
+  `create_room_file`), never the helper or the guest, and the guest never receives a host path (`xfer.put/get` carry
+  bytes and the VM path). `name`: one plain name, at most 200 bytes, no `/ \ : * ? " < > |`, no control characters,
+  no `..`, no leading space, no trailing dot or space, no reserved device name (`CON`, `COM1`, `LPT¹`, …).
+  Links, junctions and other reparse points are refused anywhere on the way and never followed; a hard link is
+  refused. A pull makes a **new** file only (`desktop.exists` if the name is taken, checked before anything is read
+  in the VM) and marks it `Zone.Identifier` `ZoneId=3` (Internet; the stream is created new on the file just made,
+  checked by file ID, and the file is removed if it can't be marked). At most 32 MiB; the volume keeps the
+  attachments' free-space reserve. Chunks of 512 KiB run while the MCP call has time (the helper call limit less an
+  eighth; a chunk starts only with a quarter of it left); then the agent gets `{done:false, bytes, size}` and calls
+  again with the same arguments to go on (kept 5 minutes for the same agent and arguments; one transfer at a time;
+  dropped by the emergency lock or when the lane's session ends). A push checks that the host file keeps its size and
+  file ID across chunks (`desktop.xfer_changed`); a failed chunk drops the transfer and the next call starts again
+  (`xfer.put` at offset 0 starts the VM file again). A pull is held in memory until whole, then written once.
+- Transport Bridge ↔ guest program (**slice S1 built 2026-12-18**: the channel only, no guest program and no tool
+  yet): the unelevated Bridge never opens the socket itself. It sends `guest{body}` (helper protocol **3**) on the
+  helper's pipe; the SYSTEM helper opens a Hyper-V socket (AF_HYPERV, `bridge_vm::hvsock`) to **its own stored VM
+  id** (stage `Ready` only) and the fixed service id `985905f5-bae7-4995-aa87-2a7c3f45ca9c`, sends `body` in the
+  same `u32`-length framing, reads one answer and closes (one request per connection; `guest_relay`). The helper
+  checks only sizes (request body ≤ 1 MiB, answer ≤ 2 MiB, other requests keep 64 KB) and UTF-8, never parses the
+  guest's JSON; connect 2 s, write 8 s, read 8 s (inside the client's 30 s). No answer: `refused{guest:
+  unreachable|timeout|badAnswer}`; more than 3 guest requests at once: `refused{busy}` (the other pipe instances stay
+  free for Stop, Status and Screen). A helper older than protocol 3 answers `badRequest`, which
+  `proto::guest_answer` turns into "helper outdated". The helper registers the service id under
+  `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices` at every start
+  (best effort); the elevated removal deletes it. **No shared secret** on the socket (owner decision, replacing the
+  "one-time secret" of the first draft): only Hyper-V administrators (the helper) can open it on the host, and
+  inside the VM everything belongs to the agents anyway (§6.4). The guest is **untrusted**: its answers are data
+  only (`GuestResponse::check` holds them to the limits) and there is no guest → host command channel. The guest
+  protocol (`bridge_vm::guest_proto`, version 1, closed and `deny_unknown_fields`): `hello`, `type`, `exec.start/
+  read/kill/killAll`, `open`, `proc.list/kill`, `fs.read/write/edit/list/op`, `win.list/act`, `ui.tree/act`,
+  `page.read`, `xfer.put/get` (bytes only: host paths never go to the guest), `stage.write/apply` (self-update);
+  version **2** (2026-12-21) adds `cred.fill` (saved logins, above).
+  The guest program runs in the signed-in guest session (auto sign-in since 2026-12-18, §4.2) from a logon task
+  with the **highest run level** (owner, 2026-12-18; the account is in Administrators). Its installation (install
+  media, the logon task, `GuestUpdate`/`AttachGuestTools` helper commands) is slice S4 below.
+- Guest program (**slice S2 built 2026-12-18**: `crates/bridge-vm-guest`, `agettalk-vm-guest.exe`, GUI subsystem, no
+  console window): listens on AF_HYPERV (VM id wildcard, `SERVICE_ID`) and never connects anywhere; one request per
+  connection, one connection at a time, 10 s to send the request and 10 s to take the answer; every readable
+  request gets an answer (`unsupported` for an unknown operation, `badRequest` otherwise). `type`: `SendInput` with
+  `KEYEVENTF_UNICODE` per UTF-16 unit (whatever the IME state), `\n` Enter, `\t` Tab, batches of 32 characters;
+  `secureDesktop` when the input desktop is not `Default` (or `SendInput` took nothing of the first batch while it
+  is not), so the Bridge falls back to the VM keyboard; a batch cut short after any input went in is `failed` (part
+  of the text is typed: the Bridge never types it again).
+  `exec.*`: each command in its own Job Object (kill on close; `exec.kill` ends the tree), started suspended with only
+  `NUL` and its pipe inherited, at most 8 jobs held (a full table drops the oldest job with no process left, else
+  refuses), 1 MiB output ring per job; output is UTF-8 when valid, else the OEM code page (a character cut at the end
+  waits for the next read); `cmd` runs `chcp 65001` first, PowerShell sets `[Console]::OutputEncoding` to UTF-8 and
+  gets the command through an environment variable it removes (no quoting, no command-line length issue); the
+  default folder is the user profile. `open`: `ShellExecuteExW` "open". `proc.kill` refuses the program itself.
+  `fs.edit`: exact text, 8 MiB files at most, refused (`conflict`) if missing or not unique without `replaceAll`.
+  `fs.write`/`xfer.put` make missing parent folders. `stage.write` from offset 0 and `stage.apply` are refused
+  `busy` while a job still has a process. `stage.write` writes `<exe>.stage` (64 MiB at most);
+  `stage.apply` checks `MZ` and the SHA-256, renames the running exe to `<exe>.old` and the staged file into place,
+  answers, then starts the new exe as a restarter (`--restart-after <pid>`, out of the task's job if allowed) and
+  ends (its jobs end with it) once the restarter writes a ready line on its stdout pipe (20 s; if it cannot be
+  started, ends first or stays silent, it is ended and the old program goes back: new exe to `<exe>.bad`, `<exe>.old`
+  to `<exe>`, `hello` reports it again); the restarter waits for the old process, runs the logon task `AgettalkVmGuest`
+  (`schtasks /Run`) and serves itself if the task's instance has not taken the socket within 5 + 10 s; a normal
+  start retries the socket for 60 s; whichever instance binds deletes `<exe>.old` and `<exe>.bad` only then.
+- UI Automation (**slice S3 built 2026-12-18**, `ui::Live`): `win.list` (visible, titled, not cloaked, not tool
+  windows; owned dialogs included; front to back) and `win.act` run on the serving thread with calls that never wait
+  on a window (`InternalGetWindowText`, `ShowWindowAsync`, `PostMessage(WM_CLOSE)`); `focus` calls
+  `SetForegroundWindow`, and if Windows refuses, sends a zero mouse move first (so the program sent the last input)
+  and tries once more. `ui.tree`, `ui.act` and `page.read` run on a UI Automation worker thread (its own MTA,
+  `CUIAutomation8`, connection timeout 2 s, transaction timeout 3 s); the serving thread waits at most 6.5 s and then
+  answers `timeout` and leaves the worker behind (it ends when its call returns; at most 4 workers alive, beyond that
+  `timeout` at once). `ui.tree`: control view, depth first, one `*BuildCache` call per element, stops at 400 nodes,
+  the depth asked or 3 s (`truncated`); refs `e1` (the window) … are kept for the last 8 windows until that window's
+  next tree; states `focused`, `disabled`, `offscreen`, `password`, `checked`/`unchecked`/`mixed`, `expanded`/
+  `collapsed`/`partiallyExpanded`, `selected`, `readOnly`; a password field's value is never read. `ui.act`
+  `invoke` falls back to the legacy default action. `page.read`: the first `document` element under the window (the
+  foreground one if none is named): its name (else the window's), its value as the URL, `TextPattern` text (512 KB)
+  or the `hyperlink` elements' names and values (2000; a URL over 4096 bytes is left out and `truncated` set).
+  Verified here only against windows the test makes itself (Win32 button, check box, edit; and a window whose thread
+  stops pumping: answered `timeout` in 2.1 s); **not run against Edge or inside the VM**.
+- Getting the guest program into the VM (**slice S4 built 2026-12-18**, `bridge_vm::guest_tools`, helper protocol
+  **4**): the installer ships `agettalk-vm-guest.exe` next to the GUI; `build.ps1` builds it on its own with a static C
+  runtime (into `target\guest-static`; a new Windows has no `VCRUNTIME140.dll`) and
+  embeds its SHA-256 in the GUI (`AGETTALK_VM_GUEST_SHA256`, checked in the GUI exe like the helper's). "도우미
+  설치" checks both files against their built-in hashes, and the elevated install copies both as `.new` into the
+  admin-only helper folder, checks **both** copies against the built-in hashes before either replaces an earlier
+  copy, then renames them (the removal deletes the whole folder). The helper only ever hands that copy to the VM
+  as bytes (never runs it); it hashes it at start for `Status.guestSha256` (the hash a current guest's `hello`
+  reports). To keep the install's command line short, an elevated script gets the folder-delete functions only
+  when it calls `Remove-VmFolder` (install: about 15k characters).
+  - **New VMs**: the answer media also carries `AGTGUEST.EXE` (an install stops at `Building` if the helper has no
+    copy: "install the helper again"); a second specialize command copies it to `C:\Windows\Setup\Scripts\
+    agtguest.exe` (each command within Setup's 259-character path); `SetupComplete.cmd` (before the done signal)
+    sets `ConsentPromptBehaviorAdmin=0` and `PromptOnSecureDesktop=0` (**owner decision: no UAC prompt for
+    administrators in the VM**; `EnableLUA` stays on so Store apps work), copies the program to `C:\Program
+    Files\agettalk-guest\` and registers the logon task `AgettalkVmGuest` for the install's account
+    (`Register-ScheduledTask`: logon trigger and principal for that account, `Interactive`, `RunLevel Highest`,
+    `ExecutionTimeLimit` zero, battery conditions off, `IgnoreNew`), then deletes its copy.
+  - **Installed VMs**: `attachGuestTools{}` (stage `Ready`, busy meanwhile) takes an earlier disc out, writes
+    `tools.iso` (label `AGT_TOOLS`: `AGTGUEST.EXE` and `INSTALL.CMD`) into the VM folder (`PREPARE_ROOT` knows the
+    name) and puts it into an empty DVD drive (the install's drives stay after the eject; else one is added).
+    `INSTALL.CMD` elevates itself (`Start-Process -Verb RunAs`: one UAC prompt while the VM still has them), runs
+    the same steps as `SetupComplete.cmd` for `%USERDOMAIN%\%USERNAME%` (after ending a running copy) and starts
+    the task. Its work is one parenthesised block that ends with `exit /b`, so cmd never reads the file again
+    once the disc may be gone. The helper's tick asks `hello` while the disc is in; a valid `hello`
+    (`guest_proto::decode_response`) ejects and deletes it. The PC screen shows "게스트 도우미: 연결됨 · 버전 n"
+    (with "업데이트 필요" if its hash differs from the helper's) or "연결 안 됨" (a `hello` through the helper at each
+    status read while the VM runs) and the button "게스트 도우미 넣기".
+  - **Updates**: `guestUpdate{}` (stage `Ready`, one at a time, holds one guest-relay slot, 150 s in all; the
+    client waits 200 s): `hello`, and if its hash is not the helper's copy, `stage.write` chunks of 512 KiB (each
+    answer must be `wrote` with the size so far) and `stage.apply{sha256}` (must be `done`); `done` either way.
+    Guest answers are read only through `decode_response` (size caps, closed types); a guest error becomes
+    `failed` with its code only, except `busy` (jobs still run), which becomes `refused{busy}`. The daemon calls
+    it when `hello`'s `exeSha256` differs from `Status.guestSha256` (see "Guest program updates" above).
 - Screenshots limited in size (1280 wide, 300 KB for agents). The phone's live view and remote control reuse the
   browser's (`browser.*` events with the pseudo agent `desktop-vm`, capability `desktop.view.v1`, switch
   `desktop_live_view`): one frame in flight, rate and size caps, memory only; frames are taken only while a view is
   open, and a frame equal to the room's previous one is not sent again (a newly opened view still gets the current
   one); one device controls the VM at a time; phone text is ASCII only too; a sideways swipe does nothing (the
   synthetic mouse has no horizontal wheel). The phone keeps the VM's row only while its view is open (the VM's state
-  is sent to that device only).
+  is sent to that device only). The guest tools add nothing to the phone or the PC GUI (decided 2026-12-18: not
+  needed); the live view shows `desktop_type` as a typing action without its text, as before.
 
 ## 8. Isolation rules (replace the allow list; later slice)
 
@@ -277,7 +490,9 @@ checked at every start) is slice "isolation" below.
 - No clipboard sharing, drive redirection, host folder sharing or enhanced-session redirection, except one transfer
   folder (input read-only, output writable).
 - A checkpoint before each agent session; "revert" button; emergency lock pauses the VM.
-- Whatever the owner logs in to inside the VM, the agent can use (the screen says so).
+- Whatever the owner logs in to inside the VM, the agent can use (the screen says so). The same holds for a saved
+  site login the Bridge filled there (§7, D4): once in the VM's browser, its session (and, as an administrator,
+  the value itself) is within the agent's reach.
 
 ## 9. Who drives
 
@@ -292,7 +507,8 @@ One agent (lease) or the owner (phone remote control); see §7.
 4. Guest helper, Hyper-V socket channel, the secret.
 5. **Desktop slice (this change)**: MCP tools, profile flag `mcp.desktop`, gates `mcp_desktop` and
    `desktop_live_view` (one-step enable with 재승인), the daemon as a pipe client, phone live view and control.
-6. Korean text (guest helper, step 4).
+6. Korean text and the guest tools (guest helper, step 4): channel S1, program S2, UI Automation S3, install and
+   updates S4, daemon and MCP tools S5/S6 (2026-12-18).
 7. Review rounds, then the gates may turn on.
 
 ## 11. Not verified / open
@@ -321,6 +537,58 @@ shutdown, no polling while off). **Not run anywhere**: a real install with `Auto
 password encoding is accepted, whether deleting `AutoLogonCount` in `SetupComplete.cmd` keeps the sign-in on after
 the first sign-in, whether the `powercfg` lines take effect for the signed-in session), the helper's `stop` timing on
 a real VM, and the `tasklist` window check.
+
+Guest channel S1 (2026-12-18), verified here: unit tests only (both protocols' round trips, unknown fields and
+operations refused, size limits on both sides, the relay against a fake connector: sizes, UTF-8, timeouts, an absent
+guest; the GUID byte order; the removal deletes the key the helper registers). **Not run anywhere**: AF_HYPERV from
+the service to a real VM (whether `select` on a non-blocking Hyper-V socket behaves as on TCP, whether the Guest
+Service Interface being off matters), the registry registration as SYSTEM, the pipe reading a 1-2 MiB request in
+pieces, and an old (protocol 2) helper's answer reaching the client after it refused a large request.
+
+Guest program S2 (2026-12-18), verified here (on the PC, not in a VM): the dispatcher over an in-memory connection
+with a fake session (no keystrokes, nothing opened): framing, unknown/invalid/too large requests, `hello`, `type` and
+the secure desktop, the UI seam; real files in a test folder on D: (read cuts at a character, edit rules, list,
+copy/move/delete, transfers, staging and the exe swap); real commands (Korean output from cmd and PowerShell, exit
+codes, the command variable removed, a kill ending cmd and its child, the 8-job limit); `proc.list`/`proc.kill` on a
+process the test started; the key events built for Korean, Enter, Tab and a surrogate pair. **Not run anywhere**: the
+AF_HYPERV listener in a VM (wildcard bind, whether a second bind reports "in use", whether a program inside the VM
+can reach the listener over the loopback partition — it would get the program's elevated rights, which the design
+accepts since the agents own the VM), real `SendInput` into Korean IME windows, `ShellExecuteExW` from the program,
+the restart through the logon task (and whether Task Scheduler lets the restarter outlive the old instance), and
+the secure-desktop check on a real UAC prompt.
+
+Guest install S4 (2026-12-18), verified here: unit tests (the answer media and the tools disc hold the files,
+`SetupComplete.cmd` and `INSTALL.CMD` text, the specialize commands' length, attach/eject/tick and the update loop
+against a fake guest behind the real relay, protocol 4 round trips, the elevated install's checks), every script
+and the two PowerShell commands of `INSTALL.CMD` parse, the install's command line is about 15k characters, the
+release guest exe is about 1 MB. **Not run anywhere**: the elevated install copying the guest, `SetupComplete.cmd`'s
+`Register-ScheduledTask` as SYSTEM for a fresh account (whether the account exists by then), the task starting the
+program at the auto sign-in with no time limit, `INSTALL.CMD`'s self-elevation and the copy over a running
+program, `Set-VMDvdDrive` on a running VM, the eject after `hello`, a real `guestUpdate`, and `build.ps1` end to end.
+
+Daemon and guest tools S5/S6 (2026-12-18), verified here: unit tests with a fake helper and a fake guest (routing
+through `guest{body}`, the lease and `desktop.busy`, the emergency lock and the owner's control before anything is
+sent, `desktop_type` through the guest for Korean and its keyboard fallback only when nothing was typed, a call that
+may have typed not typed again, a missing guest program, a VM that is off started, an old helper, the nonce framing,
+the update trigger and its limits, the background `hello`, `desktop.guest_restarting`, `exec.killAll` on the lock,
+transfers both ways in chunks, resuming in the next call, a host file that changes, the size cap, no overwrite),
+the tools' closed schemas and checks (names in `vm-exchange`), and on this PC's NTFS the Internet zone mark (made
+new, refused on another file's ID, path rules). **Not run anywhere**: any of it against the real helper and a real
+guest (timing of 512 KiB chunks through the relay within the 8 s call, whether 4000 typed characters finish in
+time, the update through a real `guestUpdate`), the room-folder port with a live lane (`GroupVmExchange`), and how
+agents use the new tools.
+
+Saved site logins in the VM (2026-12-21), verified here: unit tests (the `cred.fill` request and answers, its
+limits, `Debug` without the value, `fill_origin` against the browser's origin rules; the guest's decision on every
+check; the guest's routing: never the plain typing, the secure desktop, control characters refused; the key events
+are Unicode keys only; the worker's caller deadline; the daemon with a fake helper, guest and backend: what the
+guest gets (the site's own entries only), what the agent and the audit get, the overlay, masking in later guest
+text, every refusal code, no keyboard fallback for an old program, an old helper or a VM that is off; the product
+backend's rights: the desktop right without the browser right, `mcp_desktop`, `browser_credentials`, the lock).
+**Not run anywhere**: the UI Automation checks against a real browser inside the VM (whether Edge/Chrome give the
+web page's `document` element its URL as value for every page and for frames, whether `GetFocusedElement` is the
+`<input>` and its top-level ancestor is the browser window, Google's two-step pages, a Korean IME in Hangul mode
+with Ctrl+A and Unicode keys), and the update of a guest program already installed in a VM to protocol 2.
 
 Open: the license of the owner's key is the owner's matter; RAM on a 16 GB PC (the screen warns); whether the VM may
 reach the internet by default (owner, isolation slice).

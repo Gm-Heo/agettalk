@@ -335,6 +335,7 @@ fn chain() -> &'static [Index] {
             cert_grace: Default::default(),
             last_seen: Default::default(),
             retention: Default::default(),
+            desktop_vm: Default::default(),
             key_change: Default::default(),
             ai: Default::default(),
             orch: Default::default(),

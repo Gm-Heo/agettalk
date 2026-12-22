@@ -288,6 +288,11 @@ Goal: the owner turns the browser on for an agent on the PC, saves a site login,
    verified). The MCP `initialize` `instructions` now also tell a lane that sees the browser tools to use the
    agettalk `browser_*` tools and, for a sign-in, `browser_list_sites` then `browser_fill_credential`; they are
    sent whenever the browser tools are visible, not only with `send_message`.
+6. **The desktop VM uses the same saved logins (owner, 2026-12-21).** `desktop_list_sites` and
+   `desktop_fill_credential` read the same sites under the same `browser_credentials` switch, lock and audit event
+   (`via=vm`), for profiles with `mcp.desktop` (not `mcp.browser`); the guest program inside the VM checks the
+   browser, the page's https origin (the site's own entries, not `alsoAllowOrigins`) and the field, then types.
+   No after-fill navigation lock exists there. Design `agent-desktop-vm.md` D4 and §7.
 
 **Left in place for compatibility (dead now):** the admin command `browserApprovalRevoke` and the `approvals` list
 of `browserSiteList` (always empty for new fills), the `allowedAgents` fields, `GrantablePermission::BrowserCredential`

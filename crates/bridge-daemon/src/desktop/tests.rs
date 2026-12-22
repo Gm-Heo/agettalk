@@ -30,7 +30,19 @@ struct Fake {
     uptime_s: AtomicU64,
     /// `stop` takes this long (ms).
     stop_ms: AtomicU64,
+    /// The guest program (`tests::guest`); unset: a helper older than protocol 3.
+    guest: Mutex<Option<GuestFn>>,
+    /// `status`: the helper's protocol and its copy of the guest program.
+    version: std::sync::atomic::AtomicU32,
+    guest_sha: Mutex<String>,
+    /// `guestUpdate` is refused `busy` (the guest's jobs still run).
+    update_busy: AtomicBool,
 }
+
+/// What the fake guest program answers (the VM is on).
+type GuestFn = Arc<
+    dyn Fn(&bridge_vm::guest_proto::GuestRequest) -> Result<Response, CallError> + Send + Sync,
+>;
 
 const JPEG: [u8; 8] = [0xff, 0xd8, 0xff, 0xe0, 0, 0, 0xff, 0xd9];
 
@@ -83,12 +95,33 @@ impl VmClient for Fake {
                     memory_mb: 4096,
                     vhd_bytes: 0,
                 }),
+                version: self.version.load(Ordering::SeqCst),
+                guest_sha256: self.guest_sha.lock().unwrap().clone(),
                 ..Status::default()
             })),
             Request::Stop {} => {
                 self.off.store(true, Ordering::SeqCst);
                 Response::Done
             }
+            Request::Guest { body } => {
+                let g = self.guest.lock().unwrap().clone();
+                match g {
+                    // A helper older than protocol 3 can't read it.
+                    None => Response::Refused {
+                        reason: Refusal::BadRequest,
+                    },
+                    Some(_) if off => Response::Refused {
+                        reason: Refusal::Guest(bridge_vm::proto::GuestFault::Unreachable),
+                    },
+                    Some(g) => return g(&serde_json::from_str(body).unwrap()),
+                }
+            }
+            Request::GuestUpdate {} if self.update_busy.load(Ordering::SeqCst) => {
+                Response::Refused {
+                    reason: Refusal::Busy,
+                }
+            }
+            Request::GuestUpdate {} => Response::Done,
             _ if off => Response::Refused {
                 reason: Refusal::VmOff,
             },
@@ -245,6 +278,8 @@ async fn one_agent_drives_at_a_time() {
     assert_eq!(code(&o), Some("desktop.busy"));
 }
 
+/// Without the guest program (here: a helper older than protocol 3), Korean is refused and
+/// never typed; ASCII goes to the VM keyboard.
 #[tokio::test]
 async fn korean_text_is_refused_never_typed() {
     let fake = Arc::new(Fake::default());
@@ -259,7 +294,8 @@ async fn korean_text_is_refused_never_typed() {
     )
     .await;
     assert_eq!(code(&o), Some("desktop.text_not_ascii"));
-    assert!(fake.seen.lock().unwrap().is_empty());
+    assert!(o.text.contains("newer VM helper"), "{o:?}");
+    assert!(fake.inputs().is_empty());
     let o = run(
         &m,
         &a,
@@ -887,3 +923,58 @@ async fn a_closed_vm_window_counts_until_it_was_last_seen() {
     m.idle_tick(later(117)).await;
     assert_eq!(looks.load(Ordering::SeqCst), seen);
 }
+
+/// The owner's idle time is read on every look: a shorter time takes effect without a restart
+/// but still counts from the last use, and a wait set under the old time is dropped.
+#[tokio::test]
+async fn the_owners_idle_time_counts_from_the_last_use() {
+    let (fake, m, _) = idle_setup();
+    let idle = Arc::new(IdleOff::new(Some(120)));
+    m.set_idle_off(idle.clone());
+    m.idle_tick(later(70)).await;
+    assert_eq!(count(&fake, is_status), 0);
+    // A use at minute 60, then the owner picks 15 minutes: not before minute 75.
+    m.lock().last_use = Some(later(60));
+    idle.set(Some(15));
+    m.idle_tick(later(70)).await;
+    assert_eq!(count(&fake, is_status), 0);
+    m.idle_tick(later(76)).await;
+    assert_eq!(count(&fake, is_stop), 1);
+    // Off: asked again after the time in effect, and at once after the owner changes it.
+    m.idle_tick(later(80)).await;
+    assert_eq!(count(&fake, is_status), 1);
+    // The wait set under 15 minutes ends at minute 91; under 30 it is asked at minute 90.
+    idle.set(Some(30));
+    m.idle_tick(later(90)).await;
+    assert_eq!(count(&fake, is_status), 2);
+    m.idle_tick(later(100)).await;
+    assert_eq!(count(&fake, is_status), 2);
+}
+
+/// "Never": nothing is asked or shut down, but the uses are still noted, so a time chosen later
+/// counts from the last use.
+#[tokio::test]
+async fn never_shuts_nothing_down_but_notes_the_uses() {
+    let (fake, m, _) = idle_setup();
+    let idle = Arc::new(IdleOff::new(None));
+    assert_eq!(idle.minutes(), None);
+    m.set_idle_off(idle.clone());
+    for min in [61, 200, 1000] {
+        m.idle_tick(later(min)).await;
+    }
+    assert_eq!(count(&fake, is_status), 0);
+    assert_eq!(count(&fake, is_stop), 0);
+    // An open phone view at minute 1000 is a use.
+    m.lock().streaming.insert("room-1".into());
+    m.idle_tick(later(1000)).await;
+    m.lock().streaming.clear();
+    idle.set(Some(30));
+    assert_eq!(idle.minutes(), Some(30));
+    m.idle_tick(later(1020)).await;
+    assert_eq!(count(&fake, is_status), 0);
+    m.idle_tick(later(1031)).await;
+    assert_eq!(count(&fake, is_stop), 1);
+}
+
+mod cred;
+mod guest;

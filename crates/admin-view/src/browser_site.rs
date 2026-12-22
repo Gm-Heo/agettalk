@@ -201,7 +201,7 @@ pub fn save_lines(draft: &SiteDraft, old: Option<&BrowserSiteView>) -> Vec<Strin
         out.extend(draft.also_allow.iter().map(|o| format!("  {}", o.as_str())));
     }
     out.push(
-        "브라우저 사용이 켜진 에이전트는 누구나 이 로그인을 쓸 수 있습니다(휴대폰 승인 없음)."
+        "브라우저나 데스크톱 VM 사용이 켜진 에이전트는 누구나 이 로그인을 쓸 수 있습니다(휴대폰 승인 없음)."
             .to_owned(),
     );
     if draft.headed {

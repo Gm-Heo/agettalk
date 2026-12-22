@@ -2,7 +2,13 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use super::*;
+use crate::guest_tools::fake::{Conn, FakeGuest};
 use crate::secret::Secret;
+use std::sync::Arc;
+
+/// The helper's copy of the guest program in these tests.
+const GUEST_EXE: &[u8] = b"MZ guest program v2";
+const VM_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 const GB: u64 = 1 << 30;
 
@@ -13,6 +19,10 @@ struct Fake {
     answers: Mutex<HashMap<&'static str, Vec<Result<Value, String>>>>,
     files: Mutex<HashMap<String, Vec<u8>>>,
     saved: Mutex<Vec<Stored>>,
+    /// The helper has no copy of the guest program.
+    no_guest_exe: bool,
+    /// The VM's guest program (none: unreachable).
+    guest: Mutex<Option<Arc<Mutex<FakeGuest>>>>,
 }
 
 impl Fake {
@@ -88,6 +98,24 @@ impl Env for &Fake {
     }
     fn time_zone(&self) -> Result<String, String> {
         Ok("Korea Standard Time".into())
+    }
+    fn guest_exe(&self) -> Result<Vec<u8>, String> {
+        if self.no_guest_exe {
+            return Err("NotFound".into());
+        }
+        Ok(GUEST_EXE.to_vec())
+    }
+    fn guest_sha256(&self) -> String {
+        crate::guest_tools::sha256_hex(GUEST_EXE)
+    }
+    fn guest(&self, vm_id: &str, body: &str) -> Response {
+        assert_eq!(vm_id, VM_ID);
+        let g = self.guest.lock().unwrap().clone().unwrap_or_else(|| {
+            let g = FakeGuest::with_exe(b"");
+            g.lock().unwrap().unreachable = true;
+            g
+        });
+        crate::guest_relay::relay(&Conn(g), vm_id, body)
     }
     fn owner_sid(&self) -> String {
         "S-1-5-21-1-2-3-1001".into()
@@ -252,6 +280,23 @@ fn whole_flow_from_iso_to_ready() {
     let text = String::from_utf8_lossy(&media);
     assert!(text.contains("W269N-WFGWX-YVC9B-4J6C9-T83GX"));
     assert!(!text.contains("correct horse"));
+    // ... and the helper's guest program, which SetupComplete.cmd installs for the account.
+    let files = crate::iso9660::tests::read_root(&media, 16);
+    let get = |n: &str| {
+        files
+            .iter()
+            .find(|f| f.0 == format!("{n};1").into_bytes())
+            .map(|f| f.1.clone())
+            .unwrap()
+    };
+    assert_eq!(get("AGTGUEST.EXE"), GUEST_EXE);
+    assert_eq!(
+        get("AGTSETUP.CMD"),
+        unattend::setup_complete("agent", "correct horse")
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    );
     assert_eq!(fake.input(&scripts::BOOT_KEYS)["seconds"], BOOT_KEY_SECONDS);
     // No script ever got the password.
     for (_, input) in fake.calls.lock().unwrap().iter() {
@@ -274,9 +319,15 @@ fn whole_flow_from_iso_to_ready() {
         &scripts::VM_STATE,
         Ok(json!({"exists": true, "state": "Running", "vhdBytes": 13 * GB, "setupDone": true})),
     );
+    // Setup said done, but nobody is signed in yet: not installed, no network.
+    h.tick();
+    assert_eq!(h.stored().stage, Stage::Installing);
+    assert!(!fake.names().contains(&scripts::CONNECT_NETWORK.name));
+    *fake.guest.lock().unwrap() = Some(FakeGuest::with_exe(GUEST_EXE));
     h.tick();
     let st = h.stored();
     assert_eq!(st.stage, Stage::Ready);
+    assert!(fake.names().contains(&scripts::CONNECT_NETWORK.name));
     assert!(fake.names().contains(&scripts::EJECT.name));
     assert!(
         fake.files.lock().unwrap().is_empty(),
@@ -594,6 +645,7 @@ fn too_long_is_shown_but_the_install_may_still_end() {
         &scripts::VM_STATE,
         Ok(json!({"exists": true, "state": "Running", "vhdBytes": GB, "setupDone": true})),
     );
+    *fake.guest.lock().unwrap() = Some(FakeGuest::with_exe(GUEST_EXE));
     h.tick();
     assert_eq!(h.stored().stage, Stage::Ready);
 }
@@ -615,6 +667,7 @@ fn a_failed_finish_in_the_tick_is_a_watched_problem() {
         Ok(json!({"exists": true, "state": "Running", "vhdBytes": GB, "setupDone": true})),
     );
     fake.answer(&scripts::EJECT, Err("eject failed".into()));
+    *fake.guest.lock().unwrap() = Some(FakeGuest::with_exe(GUEST_EXE));
     h.tick();
     let p = h.stored().problem.unwrap();
     assert_eq!((p.at, p.kind), (Stage::Installing, ProblemKind::Failed));
@@ -708,4 +761,189 @@ fn start_and_stop_hold_the_helper_busy_while_they_run() {
         h.accept(Request::Stop {}, &open_ok(true)).0,
         refused(Refusal::Busy)
     );
+}
+
+fn ready(fake: &Fake) -> Helper<&Fake> {
+    fake.answer(&scripts::PREPARE_ROOT, Ok(json!({"free": 100 * GB})));
+    Helper::load(
+        fake,
+        Some(Stored {
+            stage: Stage::Ready,
+            drive: Some('D'),
+            vm_id: Some(VM_ID.into()),
+            ..Stored::default()
+        }),
+    )
+}
+
+const TOOLS: &str = r"D:\AGETTALK-VM\tools.iso";
+
+#[test]
+fn the_tools_disc_goes_in_and_comes_out_once_the_guest_answers() {
+    let fake = Fake::default();
+    let h = ready(&fake);
+    assert_eq!(
+        h.status().guest_sha256,
+        crate::guest_tools::sha256_hex(GUEST_EXE)
+    );
+    assert_eq!(
+        h.accept(Request::AttachGuestTools {}, &open_ok(true)).0,
+        Response::Done
+    );
+    assert!(!h.status().busy);
+    assert!(h.status().tools_attached);
+    assert!(h.stored().tools_attached);
+    // An earlier disc is taken out first; the folder is checked before the write.
+    let names = fake.names();
+    let pos = |n: &str| names.iter().position(|x| *x == n).unwrap();
+    assert!(pos(scripts::EJECT_TOOLS.name) < pos(scripts::PREPARE_ROOT.name));
+    assert!(pos(scripts::PREPARE_ROOT.name) < pos(scripts::ATTACH_TOOLS.name));
+    let want = json!({"id": VM_ID, "iso": TOOLS});
+    assert_eq!(fake.input(&scripts::ATTACH_TOOLS), want);
+    assert_eq!(fake.input(&scripts::EJECT_TOOLS), want);
+    let disc = fake.files.lock().unwrap()[TOOLS].clone();
+    assert_eq!(disc, crate::guest_tools::tools_iso(GUEST_EXE).unwrap());
+
+    // No guest program yet: the disc stays.
+    fake.calls.lock().unwrap().clear();
+    h.tick();
+    assert!(h.stored().tools_attached);
+    assert!(!fake.names().contains(&scripts::EJECT_TOOLS.name));
+    // A guest that answers something else than a valid hello: still stays.
+    let guest = FakeGuest::with_exe(b"MZ old");
+    guest.lock().unwrap().hello_text = Some(r#"{"result":"done"}"#.into());
+    *fake.guest.lock().unwrap() = Some(guest.clone());
+    h.tick();
+    assert!(h.stored().tools_attached);
+    // It answers: the disc is taken out and deleted (even an older version: updates are
+    // GuestUpdate's).
+    guest.lock().unwrap().hello_text = None;
+    h.tick();
+    assert!(!h.stored().tools_attached);
+    assert_eq!(fake.input(&scripts::EJECT_TOOLS), want);
+    assert!(!fake.files.lock().unwrap().contains_key(TOOLS));
+    assert!(!h.status().busy);
+    // Nothing more to do at the next tick.
+    fake.calls.lock().unwrap().clear();
+    guest.lock().unwrap().ops.clear();
+    h.tick();
+    assert!(guest.lock().unwrap().ops.is_empty());
+}
+
+#[test]
+fn the_tools_disc_needs_an_installed_vm_and_the_program() {
+    // Not installed yet.
+    let fake = Fake::default();
+    let h = Helper::load(&fake, None);
+    assert_eq!(
+        h.accept(Request::AttachGuestTools {}, &open_ok(true)).0,
+        refused(Refusal::WrongStage)
+    );
+    // Busy.
+    let fake = Fake::default();
+    let h = ready(&fake);
+    h.lock().busy = true;
+    assert_eq!(
+        h.accept(Request::AttachGuestTools {}, &open_ok(true)).0,
+        refused(Refusal::Busy)
+    );
+    // The attach fails: the file is deleted and nothing is marked.
+    let fake = Fake::default();
+    fake.answer(&scripts::ATTACH_TOOLS, Err("no drive".into()));
+    let h = ready(&fake);
+    assert!(matches!(
+        h.accept(Request::AttachGuestTools {}, &open_ok(true)).0,
+        Response::Refused {
+            reason: Refusal::Failed(_)
+        }
+    ));
+    assert!(!h.stored().tools_attached);
+    assert!(!fake.files.lock().unwrap().contains_key(TOOLS));
+    assert!(!h.status().busy);
+    // No guest program next to the helper.
+    let fake = Fake {
+        no_guest_exe: true,
+        ..Fake::default()
+    };
+    let h = ready(&fake);
+    assert!(matches!(
+        h.accept(Request::AttachGuestTools {}, &open_ok(true)).0,
+        Response::Refused {
+            reason: Refusal::Failed(_)
+        }
+    ));
+    assert!(fake.files.lock().unwrap().is_empty());
+}
+
+#[test]
+fn guest_update_pushes_the_helpers_copy() {
+    let fake = Fake::default();
+    let h = ready(&fake);
+    // No guest program reachable.
+    assert_eq!(
+        h.accept(Request::GuestUpdate {}, &open_ok(true)).0,
+        refused(Refusal::Guest(crate::proto::GuestFault::Unreachable))
+    );
+    let guest = FakeGuest::with_exe(b"MZ old");
+    *fake.guest.lock().unwrap() = Some(guest.clone());
+    assert_eq!(
+        h.accept(Request::GuestUpdate {}, &open_ok(true)).0,
+        Response::Done
+    );
+    assert_eq!(guest.lock().unwrap().exe, GUEST_EXE);
+    assert_eq!(
+        guest.lock().unwrap().ops,
+        ["hello", "stage.write", "stage.apply"]
+    );
+    // Current already: nothing is sent but the hello.
+    guest.lock().unwrap().ops.clear();
+    assert_eq!(
+        h.accept(Request::GuestUpdate {}, &open_ok(true)).0,
+        Response::Done
+    );
+    assert_eq!(guest.lock().unwrap().ops, ["hello"]);
+    // One at a time; never a busy helper.
+    assert!(!h.status().busy);
+    h.lock().updating = true;
+    assert_eq!(
+        h.accept(Request::GuestUpdate {}, &open_ok(true)).0,
+        refused(Refusal::Busy)
+    );
+    h.lock().updating = false;
+    // Only for the installed VM.
+    let fake = Fake::default();
+    let h = Helper::load(&fake, None);
+    assert_eq!(
+        h.accept(Request::GuestUpdate {}, &open_ok(true)).0,
+        refused(Refusal::WrongStage)
+    );
+}
+
+#[test]
+fn an_install_without_the_guest_program_stops_before_the_media() {
+    let fake = Fake {
+        no_guest_exe: true,
+        ..Fake::default()
+    };
+    let h = Helper::load(&fake, None);
+    import(&h, &fake);
+    let (resp, job) = h.accept(Request::Install(install_req()), &open_ok(true));
+    assert_eq!(resp, Response::Accepted);
+    h.run(job.unwrap());
+    let st = h.stored();
+    let p = st.problem.unwrap();
+    assert_eq!((p.at, p.kind), (Stage::Building, ProblemKind::Failed));
+    assert!(
+        p.detail.contains("install the helper again"),
+        "{}",
+        p.detail
+    );
+    assert!(
+        !fake
+            .files
+            .lock()
+            .unwrap()
+            .contains_key(r"D:\AGETTALK-VM\answer.iso")
+    );
+    assert!(!fake.names().contains(&scripts::CREATE_VM.name));
 }

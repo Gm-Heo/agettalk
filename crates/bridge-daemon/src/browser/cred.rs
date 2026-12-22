@@ -134,6 +134,24 @@ pub trait CredBackend: Send + Sync {
     /// The audit entry of a fill that got past [`Self::prepare`] (and of one refused there,
     /// but for an unknown site).
     fn finished(&self, caller: &Binding, result: FillResult<'_>);
+    /// The desktop VM's [`Self::list`] (design `agent-desktop-vm.md` D4): the same sites, for an
+    /// agent whose profile has the desktop (`mcp.desktop`) while `mcp_desktop` and
+    /// `browser_credentials` are in effect. None by default.
+    fn list_vm(&self, _caller: Arc<Binding>) -> BoxFut<'_, Result<Vec<SiteSummary>, CredRefusal>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+    /// The desktop VM's [`Self::prepare`] (the same checks, the desktop's rights). Refused by
+    /// default.
+    fn prepare_vm(
+        &self,
+        _caller: Arc<Binding>,
+        _site: String,
+        _field: CredField,
+    ) -> BoxFut<'_, Result<FillPlan, CredRefusal>> {
+        Box::pin(std::future::ready(Err(CredRefusal::Off)))
+    }
+    /// The audit entry of a desktop VM fill (the same event, marked `via=vm`). None by default.
+    fn finished_vm(&self, _caller: &Binding, _result: FillResult<'_>) {}
     /// The origin entries of every saved site the owner marked "창을 띄워 열기" (`headed`): a
     /// room's browser that goes to one of them, or fills one's login, moves to a visible window
     /// on the PC. No caller check (it only picks the window mode); empty when the store can not

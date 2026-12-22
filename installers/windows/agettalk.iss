@@ -7,6 +7,8 @@
 ;   AppVersion   the Cargo workspace version, e.g. 0.1.0 or 0.1.0-pre.1
 ;   AppVersionN  its numeric x.y.z.w form for the version resource
 ;   BinDir       folder with the release exes (cargo's target\release)
+;   GuestDir     folder with the statically linked agettalk-vm-guest.exe
+;                (target\guest-static\release)
 #ifndef AppVersion
   #define AppVersion "0.1.0"
 #endif
@@ -15,6 +17,9 @@
 #endif
 #ifndef BinDir
   #define BinDir "..\..\target\release"
+#endif
+#ifndef GuestDir
+  #define GuestDir "..\..\target\guest-static\release"
 #endif
 #define Root "..\.."
 
@@ -80,6 +85,9 @@ Source: "{#BinDir}\agettalk-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; "도우미 설치" copies it, with one administrator prompt, into the admin-only
 ; %ProgramFiles%\agettalk-vm-helper and registers the service there. Nothing is done at install.
 Source: "{#BinDir}\agettalk-vm-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
+; The program inside the desktop VM. Never run on this PC: "도우미 설치" copies it (hash checked)
+; next to the helper, which hands it to the VM (answer media, tools disc, updates).
+Source: "{#GuestDir}\agettalk-vm-guest.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "AFTER-INSTALL-ko.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion

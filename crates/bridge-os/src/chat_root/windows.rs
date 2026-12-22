@@ -462,6 +462,45 @@ pub(super) fn create_new_file(
         })
 }
 
+/// The `Zone.Identifier` text of a file from the Internet zone.
+const INTERNET_ZONE: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+
+/// [`super::mark_room_file_from_internet`]: `file:Zone.Identifier` made with `CREATE_NEW` and
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, no sharing; its handle's file ID must be `expected` before
+/// anything is written, else the new stream is removed again (delete disposition on its own
+/// handle: only that stream goes).
+pub(super) fn mark_internet_zone(file: &Path, expected: FileId) -> bool {
+    use std::io::Write as _;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    let mut s = file.as_os_str().to_owned();
+    s.push(":Zone.Identifier");
+    let stream = PathBuf::from(s);
+    let Ok(f) = OpenOptions::new()
+        .write(true)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&stream)
+    else {
+        return false;
+    };
+    let mut new = NewFile { file: f, path: stream };
+    let own = handle_id(&new.file).is_ok_and(|id| id == expected);
+    if !own
+        || new
+            .file
+            .write_all(INTERNET_ZONE)
+            .and_then(|()| new.file.sync_all())
+            .is_err()
+    {
+        new.discard();
+        return false;
+    }
+    true
+}
+
 /// Remove the file at `p` when it is a regular file (not a link or reparse point) and, when
 /// given, has the file ID `expected`. `Ok(false)`: nothing removed.
 pub(super) fn remove_file_if(p: &Path, expected: Option<FileId>) -> io::Result<bool> {

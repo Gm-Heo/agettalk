@@ -49,6 +49,7 @@ pub mod ai_group;
 pub mod backup;
 pub mod browser;
 mod db;
+pub mod desktop_vm;
 pub mod exec_profiles;
 mod fsutil;
 mod handle;

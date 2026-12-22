@@ -22,11 +22,14 @@ pub fn call_wait(req: &Request) -> std::time::Duration {
         | Request::Start {}
         | Request::Stop {}
         | Request::Retry {}
-        | Request::ConfirmInstalled {} => SCRIPT_CALL_WAIT,
+        | Request::ConfirmInstalled {}
+        | Request::AttachGuestTools {}
+        | Request::GuestUpdate {} => SCRIPT_CALL_WAIT,
         Request::ImportIso { .. }
         | Request::Install(_)
         | Request::Screen { .. }
-        | Request::Input(_) => CALL_WAIT,
+        | Request::Input(_)
+        | Request::Guest { .. } => CALL_WAIT,
     }
 }
 
@@ -155,9 +158,22 @@ pub fn script_outcome(code: i64) -> ElevatedOutcome {
 pub const ENABLE_HYPERV_ARGS: &str =
     "/Online /Enable-Feature /FeatureName:Microsoft-Hyper-V-All /All /NoRestart /Quiet";
 
-/// The data for [`scripts::INSTALL_HELPER`].
-pub fn install_data(source: &str, sha256: &str, sid: &str) -> serde_json::Value {
-    json!({ "source": source, "sha256": sha256, "sid": sid })
+/// One program for [`scripts::INSTALL_HELPER`]: the file next to the GUI and the SHA-256
+/// **built into the GUI** that its admin-only copy must have.
+pub struct Shipped<'a> {
+    pub source: &'a str,
+    pub sha256: &'a str,
+}
+
+/// The data for [`scripts::INSTALL_HELPER`]: the helper and the guest program.
+pub fn install_data(helper: &Shipped<'_>, guest: &Shipped<'_>, sid: &str) -> serde_json::Value {
+    json!({
+        "source": helper.source,
+        "sha256": helper.sha256,
+        "guestSource": guest.source,
+        "guestSha256": guest.sha256,
+        "sid": sid,
+    })
 }
 
 /// The helper hash built into the GUI: 64 hex digits, lowercased.
@@ -221,40 +237,52 @@ mod windows {
         }
     }
 
-    /// The helper program next to this GUI, and its SHA-256 (hex).
-    pub fn helper_source() -> Result<(std::path::PathBuf, String), String> {
+    /// The program `name` next to this GUI, and its SHA-256 (hex).
+    pub fn shipped_source(name: &str) -> Result<(std::path::PathBuf, String), String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let src = exe
             .parent()
-            .map(|d| d.join(HELPER_EXE))
+            .map(|d| d.join(name))
             .ok_or("program folder unknown")?;
-        let bytes = std::fs::read(&src).map_err(|_| format!("{HELPER_EXE}를 찾을 수 없습니다"))?;
+        let bytes = std::fs::read(&src).map_err(|_| format!("{name}를 찾을 수 없습니다"))?;
         Ok((src, hex::encode(sha2::Sha256::digest(&bytes))))
     }
 
-    /// Installs or updates the helper: one administrator prompt for the system's PowerShell with
-    /// [`scripts::INSTALL_HELPER`]. `expected`: the helper's SHA-256 **built into the GUI**. The
-    /// file next to the GUI is in the per-user install folder, so the user's programs may replace
-    /// it: it is checked against `expected` here, and the elevated script checks its admin-only
-    /// copy against `expected` again (not against a hash of the file read here).
-    pub fn install_helper(expected: Option<&str>) -> ElevatedOutcome {
-        let Some(expected) = expected.and_then(|h| expected_hash(h).ok()) else {
+    /// The file `name` next to the GUI, if it has the built-in hash `expected`.
+    fn checked_source(name: &str, expected: &str) -> Result<std::path::PathBuf, ElevatedOutcome> {
+        let (src, hash) = shipped_source(name).map_err(ElevatedOutcome::Failed)?;
+        if hash != expected {
+            return Err(ElevatedOutcome::Failed(format!(
+                "{name} 파일이 이 프로그램과 함께 만들어진 파일이 아닙니다. 설치하지 않았습니다"
+            )));
+        }
+        Ok(src)
+    }
+
+    /// Installs or updates the helper and its copy of the guest program: one administrator
+    /// prompt for the system's PowerShell with [`scripts::INSTALL_HELPER`]. `helper`, `guest`:
+    /// the SHA-256 of each **built into the GUI**. The files next to the GUI are in the per-user
+    /// install folder, so the user's programs may replace them: each is checked against its
+    /// built-in hash here, and the elevated script checks its admin-only copies against those
+    /// hashes again (not against a hash of the files read here).
+    pub fn install_helper(helper: Option<&str>, guest: Option<&str>) -> ElevatedOutcome {
+        let (Some(helper), Some(guest)) = (
+            helper.and_then(|h| expected_hash(h).ok()),
+            guest.and_then(|h| expected_hash(h).ok()),
+        ) else {
             return ElevatedOutcome::Failed(
                 "이 빌드에는 도우미 확인값이 없어 설치할 수 없습니다 (installers/windows/build.ps1로 빌드하세요)"
                     .into(),
             );
         };
-        let (src, hash) = match helper_source() {
-            Ok(v) => v,
-            Err(e) => return ElevatedOutcome::Failed(e),
+        let helper_src = match checked_source(HELPER_EXE, &helper) {
+            Ok(p) => p,
+            Err(o) => return o,
         };
-        if hash != expected {
-            return ElevatedOutcome::Failed(
-                "도우미 파일이 이 프로그램과 함께 만들어진 파일이 아닙니다. 설치하지 않았습니다"
-                    .into(),
-            );
-        }
-        let hash = expected;
+        let guest_src = match checked_source(proto::GUEST_EXE, &guest) {
+            Ok(p) => p,
+            Err(o) => return o,
+        };
         let sid = match win::current_user_sid() {
             Ok(s) => s,
             Err(e) => return ElevatedOutcome::Failed(e),
@@ -262,7 +290,17 @@ mod windows {
         if crate::check::user_sid(&sid).is_err() {
             return ElevatedOutcome::Failed("이 계정의 SID 형식을 쓸 수 없습니다".into());
         }
-        let data = install_data(&src.to_string_lossy(), &hash, &sid);
+        let data = install_data(
+            &Shipped {
+                source: &helper_src.to_string_lossy(),
+                sha256: &helper,
+            },
+            &Shipped {
+                source: &guest_src.to_string_lossy(),
+                sha256: &guest,
+            },
+            &sid,
+        );
         run_script(&scripts::INSTALL_HELPER, &data)
     }
 
@@ -370,8 +408,20 @@ mod windows {
         // A helper that never answers (or never reads) does not keep this thread: the request
         // and its answer get [`call_wait`] together.
         win::io_deadline(call_wait(req), || {
-            proto::write_frame(&mut pipe, req).map_err(|e| ClientError::Io(e.to_string()))?;
-            proto::read_response(&mut pipe).map_err(|e| ClientError::Io(e.to_string()))
+            // Too large or not serialisable: refused before anything is written.
+            let sent = match proto::write_request(&mut pipe, req) {
+                Err(e @ (proto::FrameError::TooLarge | proto::FrameError::Json)) => {
+                    return Err(ClientError::Io(e.to_string()));
+                }
+                other => other,
+            };
+            // A helper that refuses a request it can't take (a guest request to a helper older
+            // than protocol 3) answers and closes before reading all of it: its answer is still
+            // read, so the caller learns why.
+            match (proto::read_response(&mut pipe), sent) {
+                (Ok(resp), _) => Ok(resp),
+                (Err(_), Err(e)) | (Err(e), Ok(())) => Err(ClientError::Io(e.to_string())),
+            }
         })
     }
 }
@@ -443,6 +493,13 @@ mod tests {
             max_bytes: 1,
         };
         assert_eq!(call_wait(&screen), CALL_WAIT);
+        // A guest request takes the relay's connect, write and read limits within the call's.
+        let guest = Request::Guest { body: "{}".into() };
+        assert_eq!(call_wait(&guest), CALL_WAIT);
+        assert!(
+            crate::guest_relay::CONNECT_WAIT + 2 * crate::guest_relay::IO_WAIT
+                < CALL_WAIT - std::time::Duration::from_secs(5)
+        );
     }
 
     #[test]

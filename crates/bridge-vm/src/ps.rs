@@ -34,10 +34,11 @@ pub trait Runner {
 /// The whole text of a helper script: [`scripts::MODULE_PATH`] first.
 pub fn helper_text(script: &Script) -> String {
     format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         scripts::MODULE_PATH,
         scripts::PRELUDE,
         scripts::FOLDER_FUNCTIONS,
+        scripts::FOLDER_DELETE_FUNCTIONS,
         script.body
     )
 }
@@ -82,7 +83,8 @@ pub fn elevated_parameters(script: &Script, data: &Value) -> String {
 }
 
 /// The whole text of an elevated script: [`scripts::MODULE_PATH`] first, then the data literal,
-/// the prelude, the folder functions, the body and the exit.
+/// the prelude, the folder functions, the body and the exit. The delete functions
+/// ([`scripts::FOLDER_DELETE_FUNCTIONS`]) only for a body that calls `Remove-VmFolder`.
 pub fn elevated_text(script: &Script, data: &Value) -> String {
     let json = data.to_string();
     let literal = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
@@ -92,10 +94,15 @@ pub fn elevated_text(script: &Script, data: &Value) -> String {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
     );
     format!(
-        "{}$d='{literal}';\n{}{}{}{}",
+        "{}$d='{literal}';\n{}{}{}{}{}",
         scripts::MODULE_PATH,
         scripts::ELEVATED_PRELUDE,
         scripts::FOLDER_FUNCTIONS,
+        if script.body.contains("Remove-VmFolder") {
+            scripts::FOLDER_DELETE_FUNCTIONS
+        } else {
+            ""
+        },
         script.body,
         scripts::ELEVATED_END
     )
@@ -358,6 +365,9 @@ Out-Json @{drives=$n}
             scripts::BOOT_KEYS,
             scripts::VM_STATE,
             scripts::EJECT,
+            scripts::CONNECT_NETWORK,
+            scripts::ATTACH_TOOLS,
+            scripts::EJECT_TOOLS,
             scripts::START,
             scripts::STOP,
         ];
@@ -366,6 +376,18 @@ Out-Json @{drives=$n}
                 .run(&PARSE, &json!({ "text": helper_text(&s) }))
                 .unwrap();
             assert_eq!(v["errors"], json!([]), "{}", s.name);
+        }
+        // The PowerShell commands of the guest-side install (INSTALL.CMD, SetupComplete.cmd).
+        let cmd = crate::guest_tools::install_cmd();
+        let commands: Vec<&str> = cmd
+            .lines()
+            .filter_map(|l| l.split(" -Command \"").nth(1))
+            .map(|c| c.strip_suffix('"').unwrap())
+            .collect();
+        assert_eq!(commands.len(), 2);
+        for c in commands {
+            let v = runner.run(&PARSE, &json!({ "text": c })).unwrap();
+            assert_eq!(v["errors"], json!([]), "{c}");
         }
         let worker = worker_text(&scripts::DESKTOP_WORKER);
         let v = runner.run(&PARSE, &json!({ "text": worker })).unwrap();

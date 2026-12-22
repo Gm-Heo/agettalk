@@ -5,6 +5,9 @@
 //! Starting the VM is possible only while Hyper-V is on (checked when the screen reads the PC's
 //! state). Deleting the VM or removing the helper needs a confirmation here and then the
 //! administrator prompt, so that no other program of this user can do it through the helper.
+//!
+//! The idle time after which the Bridge shuts the VM down is a Bridge setting (`desktopVmGet`,
+//! `desktopVmSet`): read and saved through the admin channel like the other settings.
 
 use std::time::Instant;
 
@@ -13,9 +16,15 @@ use bridge_vm::host::HyperV;
 use bridge_vm::proto::{Problem, ProblemKind, Stage, Status};
 use eframe::egui::{self, ComboBox, DragValue, ProgressBar, RichText, TextEdit, Ui};
 
+use admin_view::config::{ConfigScreen, ConfigTarget};
+use admin_view::text;
+use bridge_admin::proto::DESKTOP_IDLE_OFF_CHOICES;
+
+use super::config::{can_change, not_read, open, results, same_run};
 use super::pick::{Pick, browse};
-use super::theme;
-use crate::desktop_vm::VmPanel;
+use super::{Frame, Probe, theme};
+use crate::desktop_vm::{Form, GuestLink, VmPanel};
+use crate::model::Model;
 
 pub const LAN_WARNING: &str = "▲ 격리 단계 전까지 이 VM은 PC와 같은 공유기 네트워크(공유기 설정 화면, NAS, 다른 PC)에 \
      접속할 수 있습니다. 중요한 기기가 있는 네트워크라면 VM을 켜 두지 마세요.";
@@ -80,8 +89,7 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / f64::from(1u32 << 30))
 }
 
-pub fn draw(ui: &mut Ui, panel: &mut VmPanel, now: Instant) {
-    let ctx = ui.ctx().clone();
+pub fn draw(ui: &mut Ui, panel: &mut VmPanel, model: &Model, now: Instant, frame: &mut Frame) {
     theme::caption(
         ui,
         "AI 에이전트가 쓸 Windows 11 VM(Hyper-V)을 만들고, 켜고, 끕니다. 이 단계에는 에이전트 도구와 \
@@ -93,15 +101,87 @@ pub fn draw(ui: &mut Ui, panel: &mut VmPanel, now: Instant) {
         ui.weak("이 기능은 Windows에서만 쓸 수 있습니다.");
         return;
     }
+    vm_sections(ui, panel, now);
+    idle_off_section(ui, &mut panel.form, model, now, frame);
+}
+
+/// The idle times offered, in order; `None`: never.
+const IDLE_CHOICES: [Option<u32>; 5] = [
+    Some(DESKTOP_IDLE_OFF_CHOICES[0]),
+    Some(DESKTOP_IDLE_OFF_CHOICES[1]),
+    Some(DESKTOP_IDLE_OFF_CHOICES[2]),
+    Some(DESKTOP_IDLE_OFF_CHOICES[3]),
+    None,
+];
+
+/// The Bridge's idle time for the VM (`desktopVmGet`, `desktopVmSet`): a Bridge setting, so it
+/// is read and saved like the other ones, through the confirmation dialog. It needs the Bridge;
+/// the VM helper is not asked.
+pub(super) fn idle_off_section(
+    ui: &mut Ui,
+    form: &mut Form,
+    model: &Model,
+    now: Instant,
+    frame: &mut Frame,
+) {
+    let screen = ConfigScreen::DesktopVm;
+    results(ui, model, screen, frame);
+    let change = can_change(model, now, screen);
+    let list = &model.config.desktop_vm;
+    if let Some(saved) = &list.page
+        && form.idle_seen.as_ref() != Some(saved)
+    {
+        form.idle_seen = Some(*saved);
+        form.idle_choice = Some(saved.idle_off_minutes);
+    }
+    theme::section(ui, "자동 끄기", |ui| {
+        if let Some(problem) = &list.problem {
+            ui.label(theme::attention(ui, problem));
+        }
+        let Some(saved) = list.page else {
+            not_read(ui, model, list);
+            return;
+        };
+        theme::caption(ui, text::DESKTOP_IDLE_NOTE);
+        let mut choice = form.idle_choice.unwrap_or(saved.idle_off_minutes);
+        ui.horizontal(|ui| {
+            ui.label("쓰지 않으면 끄기");
+            ComboBox::from_id_salt("vm-idle-off")
+                .selected_text(text::desktop_idle_label(choice))
+                .show_ui(ui, |ui| {
+                    for m in IDLE_CHOICES {
+                        ui.selectable_value(&mut choice, m, text::desktop_idle_label(m));
+                    }
+                });
+        });
+        form.idle_choice = Some(choice);
+        let checked = ConfigTarget::desktop_vm_set(choice, Some(&saved), list.instance);
+        let fresh = same_run(model, list);
+        let r = ui.add_enabled(
+            change && fresh && choice != saved.idle_off_minutes && checked.is_ok(),
+            theme::primary(ui, "저장…"),
+        );
+        frame.probe(Probe::DesktopIdleSave, &r);
+        if r.clicked()
+            && let Ok(target) = checked
+        {
+            open(frame, target);
+        }
+    });
+}
+
+fn vm_sections(ui: &mut Ui, panel: &mut VmPanel, now: Instant) {
+    let ctx = ui.ctx().clone();
     panel.poll(&ctx, now);
 
-    let (check, status, running, message) = {
+    let (check, status, running, message, guest) = {
         let s = panel.lock();
         (
             s.check.clone(),
             s.status.clone(),
             s.running,
             s.message.clone(),
+            s.guest.clone(),
         )
     };
     if let Some(what) = running {
@@ -190,7 +270,7 @@ pub fn draw(ui: &mut Ui, panel: &mut VmPanel, now: Instant) {
              도우미는 Program Files에 복사되어 실행되고, 이 계정만 연결할 수 있습니다.",
         );
         theme::caption(ui, HELPER_TRUST_LINE);
-        let can_install = crate::desktop_vm::HELPER_SHA256.is_some();
+        let can_install = crate::desktop_vm::can_install_helper();
         if !can_install {
             ui.label(theme::attention(
                 ui,
@@ -322,6 +402,10 @@ pub fn draw(ui: &mut Ui, panel: &mut VmPanel, now: Instant) {
                 "VM 창이 권한 오류로 열리지 않으면 \"관리자 권한으로 창 열기\"를 쓰세요. \
                  VM 안에서 로그인한 계정과 저장한 내용은 나중에 에이전트도 쓸 수 있으니, 중요한 계정은 로그인하지 마세요.",
             );
+            if ready {
+                ui.add_space(4.0);
+                guest_rows(ui, panel, &ctx, &st, guest.as_ref(), idle);
+            }
         });
     }
     if st.vm.is_some() || st.stage != Stage::Empty {
@@ -329,6 +413,43 @@ pub fn draw(ui: &mut Ui, panel: &mut VmPanel, now: Instant) {
     }
     if st.busy || st.stage.working() {
         ctx.request_repaint_after(std::time::Duration::from_secs(2));
+    }
+}
+
+pub const GUEST_TOOLS_LINE: &str = "VM 안 프로그램(한글 입력, 프로그램 실행·파일 편집)용 게스트 도우미입니다. 새로 설치한 VM에는 \
+     자동으로 들어갑니다. 이전에 만든 VM이면 \"게스트 도우미 넣기\"를 누른 뒤, VM 창에서 DVD 드라이브(AGT_TOOLS)의 \
+     INSTALL.CMD를 한 번 실행하세요. 설치하면 VM 안의 관리자 확인(UAC) 창이 더는 뜨지 않습니다.";
+
+/// The guest program's status line and the tools disc button (an installed VM).
+fn guest_rows(
+    ui: &mut Ui,
+    panel: &mut VmPanel,
+    ctx: &egui::Context,
+    st: &Status,
+    guest: Option<&GuestLink>,
+    idle: bool,
+) {
+    let line = match guest {
+        Some(g) => g.text(),
+        None if st.version < 3 => "도우미가 이전 버전이라 확인할 수 없음".to_owned(),
+        None => "VM이 켜져 있을 때 확인합니다".to_owned(),
+    };
+    let line = if st.tools_attached {
+        format!("{line} · 설치 디스크 넣음")
+    } else {
+        line
+    };
+    theme::row(ui, "게스트 도우미", |ui| ui.label(line));
+    theme::caption(ui, GUEST_TOOLS_LINE);
+    let connected = matches!(guest, Some(GuestLink::Connected { .. }));
+    if ui
+        .add_enabled(
+            idle && !st.busy && !connected && st.version >= 4,
+            theme::button("게스트 도우미 넣기"),
+        )
+        .clicked()
+    {
+        panel.attach_guest_tools(ctx);
     }
 }
 
@@ -353,11 +474,17 @@ fn install_section(
     idle: bool,
 ) {
     let free_ok = idle && !st.busy;
-    // A helper of an older protocol can't give the agents the screen and input.
-    if st.version < bridge_vm::proto::PROTOCOL_VERSION {
+    // Protocol 1 has no screen or input for the agents; 2 has them but no relay to the in-VM
+    // program (Korean text, programs, files).
+    if st.version < 2 {
         ui.label(theme::attention(
             ui,
             "도우미가 이전 버전입니다. 에이전트가 VM을 조작하려면 ‘도우미 다시 설치(업데이트)…’를 누르세요.",
+        ));
+    } else if st.version < bridge_vm::proto::PROTOCOL_VERSION {
+        ui.label(theme::attention(
+            ui,
+            "도우미가 이전 버전입니다. 한글 입력 등 VM 안 프로그램 기능을 쓰려면 ‘도우미 다시 설치(업데이트)…’를 누르세요.",
         ));
     }
     // The stages, with the current one marked.
@@ -734,9 +861,12 @@ mod tests {
     fn screen_without_a_backend_draws_and_starts_nothing() {
         let ctx = theme::test_context();
         let mut panel = VmPanel::with_backend(None);
+        let model = Model::new(bridge_admin::proto::StateLog::new());
+        let mut frame = Frame::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            draw(ui, &mut panel, Instant::now())
+            draw(ui, &mut panel, &model, Instant::now(), &mut frame)
         });
+        assert!(frame.actions.is_empty());
         out.textures_delta.clear();
         assert!(panel.lock().check.is_none());
         assert!(panel.lock().running.is_none());

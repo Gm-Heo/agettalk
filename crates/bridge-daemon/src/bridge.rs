@@ -607,6 +607,8 @@ pub struct PreparedBridge {
     pending_server_key: Option<bridge_storage::PendingServerKey>,
     /// The retention periods (H4), as the store holds them.
     retention: bridge_storage::retention::Retention,
+    /// The desktop VM idle time, as the store holds it.
+    desktop_vm: bridge_storage::desktop_vm::DesktopVmSettings,
     state: Arc<BridgeState>,
     saves: Arc<Saves>,
     first_run: bool,
@@ -2774,6 +2776,51 @@ impl crate::rooms::talk::TalkStore for TalkBackend {
         )
     }
 
+    fn exchange_read(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+        folder: &bridge_storage::rooms::ChatFolderRecord,
+        name: &str,
+        offset: u64,
+        len: usize,
+        max_total: u64,
+    ) -> Result<
+        (Vec<u8>, u64, bridge_storage::exec_profiles::FileIdRecord),
+        crate::desktop::ExchangeFault,
+    > {
+        let ctx = self
+            .root_context()
+            .map_err(|_| crate::desktop::ExchangeFault::NoFolder)?;
+        crate::rooms::talk::chat_folder_exchange_read(
+            root, &ctx, folder, name, offset, len, max_total,
+        )
+    }
+
+    fn exchange_free(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+        folder: &bridge_storage::rooms::ChatFolderRecord,
+        name: &str,
+    ) -> Result<(), crate::desktop::ExchangeFault> {
+        let ctx = self
+            .root_context()
+            .map_err(|_| crate::desktop::ExchangeFault::NoFolder)?;
+        crate::rooms::talk::chat_folder_exchange_free(root, &ctx, folder, name)
+    }
+
+    fn exchange_place(
+        &self,
+        root: &bridge_storage::ai_group::AiSettings,
+        folder: &bridge_storage::rooms::ChatFolderRecord,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<u64, crate::desktop::ExchangeFault> {
+        let ctx = self
+            .root_context()
+            .map_err(|_| crate::desktop::ExchangeFault::NoFolder)?;
+        crate::rooms::talk::chat_folder_exchange_place(root, &ctx, folder, name, bytes)
+    }
+
     fn record_audit(
         &self,
         note: bridge_storage::AuditNote,
@@ -2959,6 +3006,7 @@ impl Bridge {
             history_checkpoint: loaded.history_checkpoint,
             last_seen: loaded.last_seen,
             retention: loaded.retention,
+            desktop_vm: loaded.desktop_vm,
             pending_server_key: loaded.pending_server_key,
             state,
             saves,
@@ -3006,6 +3054,7 @@ impl PreparedBridge {
             history_checkpoint,
             last_seen,
             retention,
+            desktop_vm,
             pending_server_key,
             mut state,
             saves,
@@ -3111,7 +3160,7 @@ impl PreparedBridge {
             network_info: Mutex::new(network_info),
             pairing_port: config.pairing_addr.port(),
             settings_writes: tokio::sync::Mutex::new(()),
-            pc: pc_admin::PcAdmin::new(last_seen, retention),
+            pc: pc_admin::PcAdmin::new(last_seen, retention).with_desktop_vm(desktop_vm),
             keys: key_ops::KeyBook::new(pending_server_key),
             ai: ai_admin::AiAdmin::new(),
             service_addr,
@@ -3181,6 +3230,8 @@ impl PreparedBridge {
             browser_dir: config.data_dir.as_ref().map(|d| d.join(bridge_storage::BROWSER_DIR)),
             // Its saved logins (read only by a fill or a list, step 5).
             browser_store: Some(Arc::new(handle.ops.store.clone())),
+            // The desktop VM's idle time: the setting changes it in place (`desktopVmSet`).
+            desktop_idle: Some(handle.ops.pc.desktop_idle()),
             ..Default::default()
         };
         // The orchestrator's tasks in `history.db` plus the store's standing approvals and
@@ -3392,6 +3443,19 @@ impl BridgeHandle {
         r: bridge_storage::retention::Retention,
     ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
         self.ops.retention_set(r)
+    }
+
+    /// The desktop VM setting in effect.
+    pub fn desktop_vm(&self) -> bridge_storage::desktop_vm::DesktopVmSettings {
+        self.ops.pc.desktop_vm()
+    }
+
+    /// Save the desktop VM setting: see `Ops::desktop_vm_set`.
+    pub fn desktop_vm_set(
+        &self,
+        s: bridge_storage::desktop_vm::DesktopVmSettings,
+    ) -> impl Future<Output = Result<bool, crate::rooms::ChangeError>> + Send + use<> {
+        self.ops.desktop_vm_set(s)
     }
 
     /// Delete one AI room's history on the PC (H4): see `Ops::pc_history_clear`.

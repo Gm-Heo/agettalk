@@ -345,7 +345,26 @@ impl RateClass {
             | Tool::DesktopType
             | Tool::DesktopPressKey
             | Tool::DesktopScroll
-            | Tool::DesktopWait => RateClass::Read,
+            | Tool::DesktopWait
+            | Tool::DesktopRun
+            | Tool::DesktopJobOutput
+            | Tool::DesktopJobKill
+            | Tool::DesktopOpen
+            | Tool::DesktopProcesses
+            | Tool::DesktopProcessKill
+            | Tool::DesktopFileRead
+            | Tool::DesktopFileWrite
+            | Tool::DesktopFileEdit
+            | Tool::DesktopFileList
+            | Tool::DesktopFileOp
+            | Tool::DesktopWindows
+            | Tool::DesktopWindow
+            | Tool::DesktopUiTree
+            | Tool::DesktopUiAct
+            | Tool::DesktopPageRead
+            | Tool::DesktopFileTransfer
+            | Tool::DesktopListSites
+            | Tool::DesktopFillCredential => RateClass::Read,
         }
     }
 }

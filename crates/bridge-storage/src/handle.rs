@@ -636,6 +636,15 @@ impl StoreHandle {
         self.run(move |s| s.save_retention(retention, note)).await
     }
 
+    /// The owner's desktop VM setting with one audit entry, in one commit.
+    pub async fn save_desktop_vm(
+        &self,
+        settings: crate::desktop_vm::DesktopVmSettings,
+        note: crate::db::AuditNote,
+    ) -> Result<(), StoreError> {
+        self.run(move |s| s.save_desktop_vm(settings, note)).await
+    }
+
     /// Prune audit entries older than `cutoff`, at most `max` of the oldest (H4). How many went.
     pub async fn prune_audit_before(
         &self,
