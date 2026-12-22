@@ -1019,23 +1019,30 @@ fn claude_shows_errors_command_output_and_notices() {
     // Notices.
     let notice = |subtype: &str, level: &str| {
         p(
-            json!({"type": "system", "subtype": subtype, "content": "Compacted while idle",
+            json!({"type": "system", "subtype": subtype, "content": "Notice text",
                  "level": level, "isSidechain": false, "cwd": CWD}),
         )
         .shown
     };
     assert_eq!(
         notice("informational", "notice").as_deref(),
-        Some("Compacted while idle")
+        Some("Notice text")
     );
     assert_eq!(
         notice("api_error", "error").as_deref(),
-        Some("Compacted while idle")
+        Some("Notice text")
     );
     assert_eq!(
         notice("something_new", "warning").as_deref(),
-        Some("Compacted while idle")
+        Some("Notice text")
     );
+    // Claude Code's idle compaction notice is housekeeping: not posted.
+    let idle = p(
+        json!({"type": "system", "subtype": "informational",
+             "content": "Compacted while idle, before the prompt cache expired · turn off with \"idleCompaction\": false in settings.json",
+             "level": "info", "isSidechain": false, "cwd": CWD}),
+    );
+    assert_eq!(idle.shown, None);
     for quiet in ["turn_duration", "compact_boundary", "bridge_status"] {
         assert_eq!(notice(quiet, "info"), None, "{quiet}");
     }
