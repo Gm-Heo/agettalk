@@ -129,6 +129,15 @@ pub fn command_output(s: &str) -> Option<String> {
 /// `system` subtypes whose `content` the CLI shows as a notice.
 const NOTICES: [&str; 3] = ["informational", "api_error", "away_summary"];
 
+/// Claude Code's `Compacted while idle, before the prompt cache expired · turn off with
+/// "idleCompaction": false in settings.json`: housekeeping, not something to post (2026-12-22).
+fn idle_compaction_notice(content: &str) -> bool {
+    content
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+        .starts_with("compacted while idle")
+}
+
 /// `message.stop_reason` values of an assistant line that end the turn ([`Line::turn_end`]).
 /// `tool_use` does not: the CLI goes on with the tool's result.
 const TURN_ENDS: [&str; 4] = ["end_turn", "stop_sequence", "max_tokens", "refusal"];
@@ -195,6 +204,7 @@ impl LogFormat for Claude {
             if let Some(o) = command_output(content) {
                 out.shown = Some(o);
             } else if !content.contains("<command-name>")
+                && !idle_compaction_notice(content)
                 && (str_of("subtype").is_some_and(|s| NOTICES.contains(&s))
                     || matches!(str_of("level"), Some("warning" | "error")))
             {
