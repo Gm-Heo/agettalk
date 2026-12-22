@@ -42,6 +42,8 @@
 //!   prompt). In an agent CLI's room also, until the reply starts, a line that is a line of a
 //!   text sent or a wrapped piece of one, wherever it shows ([`Assembler::set_strip_typed`]).
 //! * Spinner frames and progress bars ([`is_noise`]).
+//! * In an agent CLI's room ([`Assembler::set_strip_typed`]), the CLI's own status lines and
+//!   the indented lines under them ([`StatusBlock`]), except its error lines.
 //! * Masked rows (see above).
 //!
 //! The rules are heuristics over a screen. A wrong guess costs a split, a merged or a missing
@@ -207,6 +209,8 @@ pub struct Assembler {
     typed: VecDeque<Vec<String>>,
     /// The echo phase of the last text sent ends at this (or at the first line of the reply).
     typed_until: Option<Instant>,
+    /// The CLI status block the taken lines are in, if any.
+    status: StatusBlock,
     #[cfg(test)]
     max_marks: usize,
 }
@@ -252,6 +256,7 @@ impl Assembler {
             strip_typed: false,
             typed: VecDeque::new(),
             typed_until: None,
+            status: StatusBlock::default(),
             #[cfg(test)]
             max_marks: MAX_MARKS,
         }
@@ -265,7 +270,9 @@ impl Assembler {
     /// or quote bar before it skipped and spaces folded. A CLI shows a long input its own way (a
     /// TUI wraps it at its width, indents it, keeps the frame's blank lines): the echo rule
     /// alone left most of a relay frame in the reply (the owner's PC, 2026-12-11). After the
-    /// echo phase a reply that repeats a typed line (a pasted code line) keeps it.
+    /// echo phase a reply that repeats a typed line (a pasted code line) keeps it. The same
+    /// switch leaves out the CLI's status lines and blocks ([`StatusBlock`]; 2026-12-21), which
+    /// a shell or SSH room keeps.
     pub fn set_strip_typed(&mut self, on: bool) {
         self.strip_typed = on;
         if !on {
@@ -643,6 +650,7 @@ impl Assembler {
             self.settle(now, true, &mut out);
             self.close(now, &mut out);
         }
+        self.status = StatusBlock::default();
         if let Some(text) = echo {
             // After what an earlier input still expects if nothing moved since (two messages sent
             // quickly); otherwise from the cursor's row on.
@@ -847,11 +855,13 @@ impl Assembler {
     /// The last full screen as one block, without the CLI's chrome ([`is_screen_chrome`]:
     /// spinner and status lines, rules, the empty input box, footers; 2026-12-14).
     fn screen_card(&mut self, now: Instant, out: &mut Vec<Piece>) {
+        let mut status = StatusBlock::default();
         let text = self
             .screen
             .iter()
             .map(|r| r.trim_end())
-            .filter(|r| !is_screen_chrome(r))
+            // Before the chrome filter: it has to see the status lines.
+            .filter(|r| !(self.strip_typed && status.drops(r)) && !is_screen_chrome(r))
             .filter(|r| !self.is_typed(r, now))
             .collect::<Vec<_>>()
             .join("\n");
@@ -978,6 +988,9 @@ impl Assembler {
         }
         let line = line.trim_end();
         if line.trim().is_empty() {
+            if self.strip_typed {
+                self.status.drops(line);
+            }
             self.add_line("", false, out);
             return;
         }
@@ -985,6 +998,7 @@ impl Assembler {
             || self.is_typed(line, now)
             || is_noise(line)
             || only_prompt(line)
+            || (self.strip_typed && self.status.drops(line))
         {
             return;
         }
@@ -1229,6 +1243,8 @@ pub fn is_noise(line: &str) -> bool {
 /// `✻ Worked for 45s · done`), a rule only (`────`, `╭───╮`), the empty input box (`❯`,
 /// `│ >   │`), and the footers of Claude Code and Codex (`⏵⏵ auto mode on (shift+tab to
 /// cycle)`, `? for shortcuts`, `esc to interrupt`). Blank lines are kept (they separate text).
+/// An agent CLI's status lines and blocks ([`StatusBlock`]) are left out separately, in an
+/// agent CLI's room only ([`Assembler::set_strip_typed`]), so a shell or SSH room keeps them.
 pub fn is_screen_chrome(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() {
@@ -1255,6 +1271,107 @@ pub fn is_screen_chrome(line: &str) -> bool {
         || lower.contains("shift+tab to cycle")
         || lower == "? for shortcuts"
         || lower.contains("esc to interrupt")
+}
+
+/// The kinds of status line an agent CLI prints between its replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// `Compacted while idle, before the prompt cache expired · …`, then the summary.
+    Compacted,
+    /// `Called agettalk 22 times · 7 failed (ctrl+o to expand)`.
+    Tools,
+    /// `← for agents · ? for shortcuts`, `⚠ 3 warnings · f2 to view`.
+    Footer,
+}
+
+/// `line` as a CLI's status line (2026-12-21: posted as agent messages after a restart, since
+/// they read as errors). Matched by the CLI's own wording and its place in the line, so prose
+/// that says `failed` or `warning` is not one.
+fn status_line(line: &str) -> Option<Status> {
+    let lower = line.trim().to_lowercase();
+    if lower
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .starts_with("compacted while idle, before")
+    {
+        return Some(Status::Compacted);
+    }
+    if lower.ends_with("(ctrl+o to expand)") {
+        return Some(Status::Tools);
+    }
+    // A footer's parts are set apart by `·` or a wide gap.
+    let parts = || {
+        lower
+            .split('·')
+            .flat_map(|p| p.split("  "))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    };
+    let shortcuts = parts().any(|p| p == "? for shortcuts" || p == "← for agents");
+    let warnings = parts().last().is_some_and(|p| p == "f2 to view")
+        && parts().any(|p| p.ends_with("warning") || p.ends_with("warnings"));
+    (shortcuts || warnings).then_some(Status::Footer)
+}
+
+/// Follows lines in screen order and says which belong to a status block: a status line and,
+/// for a compaction or tool summary, the lines indented deeper than it.
+#[derive(Debug, Default)]
+struct StatusBlock {
+    /// The open block's kind and its first line's indent.
+    open: Option<(Status, usize)>,
+}
+
+impl StatusBlock {
+    fn drops(&mut self, line: &str) -> bool {
+        let t = line.trim_start();
+        if t.is_empty() {
+            // A compaction summary has blank lines of its own.
+            if !matches!(self.open, Some((Status::Compacted, _))) {
+                self.open = None;
+            }
+            return false;
+        }
+        let indent = line.chars().count() - t.chars().count();
+        if let Some(kind) = status_line(t) {
+            // A footer has nothing under it; inside a block it does not end it.
+            if kind != Status::Footer {
+                self.open = Some((kind, indent));
+            }
+            return true;
+        }
+        let Some((_, head)) = self.open else {
+            return false;
+        };
+        if indent <= head {
+            self.open = None;
+            return false;
+        }
+        // A real error under a status header is shown (it stays in the block: the lines after
+        // it are still the block's).
+        !is_cli_error(t)
+    }
+}
+
+/// The agent CLIs' error lines that must reach the owner even when they show indented under a
+/// status line (`API Error: 529 …`, `Invalid API key · Please run /login`, `Claude usage limit
+/// reached`, a timeout). Lower-case words of the CLIs' messages, anywhere in the line.
+const CLI_ERRORS: &[&str] = &[
+    "api error",
+    "invalid api key",
+    "login required",
+    "please run /login",
+    "not logged in",
+    "usage limit",
+    "rate limit",
+    "timed out",
+    "timeout error",
+    "request timeout",
+    "api timeout",
+    "etimedout",
+];
+
+fn is_cli_error(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    CLI_ERRORS.iter().any(|e| lower.contains(e))
 }
 
 /// A line that is nothing but a prompt (`>`, `$`, `❯`): the prompt row of an empty input.

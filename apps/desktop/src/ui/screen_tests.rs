@@ -2980,3 +2980,97 @@ mod schedule_screen {
         );
     }
 }
+
+/// The desktop VM screen reads the Bridge's idle time when it opens (1 hour until set). "저장…"
+/// stays off for the saved time; for another time it opens the confirmation dialog only, and
+/// nothing is sent until that dialog is confirmed.
+#[test]
+fn the_vm_idle_time_is_read_and_only_opens_its_dialog() {
+    use admin_view::config::{ConfigList, ConfigScreen};
+    use bridge_admin::proto::{DesktopVmSpec, OkResult, ReadResult};
+
+    use super::desktop_vm::idle_off_section;
+    use crate::desktop_vm::Form;
+    use crate::worker::Event as WorkerEvent;
+    use crate::worker::control::ControlEvent;
+    use crate::worker::port::ReadReply;
+
+    assert_eq!(
+        Screen::DesktopVm.config_screen(),
+        Some(ConfigScreen::DesktopVm)
+    );
+    let t0 = Instant::now();
+    let sent = Sent::default();
+    let mut model = model_with(&Spec::default(), t0);
+    model.config_reads(Some(ConfigScreen::DesktopVm), &sent);
+    assert!(matches!(
+        sent.cmds.borrow().as_slice(),
+        [ControlCmd::ConfigList(ConfigList::DesktopVm)]
+    ));
+    model.apply(
+        WorkerEvent::Control(ControlEvent::Config {
+            list: ConfigList::DesktopVm,
+            result: Ok(ReadReply {
+                instance_id: inst(1),
+                seq: 2,
+                read_at: t0,
+                result: ReadResult::Answered(OkResult::DesktopVm(DesktopVmSpec {
+                    idle_off_minutes: Some(60),
+                })),
+                force_warning: None,
+                abandon_warning: None,
+            }),
+        }),
+        t0,
+    );
+    let ctx = super::theme::test_context();
+    let mut form = Form::default();
+    let mut time = 0.0;
+    let mut frame_with = |form: &mut Form, model: &Model, events: Vec<Event>| {
+        time += 1.0 / 60.0;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 900.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut frame = Frame::default();
+        let mut out = ctx.run_ui(input, |ui| {
+            idle_off_section(ui, form, model, t0, &mut frame);
+        });
+        out.textures_delta.clear();
+        frame
+    };
+    let frame = frame_with(&mut form, &model, Vec::new());
+    assert_eq!(form.idle_choice, Some(Some(60)));
+    assert!(
+        !frame.probes[&Probe::DesktopIdleSave].enabled,
+        "the saved time"
+    );
+    form.idle_choice = Some(Some(15));
+    let frame = frame_with(&mut form, &model, Vec::new());
+    let save = frame.probes[&Probe::DesktopIdleSave];
+    assert!(save.enabled);
+    assert!(frame.actions.is_empty(), "drawing sends nothing");
+    let at = save.rect.center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let mut actions = frame_with(
+        &mut form,
+        &model,
+        vec![Event::PointerMoved(at), button(true)],
+    )
+    .actions;
+    actions.extend(frame_with(&mut form, &model, vec![button(false)]).actions);
+    assert!(
+        actions.iter().any(|a| matches!(a, UiAction::OpenConfig(_))),
+        "{actions:?}"
+    );
+    act_all(&mut model, actions, t0, &sent);
+    assert!(model.vm.dialog().is_some());
+    assert_eq!(sent.changes(), 0, "only the dialog");
+}

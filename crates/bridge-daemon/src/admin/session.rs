@@ -221,7 +221,10 @@ fn rate_limited(cmd: &Command) -> bool {
         | Command::BrowserSiteAdd(_)
         | Command::BrowserSiteEdit(_)
         | Command::BrowserSiteRemove(_)
-        | Command::BrowserApprovalRevoke(_) => true,
+        | Command::BrowserApprovalRevoke(_)
+        // The desktop VM idle time (PC only).
+        | Command::DesktopVmGet(_)
+        | Command::DesktopVmSet(_) => true,
         Command::DeviceRevoke(_)
         | Command::EmergencyLock(_)
         | Command::Shutdown(_)
@@ -392,6 +395,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Request, now: Instant) -> Step {
         Command::ExecProfilesList(list) => config_read(shared, |b| config::exec_profiles(b, list)),
         Command::PcActivity(_) => config_read(shared, config::pc_activity),
         Command::RetentionGet(_) => config_read(shared, config::retention),
+        Command::DesktopVmGet(_) => config_read(shared, config::desktop_vm),
         Command::ServerKeysGet(_) => config_read(shared, config::server_keys),
         // AI talk group (G5): the built-in model table.
         Command::AiModelCatalogGet(c) => config_read(shared, |_| super::ai::model_catalog(c)),
@@ -459,7 +463,9 @@ fn dispatch(shared: &Arc<Shared>, request: &Request, now: Instant) -> Step {
         | Command::BrowserSiteAdd(_)
         | Command::BrowserSiteEdit(_)
         | Command::BrowserSiteRemove(_)
-        | Command::BrowserApprovalRevoke(_) => return Step::Config,
+        | Command::BrowserApprovalRevoke(_)
+        // The desktop VM idle time: the store, then memory.
+        | Command::DesktopVmSet(_) => return Step::Config,
     };
     Step::Answer(answer)
 }

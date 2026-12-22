@@ -571,6 +571,55 @@ fn ending_the_clis_and_deleting_history_need_their_words() {
     }
 }
 
+/// The desktop VM's idle time: only the offered times; the button only (no word), it loosens
+/// nothing (allowed during the lock), and the dialog shows the old and the new time.
+#[test]
+fn the_desktop_vm_idle_time_is_saved_with_the_button_only() {
+    use bridge_admin::proto::{Command, DesktopVmSpec};
+    let old = DesktopVmSpec {
+        idle_off_minutes: Some(60),
+    };
+    for (minutes, shown) in [
+        (Some(15), "15분"),
+        (Some(30), "30분"),
+        (Some(120), "2시간"),
+        (None, "끄지 않음"),
+    ] {
+        let d = dialog(
+            ConfigTarget::desktop_vm_set(minutes, Some(&old), r1()).unwrap(),
+            Instant::now(),
+        );
+        assert!(d.prompts().is_empty() && !d.loosens(), "{minutes:?}");
+        assert_eq!(d.screen(), ConfigScreen::DesktopVm);
+        let lines = d.lines();
+        assert!(lines.iter().any(|l| l == "지금: 1시간"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l == &format!("바꿀 값: {shown}")),
+            "{lines:?}"
+        );
+        match d.confirm() {
+            Some(ConfigChange::DesktopVmSet(s)) => {
+                assert_eq!(s.idle_off_minutes, minutes);
+                assert!(matches!(
+                    ConfigChange::DesktopVmSet(s).into_command(),
+                    Command::DesktopVmSet(c) if c == s
+                ));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    for bad in [0, 1, 45, 61, 1440] {
+        assert!(
+            ConfigTarget::desktop_vm_set(Some(bad), None, r1()).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(matches!(
+        ConfigList::first(ConfigScreen::DesktopVm).command(),
+        Some(Command::DesktopVmGet(_))
+    ));
+}
+
 // ------------------------------------------------------------------ no change without a click
 
 #[test]
@@ -634,6 +683,9 @@ fn nothing_is_written_without_a_confirmed_action() {
                 ) | (
                     ConfigList::BrowserSites,
                     Some(bridge_admin::proto::Command::BrowserSiteList(_))
+                ) | (
+                    ConfigList::DesktopVm,
+                    Some(bridge_admin::proto::Command::DesktopVmGet(_))
                 )
             );
             assert!(read, "{list:?}");

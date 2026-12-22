@@ -30,6 +30,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::ai_group::{AgentIconRecord, AiGroupRecords, AiSettings, ParticipantRecord};
 use crate::browser::{BrowserApprovalRecord, BrowserRecords, BrowserSiteRecord};
+use crate::desktop_vm::DesktopVmSettings;
 use crate::exec_profiles::{ExecProfileRecord, ExecProfiles};
 use crate::history::{HistoryCheckpoint, HistoryCheckpointRow};
 use crate::network::NetworkSettings;
@@ -207,6 +208,9 @@ const HISTORY_ROW: &str = "history";
 /// exactly as before.
 const LAST_SEEN_ROW: &str = "last_seen";
 const RETENTION_ROW: &str = "retention";
+/// Optional state row of schema 5: the owner's desktop VM setting (`desktop_vm`), absent while
+/// it is the default (an hour), so older stores encode exactly as before.
+const DESKTOP_VM_ROW: &str = "desktop_vm";
 /// Optional state row of schema 5: a server key or Device CA change in progress.
 const KEY_CHANGE_ROW: &str = "key_change";
 /// Optional state row of schema 5: the AI group's root folder (`ai_group::AiSettings`). Never
@@ -367,6 +371,9 @@ pub(crate) struct State {
     /// The owner's retention periods (H4). The default before schema 5 and until first set. An
     /// optional state row of schema 5.
     pub retention: Retention,
+    /// The owner's desktop VM setting. The default before schema 5 and until first set. An
+    /// optional state row of schema 5.
+    pub desktop_vm: DesktopVmSettings,
     /// A server key or Device CA change in progress (SEC-KEY-*). Empty when none.
     pub key_change: KeyChange,
     /// The AI group's participants, root folder and custom icons (schema 5). Empty until set.
@@ -1129,6 +1136,15 @@ impl State {
             }
             state(RETENTION_ROW, to_json(&self.retention)?);
         }
+        if !self.desktop_vm.is_default() {
+            if version < AI_ROOMS_SINCE {
+                return Err(DbError::Encode("the desktop VM setting needs schema 5"));
+            }
+            if !self.desktop_vm.well_formed() {
+                return Err(DbError::Encode("malformed desktop VM setting"));
+            }
+            state(DESKTOP_VM_ROW, to_json(&self.desktop_vm)?);
+        }
         if !self.key_change.is_empty() {
             if version < AI_ROOMS_SINCE {
                 return Err(DbError::Encode("a key change needs schema 5"));
@@ -1301,6 +1317,22 @@ impl State {
             (last_seen, retention)
         } else {
             (LastSeen::new(), Retention::default())
+        };
+        // Optional row of schema 5, like the retention row: present means set, so a default one
+        // is damage.
+        let desktop_vm = if version >= AI_ROOMS_SINCE {
+            rows.remove(&(Table::State, DESKTOP_VM_ROW.to_string()))
+                .map(|body| {
+                    let d: DesktopVmSettings = from_json(&body, "desktop VM")?;
+                    if d.is_default() || !d.well_formed() {
+                        return Err(corrupt("the desktop VM record is malformed"));
+                    }
+                    Ok(d)
+                })
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            DesktopVmSettings::default()
         };
         // Optional row of schema 5 (SEC-KEY-*). Present means a change is in progress: an empty
         // one is damage.
@@ -1577,6 +1609,7 @@ impl State {
             cert_grace,
             last_seen,
             retention,
+            desktop_vm,
             key_change,
             ai,
             orch,
@@ -1706,12 +1739,16 @@ fn prepare(
             continue;
         }
         // Devices are revoked, never deleted, and every state row is required, except exactly
-        // three optional ones: the key change row, which goes away once the change is over
+        // four optional ones: the key change row, which goes away once the change is over
         // (cancelled, switched, finished), the retention row, which goes away when the
-        // owner sets the periods back to the default (no age limit), and the lanes' sessions
-        // row, which goes away with its last entry (its lanes gone). No other row.
+        // owner sets the periods back to the default (no age limit), the desktop VM row, which
+        // goes away when the owner sets the default time again (an hour), and the lanes'
+        // sessions row, which goes away with its last entry (its lanes gone). No other row.
         let optional_over = *table == Table::State
-            && (key == KEY_CHANGE_ROW || key == RETENTION_ROW || key == AI_LANE_SESSIONS_ROW);
+            && (key == KEY_CHANGE_ROW
+                || key == RETENTION_ROW
+                || key == DESKTOP_VM_ROW
+                || key == AI_LANE_SESSIONS_ROW);
         if !table.removable() && !optional_over {
             return Err(DbError::Encode("records must not be removed"));
         }
@@ -2670,6 +2707,7 @@ mod tests {
             cert_grace: Default::default(),
             last_seen: Default::default(),
             retention: Default::default(),
+            desktop_vm: Default::default(),
             key_change: Default::default(),
             ai: Default::default(),
             orch: Default::default(),
@@ -2731,6 +2769,7 @@ mod tests {
             cert_grace: Default::default(),
             last_seen: Default::default(),
             retention: Default::default(),
+            desktop_vm: Default::default(),
             key_change: Default::default(),
             ai: Default::default(),
             orch: Default::default(),
@@ -2763,6 +2802,45 @@ mod tests {
             cwd_canonical: Some(r"D:\work\lib".into()),
             ..ssh_room(id)
         }
+    }
+
+    /// The desktop VM row: absent while it is the default (an hour), so a store that never set
+    /// it encodes as before; written from schema 5 on only; a default or malformed row is damage.
+    #[test]
+    fn the_desktop_vm_row_is_written_only_when_set() {
+        let key = (Table::State, DESKTOP_VM_ROW.to_string());
+        assert!(!base_state().rows(5).unwrap().contains_key(&key));
+        assert_eq!(
+            State::from_rows(base_state().rows(5).unwrap(), 5).unwrap(),
+            base_state()
+        );
+        for minutes in [None, Some(15), Some(120)] {
+            let mut set = base_state();
+            set.desktop_vm = DesktopVmSettings {
+                idle_off_minutes: minutes,
+            };
+            let rows = set.rows(5).unwrap();
+            assert!(rows.contains_key(&key), "{minutes:?}");
+            assert_eq!(State::from_rows(rows, 5).unwrap(), set, "{minutes:?}");
+            assert!(matches!(set.rows(4), Err(DbError::Encode(_))));
+        }
+        let mut bad = base_state();
+        bad.desktop_vm.idle_off_minutes = Some(45);
+        assert!(matches!(bad.rows(5), Err(DbError::Encode(_))));
+        let with = |body: &str| {
+            let mut rows = base_state().rows(5).unwrap();
+            rows.insert(key.clone(), Zeroizing::new(body.as_bytes().to_vec()));
+            State::from_rows(rows, 5)
+        };
+        assert!(matches!(
+            with(r#"{"idleOffMinutes":60}"#),
+            Err(DbError::Corrupt(_))
+        ));
+        assert!(matches!(
+            with(r#"{"idleOffMinutes":7}"#),
+            Err(DbError::Corrupt(_))
+        ));
+        assert!(with(r#"{"idleOffMinutes":30}"#).is_ok());
     }
 
     /// S4a: a room record has exactly the form of its schema. Schema 3/4 has no AI room fields

@@ -194,7 +194,15 @@ pub fn scaled(gw: u32, gh: u32, max_w: u32) -> (u32, u32) {
 /// Hyper-V's thumbnail (RGB565, little endian, row by row) as RGBA.
 pub fn rgb565_to_rgba(data: &[u8], w: u32, h: u32) -> Option<Rgba> {
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
-    if w == 0 || h == 0 || data.len() != n.checked_mul(2)? {
+    let want = n.checked_mul(2)?;
+    // `Invoke-CimMethod` gives the thumbnail as a CIM octet string: four bytes of length before
+    // the pixels (seen on a real VM: 4 bytes more than w*h*2 at every size).
+    let data = if data.len() == want.checked_add(4)? {
+        &data[4..]
+    } else {
+        data
+    };
+    if w == 0 || h == 0 || data.len() != want {
         return None;
     }
     let mut px = Vec::with_capacity(n * 4);
@@ -824,6 +832,9 @@ mod tests {
         let img = rgb565_to_rgba(&[0xff, 0xff, 0x00, 0xf8], 2, 1).unwrap();
         assert_eq!(img.px, vec![255, 255, 255, 255, 255, 0, 0, 255]);
         assert!(rgb565_to_rgba(&[0; 3], 1, 1).is_none());
+        // A real VM's answer: the octet string's length (6), then the pixels.
+        let framed = rgb565_to_rgba(&[0, 0, 0, 6, 0x00, 0xf8], 1, 1).unwrap();
+        assert_eq!(framed.px, vec![255, 0, 0, 255]);
         assert!(key_allowed(0x15) && key_allowed(b'Z') && !key_allowed(0x2C) && !key_allowed(0xFF));
         assert!(text_ok("Hello, world! ~\n\t") && !text_ok("é"));
     }

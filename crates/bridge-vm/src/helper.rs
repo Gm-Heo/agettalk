@@ -42,6 +42,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use crate::check;
 use crate::desktop::{Desktop, PowerShellSpawn};
+use crate::guest_relay;
+use crate::hvsock::{self, HvSocket};
 use crate::job::{Env, Helper, Job, Stored};
 use crate::proto::{self, Refusal, Request, Response};
 use crate::ps::{Runner, SystemPowerShell};
@@ -65,6 +67,8 @@ const SELF_CHECK: Script = Script {
 pub struct RealEnv {
     dir: PathBuf,
     owner: String,
+    /// SHA-256 of the guest program next to the helper, read at start (empty if missing).
+    guest_sha256: String,
 }
 
 fn script_timeout(script: &Script) -> Duration {
@@ -160,9 +164,37 @@ impl Env for RealEnv {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
+    fn guest_exe(&self) -> Result<Vec<u8>, String> {
+        read_guest_exe(&self.dir)
+    }
+
+    fn guest_sha256(&self) -> String {
+        self.guest_sha256.clone()
+    }
+
+    fn guest(&self, vm_id: &str, body: &str) -> Response {
+        guest_relay::relay(&HvSocket, vm_id, body)
+    }
+
     fn owner_sid(&self) -> String {
         self.owner.clone()
     }
+}
+
+/// The guest program next to the helper (its admin-only folder): read whole, size-capped. It is
+/// only ever handed to the VM as bytes, never run here.
+fn read_guest_exe(dir: &Path) -> Result<Vec<u8>, String> {
+    let path = dir.join(proto::GUEST_EXE);
+    let f = File::open(&path).map_err(|e| format!("{}: {}", proto::GUEST_EXE, e.kind()))?;
+    let mut bytes = Vec::new();
+    let cap = u64::try_from(crate::guest_tools::MAX_GUEST_EXE).unwrap_or(u64::MAX) + 1;
+    f.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {}", proto::GUEST_EXE, e.kind()))?;
+    if bytes.is_empty() || bytes.len() > crate::guest_tools::MAX_GUEST_EXE {
+        return Err(format!("{}: size", proto::GUEST_EXE));
+    }
+    Ok(bytes)
 }
 
 /// `HKLM\SOFTWARE\AGETTALK\VmHelper\OwnerSid`, written by the elevated install.
@@ -279,21 +311,57 @@ fn wait_for(pipe: HANDLE, n: u32, deadline: Instant) -> bool {
     }
 }
 
-fn read_request(pipe: &mut File) -> Option<Request> {
+/// Fills `buf` from the pipe by the bytes already there (never a blocking read), until
+/// `deadline`. A guest request can be larger than the pipe's buffer, so the body is not waited
+/// for as a whole.
+fn read_by(pipe: &mut File, buf: &mut [u8], deadline: Instant) -> bool {
     let h = pipe.as_raw_handle();
+    let mut got = 0usize;
+    while got < buf.len() {
+        if !wait_for(h, 1, deadline) {
+            return false;
+        }
+        let mut avail = 0u32;
+        // SAFETY: `h` is open; only the count is asked for.
+        let ok = unsafe {
+            PeekNamedPipe(
+                h,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return false;
+        }
+        let n = (avail as usize).min(buf.len() - got);
+        if pipe.read_exact(&mut buf[got..got + n]).is_err() {
+            return false;
+        }
+        got += n;
+    }
+    true
+}
+
+/// One request: up to [`proto::MAX_FRAME`], a guest request up to
+/// [`proto::MAX_GUEST_REQUEST_FRAME`] ([`proto::request_from_frame`]).
+fn read_request(pipe: &mut File) -> Option<Request> {
     let deadline = Instant::now() + READ_WAIT;
-    if !wait_for(h, 4, deadline) {
-        return None;
-    }
     let mut len = [0u8; 4];
-    pipe.read_exact(&mut len).ok()?;
-    let n = u32::from_le_bytes(len);
-    if n as usize > proto::MAX_FRAME || !wait_for(h, n, deadline) {
+    if !read_by(pipe, &mut len, deadline) {
         return None;
     }
-    let mut body = zeroize::Zeroizing::new(vec![0u8; n as usize]);
-    pipe.read_exact(&mut body).ok()?;
-    serde_json::from_slice(&body).ok()
+    let n = u32::from_le_bytes(len) as usize;
+    if n > proto::MAX_GUEST_REQUEST_FRAME {
+        return None;
+    }
+    let mut body = zeroize::Zeroizing::new(vec![0u8; n]);
+    if !read_by(pipe, &mut body, deadline) {
+        return None;
+    }
+    proto::request_from_frame(&body).ok()
 }
 
 /// Writes the answer within [`WRITE_WAIT`]: a client that does not read it loses it, and the
@@ -337,12 +405,70 @@ fn handle(
         answer(&mut pipe, &resp);
         return;
     }
+    // A guest request: passed to the guest program of the helper's own installed VM, unread.
+    // At most `MAX_GUEST_RELAYS` at once, so slow guest answers never take every pipe instance.
+    if let Request::Guest { body } = req {
+        // Wiped once relayed (a saved login's value, typed text).
+        let body = zeroize::Zeroizing::new(body);
+        let resp = match RelaySlot::take(&GUEST_RELAYS, MAX_GUEST_RELAYS) {
+            None => Response::Refused {
+                reason: Refusal::Busy,
+            },
+            Some(_slot) => match helper.desktop_vm() {
+                Ok(vm) => guest_relay::relay(&HvSocket, &vm, &body),
+                Err(reason) => Response::Refused { reason },
+            },
+        };
+        drop(body);
+        answer(&mut pipe, &resp);
+        return;
+    }
+    // An update talks to the guest too (several requests in a row): it holds one relay slot.
+    let _slot = if matches!(req, Request::GuestUpdate {}) {
+        match RelaySlot::take(&GUEST_RELAYS, MAX_GUEST_RELAYS) {
+            Some(slot) => Some(slot),
+            None => {
+                answer(
+                    &mut pipe,
+                    &Response::Refused {
+                        reason: Refusal::Busy,
+                    },
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let open = |path: &str| open_as_client(h, path);
     let (resp, job) = helper.accept(req, &open);
     answer(&mut pipe, &resp);
     drop(pipe);
     if let Some(job) = job {
         run_job(helper, job);
+    }
+}
+
+/// Guest relays at once at most: each may hold its pipe instance for ~18 s (connect, write and
+/// read waits), and the rest of the [`MAX_CONNECTIONS`] stay free for Stop, Status and Screen.
+const MAX_GUEST_RELAYS: usize = 3;
+static GUEST_RELAYS: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the counted relays; given back on drop (also on a panic).
+struct RelaySlot<'a>(&'a AtomicUsize);
+
+impl<'a> RelaySlot<'a> {
+    /// A slot if fewer than `max` are taken.
+    fn take(count: &'a AtomicUsize, max: usize) -> Option<Self> {
+        // Taken first, given back at once if that was one too many.
+        let slot = RelaySlot(count);
+        (count.fetch_add(1, Ordering::SeqCst) < max).then_some(slot)
+    }
+}
+
+impl Drop for RelaySlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -464,12 +590,18 @@ fn start() -> Result<(), String> {
         .map(Path::to_path_buf)
         .ok_or("no program folder")?;
     let owner = read_owner_sid()?;
+    let guest_sha256 = read_guest_exe(&dir)
+        .map(|b| crate::guest_tools::sha256_hex(&b))
+        .unwrap_or_default();
     let env = RealEnv {
         dir: dir.clone(),
         owner: owner.clone(),
+        guest_sha256,
     };
     env.ps(&SELF_CHECK, &json!({ "dir": dir.to_string_lossy() }))
         .map_err(|e| format!("the helper folder is not admin-only: {e}"))?;
+    // Best effort: without it only guest requests fail (unreachable); the rest still works.
+    let _ = hvsock::register_service();
     let stored = std::fs::read(dir.join("state.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Stored>(&b).ok());
@@ -597,5 +729,19 @@ mod tests {
             "D:P(A;;GA;;;SY)(A;;0x0012019b;;;S-1-5-21-1-2-3-1001)S:(ML;;NW;;;ME)"
         );
         assert!(descriptor("S-1-5-21-1-2-3-1001").is_ok());
+    }
+
+    #[test]
+    fn guest_relays_are_capped_and_slots_come_back() {
+        const _: () = assert!(MAX_GUEST_RELAYS < MAX_CONNECTIONS);
+        let count = AtomicUsize::new(0);
+        let a = RelaySlot::take(&count, 2).unwrap();
+        let b = RelaySlot::take(&count, 2).unwrap();
+        assert!(RelaySlot::take(&count, 2).is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        drop(a);
+        let c = RelaySlot::take(&count, 2).unwrap();
+        drop((b, c));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
     }
 }

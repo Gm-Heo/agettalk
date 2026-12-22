@@ -103,6 +103,17 @@ crates.io에서 다시 확인하세요(`jiff-tzdb` 1.0.0 원본의 `Cargo.toml`�
 선언했으므로 빌드하지도 내려받지도 않습니다. 아이콘 그림은 eframe에 이미 들어 있는 PNG 읽기로 풀며, 이미지·알림(토스트)
 crate는 추가하지 않았습니다. 추가 당시 `cargo audit`에서 새 권고는 없었습니다.
 
+## 데스크톱 VM 안의 게스트 프로그램 (bridge-vm-guest, Windows)
+
+`crates/bridge-vm-guest/Cargo.toml`의 `[target.'cfg(windows)'.dependencies]`에서 정확한 버전으로 고정하고 이 crate만
+씁니다(소유자 승인 2026-12-18, [agent-desktop-vm.md](docs/design/agent-desktop-vm.md) §7). 이미 `Cargo.lock`에 있던
+같은 버전이라 새로 내려받는 코드는 없습니다. 다음 단계(UI Automation)의 COM 인터페이스 때문에 `windows-sys`가 아닌
+`windows`를 씁니다.
+
+| crate | 버전 | 라이선스 | 용도 |
+|---|---|---|---|
+| `windows` | 0.62.2 | MIT OR Apache-2.0 | Hyper-V 소켓, `SendInput`, Job Object, 프로세스, 셸 실행 |
+
 ## 모바일 앱(Android) 의존성
 
 `apps/mobile/android/app/build.gradle.kts`에서 정확한 버전으로 고정합니다(테스트 전용 의존성은 생략).

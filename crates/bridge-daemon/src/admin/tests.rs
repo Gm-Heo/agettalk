@@ -1592,6 +1592,52 @@ mod config {
         within(h.shutdown()).await;
     }
 
+    /// The desktop VM's idle time: an hour until set; saved, in effect at once (the running
+    /// Bridge's value), kept over a restart; allowed during the emergency lock.
+    #[tokio::test]
+    async fn the_desktop_vm_idle_time_is_saved_and_in_effect() {
+        use bridge_admin::proto::DesktopVmSpec;
+
+        let (root, pipe) = (TestRoot::new(), PipeDir::new());
+        let h = within(Bridge::start(config(&root))).await.unwrap();
+        let server = serve(&h, &pipe).await;
+        let log = StateLog::new();
+        let mut s = open(&pipe, &log).await;
+        let spec = |m| DesktopVmSpec {
+            idle_off_minutes: m,
+        };
+        match read(&mut s, Command::DesktopVmGet(Empty {})).await {
+            ReadResult::Answered(OkResult::DesktopVm(d)) => assert_eq!(d, spec(Some(60))),
+            other => panic!("{other:?}"),
+        }
+        match saved(answered(&mut s, Command::DesktopVmSet(spec(None))).await.0) {
+            ConfigDone::DesktopVmSaved(d) => assert_eq!(d, spec(None)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.desktop_vm().idle_off_minutes, None);
+        match read(&mut s, Command::DesktopVmGet(Empty {})).await {
+            ReadResult::Answered(OkResult::DesktopVm(d)) => assert_eq!(d, spec(None)),
+            other => panic!("{other:?}"),
+        }
+        // It changes no access: allowed during the lock.
+        within(h.emergency_lock()).await.unwrap();
+        match saved(
+            answered(&mut s, Command::DesktopVmSet(spec(Some(15))))
+                .await
+                .0,
+        ) {
+            ConfigDone::DesktopVmSaved(d) => assert_eq!(d, spec(Some(15))),
+            other => panic!("{other:?}"),
+        }
+        drop(s);
+        drop(server);
+        within(h.shutdown()).await;
+        // Kept over a restart.
+        let h = within(Bridge::start(config(&root))).await.unwrap();
+        assert_eq!(h.desktop_vm().idle_off_minutes, Some(15));
+        within(h.shutdown()).await;
+    }
+
     /// Gap audit P0 #1 and #2: the network settings are read and saved only through the admin
     /// channel (checked as at the start, applied at the next start), and `room.create` is given
     /// and taken per device, at once for the running Bridge; giving is refused during the lock.

@@ -740,3 +740,120 @@ fn the_end_takes_the_last_row() {
     let p = t.a.finish(t.at(10));
     assert!(outputs(&p)[0].screen);
 }
+
+/// 2026-12-21: what the owner's phone showed as agent messages after a restart. None of it is
+/// posted, in line mode (deltas included) or in a screen block; errors and prose are.
+#[test]
+fn a_clis_status_blocks_are_never_posted() {
+    const STATUS: [&str; 7] = [
+        ":: Compacted while idle, before the prompt cache expired · turn off with \"idleCompaction\":",
+        "     cargo test 2>&1 | tail -n 5 && echo failed",
+        "",
+        "     ⚠ 피할 것 ...",
+        "  Called agettalk 22 times · 7 failed (ctrl+o to expand)",
+        "← for agents · ? for shortcuts",
+        "⚠ 3 warnings · f2 to view",
+    ];
+    const KEPT: [&str; 6] = [
+        "API Error: 529 overloaded_error",
+        "Invalid API key · Please run /login",
+        "Claude usage limit reached. Your limit will reset at 5pm.",
+        "The build failed with 3 warnings, see f2.",
+        "It was compacted while idle, so I read it again.",
+        "  an indented line of the answer",
+    ];
+    let all = || STATUS.iter().chain(&KEPT).copied().collect::<Vec<_>>();
+    let expected = KEPT.join("\n");
+
+    let mut t = T::new(30, 120);
+    t.a.set_strip_typed(true);
+    let mut pieces = t.feed(0, format!("{}\r\n", all().join("\r\n")).as_bytes());
+    pieces.extend(t.tick(5_000));
+    let text: Vec<_> = outputs(&pieces).iter().map(|b| b.text.clone()).collect();
+    assert_eq!(text.join("\n").trim(), expected);
+    for p in &pieces {
+        if let Piece::Delta(d) = p {
+            assert!(!d.text.contains("Compacted while") && !d.text.contains("ctrl+o"));
+        }
+    }
+
+    let mut t = T::new(30, 120);
+    t.a.set_strip_typed(true);
+    t.feed(
+        0,
+        format!("\x1b[?1049h\x1b[H{}", all().join("\r\n")).as_bytes(),
+    );
+    let p = t.feed(5_100, b"\x1b[?1049l");
+    assert_eq!(outputs(&p)[0].text.trim_start_matches('\n'), expected);
+}
+
+/// Both kinds of status block (a compaction summary, a tool summary) keep a real error shown
+/// indented under them; the rest of the block is still left out.
+#[test]
+fn an_error_under_a_status_line_is_posted() {
+    const ERRORS: [&str; 6] = [
+        "  ⎿  API Error: 401 {\"type\":\"error\"}",
+        "     Invalid API key · Please run /login",
+        "     Login required",
+        "     Claude usage limit reached. Your limit will reset at 5pm.",
+        "     Request timed out.",
+        "     API Error (Request timed out.) · Retrying in 5 seconds…",
+    ];
+    for head in [
+        ":: Compacted while idle, before the prompt cache expired · turn off with \"x\":",
+        "Called agettalk 3 times · 1 failed (ctrl+o to expand)",
+    ] {
+        let mut lines = vec![head, "     a summary line"];
+        lines.extend(ERRORS);
+        lines.push("     another summary line");
+        let screen = lines.join("\r\n");
+        let expected = ERRORS.map(str::trim).join("\n");
+
+        let mut t = T::new(30, 120);
+        t.a.set_strip_typed(true);
+        let mut pieces = t.feed(0, format!("{screen}\r\n").as_bytes());
+        pieces.extend(t.tick(5_000));
+        let text: Vec<_> = outputs(&pieces).iter().map(|b| b.text.clone()).collect();
+        let text = text.join("\n");
+        let got: Vec<_> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n"), expected, "{head}");
+
+        let mut t = T::new(30, 120);
+        t.a.set_strip_typed(true);
+        t.feed(0, format!("\x1b[?1049h\x1b[H{screen}").as_bytes());
+        let p = t.feed(5_100, b"\x1b[?1049l");
+        let got = outputs(&p)[0].text.clone();
+        let got: Vec<_> = got.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n"), expected, "{head}");
+    }
+}
+
+/// A shell or SSH room (no agent CLI) keeps lines that read like a CLI's status: they may be
+/// the program's own output there.
+#[test]
+fn a_shell_room_keeps_status_like_lines() {
+    let lines = [
+        ":: Compacted while idle, before the prompt cache expired · x",
+        "     an indented line",
+        "Called agettalk 2 times · 1 failed (ctrl+o to expand)",
+        "  under it",
+        "← for agents · ? for shortcuts",
+        "⚠ 3 warnings · f2 to view",
+    ];
+    let screen = lines.join("\r\n");
+    let mut t = T::new(30, 120);
+    let mut pieces = t.feed(0, format!("{screen}\r\n").as_bytes());
+    pieces.extend(t.tick(5_000));
+    let text: Vec<_> = outputs(&pieces).iter().map(|b| b.text.clone()).collect();
+    let text = text.join("\n");
+    for l in lines {
+        assert!(text.contains(l.trim()), "{l}: {text}");
+    }
+    let mut t = T::new(30, 120);
+    t.feed(0, format!("\x1b[?1049h\x1b[H{screen}").as_bytes());
+    let p = t.feed(5_100, b"\x1b[?1049l");
+    let got = &outputs(&p)[0].text;
+    for l in lines {
+        assert!(got.contains(l.trim()), "{l}: {got}");
+    }
+}

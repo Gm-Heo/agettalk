@@ -1179,6 +1179,37 @@ pub fn remove_room_file(folder: &Path, rel: &str, expected: FileId) -> bool {
     platform::remove_file_if(&parent.join(last), Some(expected)).unwrap_or(false)
 }
 
+/// Mark `rel` below a room folder (a file [`create_room_file`] just made, with the file ID
+/// `expected`) as downloaded from the Internet, as browsers do (the agent desktop VM's file
+/// transfer, design `agent-desktop-vm.md` §7). Windows: the path string and the folders on the
+/// way are checked as for [`remove_room_file`]; the `Zone.Identifier` stream (`ZoneId=3`) is
+/// created new (never an existing one) without following a reparse point, and kept only when
+/// the opened stream is a stream of `expected` (else it is removed again). Other systems:
+/// nothing to mark (`true`). `false`: not marked.
+pub fn mark_room_file_from_internet(folder: &Path, rel: &str, expected: FileId) -> bool {
+    let Ok(names) = names_below(folder, rel) else {
+        return false;
+    };
+    let Some((last, dirs)) = names.split_last() else {
+        return false;
+    };
+    if platform::folder_id_nofollow(folder).is_err() {
+        return false;
+    }
+    let Ok(parent) = check_between(folder, dirs) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        platform::mark_internet_zone(&parent.join(last), expected)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (parent, last, expected);
+        true
+    }
+}
+
 /// What [`measure_room_subdir`] found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubdirSize {

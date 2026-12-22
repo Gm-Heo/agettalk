@@ -47,9 +47,10 @@ use bridge_admin::proto::{
     Bounded, ProfileSensitiveSet, SENSITIVE_PATTERNS_MAX, SensitivePattern,
 };
 use bridge_admin::proto::{
-    CLI_END_ALL_WORD, DEVICE_CA_RESET_WORD, HISTORY_CLEAR_WORD, NextServerKeyView, PcActivity,
-    RETENTION_DAYS_MAX, RETENTION_DAYS_MIN, RetentionSpec, SERVER_KEY_ACTIVATE_WORD,
-    ServerCertStatus, ServerKeyRef, ServerKeysView, SshKeyReplace,
+    CLI_END_ALL_WORD, DESKTOP_IDLE_OFF_CHOICES, DEVICE_CA_RESET_WORD, DesktopVmSpec,
+    HISTORY_CLEAR_WORD, NextServerKeyView, PcActivity, RETENTION_DAYS_MAX, RETENTION_DAYS_MIN,
+    RetentionSpec, SERVER_KEY_ACTIVATE_WORD, ServerCertStatus, ServerKeyRef, ServerKeysView,
+    SshKeyReplace,
 };
 use bridge_admin::proto::{
     CliVerifiedRemove, CliVerifiedSet, McpAdapter, McpAgentView, McpApply, McpChange,
@@ -116,10 +117,12 @@ pub enum ConfigScreen {
     Schedules,
     /// The agent browser's saved logins (step 5): `browserSiteList`, read when it opens.
     BrowserSites,
+    /// The desktop VM's idle time: `desktopVmGet`, read when the desktop VM screen opens.
+    DesktopVm,
 }
 
 impl ConfigScreen {
-    pub const ALL: [ConfigScreen; 21] = [
+    pub const ALL: [ConfigScreen; 22] = [
         ConfigScreen::Profiles,
         ConfigScreen::SshKeys,
         ConfigScreen::HostKeys,
@@ -141,6 +144,7 @@ impl ConfigScreen {
         ConfigScreen::McpPreview,
         ConfigScreen::Schedules,
         ConfigScreen::BrowserSites,
+        ConfigScreen::DesktopVm,
     ];
 
     /// The lists that the screen shows. The profile form picks keys from the key list.
@@ -180,6 +184,7 @@ impl ConfigScreen {
             ConfigScreen::Activity => &[ConfigScreen::Activity, ConfigScreen::Retention],
             ConfigScreen::Retention => &[ConfigScreen::Retention],
             ConfigScreen::ServerKeys => &[ConfigScreen::ServerKeys],
+            ConfigScreen::DesktopVm => &[ConfigScreen::DesktopVm],
         }
     }
 }
@@ -231,6 +236,8 @@ pub enum ConfigList {
     Schedules,
     /// `browserSiteList` (step 5).
     BrowserSites,
+    /// `desktopVmGet`.
+    DesktopVm,
 }
 
 impl ConfigList {
@@ -259,6 +266,7 @@ impl ConfigList {
             ConfigScreen::McpDetect | ConfigScreen::McpPreview => ConfigList::McpStatus,
             ConfigScreen::Schedules => ConfigList::Schedules,
             ConfigScreen::BrowserSites => ConfigList::BrowserSites,
+            ConfigScreen::DesktopVm => ConfigList::DesktopVm,
         }
     }
 
@@ -283,6 +291,7 @@ impl ConfigList {
             ConfigList::McpPreview { .. } => ConfigScreen::McpPreview,
             ConfigList::Schedules => ConfigScreen::Schedules,
             ConfigList::BrowserSites => ConfigScreen::BrowserSites,
+            ConfigList::DesktopVm => ConfigScreen::DesktopVm,
         }
     }
 
@@ -320,6 +329,7 @@ impl ConfigList {
             }),
             ConfigList::Schedules => Command::ScheduleList(Empty {}),
             ConfigList::BrowserSites => Command::BrowserSiteList(Empty {}),
+            ConfigList::DesktopVm => Command::DesktopVmGet(Empty {}),
         })
     }
 }
@@ -430,6 +440,8 @@ pub struct ConfigLists {
     pub exec_profiles: Listed<ExecPages>,
     pub activity: Listed<PcActivity>,
     pub retention: Listed<RetentionSpec>,
+    /// `desktopVmGet`.
+    pub desktop_vm: Listed<DesktopVmSpec>,
     pub server_keys: Listed<ServerKeysView>,
     pub ai_settings: Listed<AiSettingsView>,
     pub ai_projects: Listed<AiProjectsPage>,
@@ -460,6 +472,7 @@ impl ConfigLists {
             ConfigScreen::ExecProfiles => self.exec_profiles.wants(current),
             ConfigScreen::Activity => self.activity.wants(current),
             ConfigScreen::Retention => self.retention.wants(current),
+            ConfigScreen::DesktopVm => self.desktop_vm.wants(current),
             ConfigScreen::ServerKeys => self.server_keys.wants(current),
             ConfigScreen::AiSettings => self.ai_settings.wants(current),
             ConfigScreen::AiProjects => self.ai_projects.wants(current),
@@ -487,6 +500,7 @@ impl ConfigLists {
             ConfigScreen::ExecProfiles => self.exec_profiles.waiting = waiting,
             ConfigScreen::Activity => self.activity.waiting = waiting,
             ConfigScreen::Retention => self.retention.waiting = waiting,
+            ConfigScreen::DesktopVm => self.desktop_vm.waiting = waiting,
             ConfigScreen::ServerKeys => self.server_keys.waiting = waiting,
             ConfigScreen::AiSettings => self.ai_settings.waiting = waiting,
             ConfigScreen::AiProjects => self.ai_projects.waiting = waiting,
@@ -556,6 +570,7 @@ impl ConfigLists {
                 ConfigScreen::ExecProfiles => self.exec_profiles.reload(),
                 ConfigScreen::Activity => self.activity.reload(),
                 ConfigScreen::Retention => self.retention.reload(),
+                ConfigScreen::DesktopVm => self.desktop_vm.reload(),
                 ConfigScreen::ServerKeys => self.server_keys.reload(),
                 ConfigScreen::AiSettings => self.ai_settings.reload(),
                 ConfigScreen::AiProjects => self.ai_projects.reload(),
@@ -713,6 +728,10 @@ impl ConfigLists {
                 store(&mut self.retention, instance, spec);
                 None
             }
+            (ConfigList::DesktopVm, OkResult::DesktopVm(spec)) => {
+                store(&mut self.desktop_vm, instance, spec);
+                None
+            }
             (ConfigList::AiSettings, OkResult::AiSettings(view)) => {
                 store(&mut self.ai_settings, instance, view);
                 None
@@ -800,6 +819,7 @@ impl ConfigLists {
             ConfigScreen::ExecProfiles => self.exec_profiles.take_dirty(),
             ConfigScreen::Activity => self.activity.take_dirty(),
             ConfigScreen::Retention => self.retention.take_dirty(),
+            ConfigScreen::DesktopVm => self.desktop_vm.take_dirty(),
             ConfigScreen::ServerKeys => self.server_keys.take_dirty(),
             ConfigScreen::AiSettings => self.ai_settings.take_dirty(),
             ConfigScreen::AiProjects => self.ai_projects.take_dirty(),
@@ -825,6 +845,7 @@ impl ConfigLists {
             ConfigScreen::ExecProfiles => &mut self.exec_profiles.problem,
             ConfigScreen::Activity => &mut self.activity.problem,
             ConfigScreen::Retention => &mut self.retention.problem,
+            ConfigScreen::DesktopVm => &mut self.desktop_vm.problem,
             ConfigScreen::ServerKeys => &mut self.server_keys.problem,
             ConfigScreen::AiSettings => &mut self.ai_settings.problem,
             ConfigScreen::AiProjects => &mut self.ai_projects.problem,
@@ -888,6 +909,8 @@ pub enum ConfigChange {
     CliSessionsEndAll,
     /// H4: the retention periods.
     RetentionSet(RetentionSpec),
+    /// The desktop VM's idle time.
+    DesktopVmSet(DesktopVmSpec),
     /// H4: delete one AI room's history on the PC.
     HistoryClear(RoomRef),
     /// SEC-KEY-02: a new server certificate for the same key.
@@ -1032,6 +1055,7 @@ impl ConfigChange {
                 ConfigScreen::Activity
             }
             ConfigChange::RetentionSet(_) => ConfigScreen::Retention,
+            ConfigChange::DesktopVmSet(_) => ConfigScreen::DesktopVm,
             ConfigChange::ServerCertRenew
             | ConfigChange::ServerKeyPrepare
             | ConfigChange::ServerKeyCancel
@@ -1100,6 +1124,7 @@ impl ConfigChange {
             ConfigChange::SshKeyReplace(k) => Command::SshKeyReplace(k),
             ConfigChange::CliSessionsEndAll => Command::CliSessionsEndAll(Empty {}),
             ConfigChange::RetentionSet(r) => Command::RetentionSet(r),
+            ConfigChange::DesktopVmSet(d) => Command::DesktopVmSet(d),
             ConfigChange::HistoryClear(r) => Command::HistoryClear(r),
             ConfigChange::ServerCertRenew => Command::ServerCertRenew(Empty {}),
             ConfigChange::ServerKeyPrepare => Command::ServerKeyPrepare(Empty {}),
@@ -1177,6 +1202,11 @@ enum Target {
     RetentionSet {
         spec: RetentionSpec,
         old: Option<RetentionSpec>,
+    },
+    /// Save the desktop VM's idle time. `old`: as listed.
+    DesktopVmSet {
+        spec: DesktopVmSpec,
+        old: Option<DesktopVmSpec>,
     },
     /// Delete one AI room's history on the PC (H4). `name`: as listed.
     HistoryClear {
@@ -1395,6 +1425,8 @@ impl Target {
             Target::CliEndAll { .. }
             | Target::RetentionSet { .. }
             | Target::HistoryClear { .. } => false,
+            // Only when the VM is shut down; no access.
+            Target::DesktopVmSet { .. } => false,
             // They change keys and take access; none loosens (the daemon allows them during the
             // lock).
             Target::ServerCertRenew { .. }
@@ -1474,6 +1506,7 @@ impl Target {
             | Target::BackupRestore { .. } => ConfigScreen::Profiles,
             Target::CliEndAll { .. } | Target::HistoryClear { .. } => ConfigScreen::Activity,
             Target::RetentionSet { .. } => ConfigScreen::Retention,
+            Target::DesktopVmSet { .. } => ConfigScreen::DesktopVm,
             Target::ServerCertRenew { .. }
             | Target::ServerKeyPrepare
             | Target::ServerKeyCancel(_)
@@ -1757,6 +1790,27 @@ impl ConfigTarget {
         Ok(ConfigTarget::listed(
             Target::RetentionSet {
                 spec,
+                old: old.copied(),
+            },
+            run,
+        ))
+    }
+
+    /// Save the desktop VM's idle time (`None`: never). `old`: as listed. Only the offered
+    /// times.
+    pub fn desktop_vm_set(
+        minutes: Option<u32>,
+        old: Option<&DesktopVmSpec>,
+        run: Option<InstanceId>,
+    ) -> Result<Self, String> {
+        if minutes.is_some_and(|m| !DESKTOP_IDLE_OFF_CHOICES.contains(&m)) {
+            return Err(text::desktop_idle_label(minutes));
+        }
+        Ok(ConfigTarget::listed(
+            Target::DesktopVmSet {
+                spec: DesktopVmSpec {
+                    idle_off_minutes: minutes,
+                },
                 old: old.copied(),
             },
             run,
@@ -2610,6 +2664,7 @@ impl ConfigDialog {
             Target::KeyReplace { .. } => "SSH 키 바꾸기",
             Target::CliEndAll { .. } => "AI CLI 모두 종료",
             Target::RetentionSet { .. } => "보관 기간 저장",
+            Target::DesktopVmSet { .. } => "VM 자동 끄기 저장",
             Target::HistoryClear { .. } => "대화 기록 지우기",
             Target::ServerCertRenew { .. } => "서버 인증서 갱신",
             Target::ServerKeyPrepare => "다음 서버 키 준비",
@@ -2675,6 +2730,7 @@ impl ConfigDialog {
             Target::KeyReplace { .. } => "바꾸기",
             Target::CliEndAll { .. } => "모두 종료",
             Target::RetentionSet { .. } => "저장",
+            Target::DesktopVmSet { .. } => "저장",
             Target::ServerCertRenew { .. } => "갱신",
             Target::ServerKeyPrepare => "준비",
             Target::ServerKeyCancel(_) => "취소",
@@ -2740,6 +2796,7 @@ impl ConfigDialog {
             Target::KeyReplace { view, path } => text::key_replace_lines(view, path),
             Target::CliEndAll { running } => text::cli_end_all_lines(*running),
             Target::RetentionSet { spec, old } => text::retention_lines(old.as_ref(), spec),
+            Target::DesktopVmSet { spec, old } => text::desktop_vm_lines(old.as_ref(), spec),
             Target::HistoryClear { room_id, name } => text::history_clear_lines(room_id, name),
             Target::ServerCertRenew { cert } => text::server_cert_renew_lines(cert.as_ref()),
             Target::ServerKeyPrepare => text::server_key_prepare_lines(),
@@ -3001,6 +3058,8 @@ impl ConfigDialog {
             Target::HistoryClear { .. } => {
                 vec![exact(text::HISTORY_CLEAR_PROMPT, HISTORY_CLEAR_WORD)]
             }
+            // The button only: it shuts nothing down at once and takes no access.
+            Target::DesktopVmSet { .. } => Vec::new(),
             // Deleting by age sooner than now: `yes`. Anything else: the button only.
             Target::RetentionSet { spec, old } => {
                 if retention_shortens(old.as_ref(), spec) {
@@ -3228,6 +3287,7 @@ impl ConfigDialog {
             }),
             Target::DeviceCaReset { .. } => ConfigChange::DeviceCaReset,
             Target::RetentionSet { spec, .. } => ConfigChange::RetentionSet(*spec),
+            Target::DesktopVmSet { spec, .. } => ConfigChange::DesktopVmSet(*spec),
             Target::HistoryClear { room_id, .. } => ConfigChange::HistoryClear(RoomRef {
                 room_id: room_id.clone(),
             }),

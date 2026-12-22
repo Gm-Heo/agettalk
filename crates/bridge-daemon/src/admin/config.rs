@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use bridge_admin::proto::{
     AI_ACTIVITY_MAX, AiRoomActivity, AiRoomPhase, CONNECTION_FAILURES_MAX, CliSessionsEnded,
-    ConnectionFailureReason, ConnectionFailureTotals, ConnectionFailureView, KEY_PROFILES_MAX,
-    PcActivity, RetentionSpec,
+    ConnectionFailureReason, ConnectionFailureTotals, ConnectionFailureView, DesktopVmSpec,
+    KEY_PROFILES_MAX, PcActivity, RetentionSpec,
 };
 use bridge_admin::proto::{
     AlgorithmName, ApprovalKeyRef, ApprovalKeyStatus, ApprovalKeyView, ApprovalKeysPage,
@@ -577,6 +577,23 @@ pub(super) fn retention(bridge: &BridgeHandle) -> CommandResult {
     }))
 }
 
+// ------------------------------------------------------------------ the desktop VM
+
+fn desktop_vm_of(s: &DesktopVmSpec) -> bridge_storage::desktop_vm::DesktopVmSettings {
+    bridge_storage::desktop_vm::DesktopVmSettings {
+        idle_off_minutes: s.idle_off_minutes,
+    }
+}
+
+/// `desktopVmGet`, from memory.
+pub(super) fn desktop_vm(bridge: &BridgeHandle) -> CommandResult {
+    let d = bridge.desktop_vm();
+    let spec = DesktopVmSpec {
+        idle_off_minutes: d.idle_off_minutes,
+    };
+    CommandResult::Ok(OkResult::DesktopVm(spec))
+}
+
 // ------------------------------------------------------------------ server key and Device CA
 
 /// The certificate's part of the status (SEC-KEY-02).
@@ -903,6 +920,16 @@ pub(super) fn settings_change(
             Some(Box::pin(async move {
                 match task.await {
                     Ok(behind) => saved(behind, ConfigDone::RetentionSaved(spec)),
+                    Err(e) => change_error(&e),
+                }
+            }))
+        }
+        Command::DesktopVmSet(spec) => {
+            let task = bridge.desktop_vm_set(desktop_vm_of(spec));
+            let spec = *spec;
+            Some(Box::pin(async move {
+                match task.await {
+                    Ok(behind) => saved(behind, ConfigDone::DesktopVmSaved(spec)),
                     Err(e) => change_error(&e),
                 }
             }))

@@ -894,6 +894,8 @@ pub struct Loaded {
     pub last_seen: crate::retention::LastSeen,
     /// The owner's retention periods (H4). The defaults until first set.
     pub retention: crate::retention::Retention,
+    /// The owner's desktop VM setting. The default (an hour) until first set.
+    pub desktop_vm: crate::desktop_vm::DesktopVmSettings,
     /// The announced next server key (SEC-KEY-04), if a key change is in progress.
     pub pending_server_key: Option<PendingServerKey>,
     /// The AI group's participants, root folder and custom icons (schema 5). Empty until set.
@@ -1148,6 +1150,7 @@ impl Store {
             cert_grace: store.current.state.cert_grace.clone(),
             last_seen: store.current.state.last_seen.clone(),
             retention: store.current.state.retention,
+            desktop_vm: store.current.state.desktop_vm,
             pending_server_key,
             ai_group: store.current.state.ai.clone(),
             orchestration: store.current.state.orch.clone(),
@@ -2003,6 +2006,26 @@ impl Store {
         self.commit_note(next, note)
     }
 
+    /// Replace the owner's desktop VM setting, with one audit entry in the same commit.
+    /// `Refused` (nothing written) for a time that is not one of the choices or a store before
+    /// schema 5. The default removes the row.
+    pub fn save_desktop_vm(
+        &mut self,
+        settings: crate::desktop_vm::DesktopVmSettings,
+        note: AuditNote,
+    ) -> Result<(), StoreError> {
+        self.ready()?;
+        if (self.schema.len() as u32) < db::AI_ROOMS_SINCE {
+            return Err(StoreError::Refused("the desktop VM setting needs schema 5"));
+        }
+        if !settings.well_formed() {
+            return Err(StoreError::Refused("malformed desktop VM setting"));
+        }
+        let mut next = self.current.state.clone();
+        next.desktop_vm = settings;
+        self.commit_note(next, note)
+    }
+
     /// Prune audit entries older than `cutoff` (H4), at most `max` of the oldest, in one commit
     /// with one `retention_pruned` entry (`count=<N> cutoff=<unix seconds>`) and nothing else.
     /// Returns how many went (0: nothing was written). Entries are counted from the oldest and
@@ -2301,6 +2324,7 @@ pub(crate) fn create_store(opts: &StoreOptions, schema: &[Step]) -> Result<(), O
             cert_grace: Default::default(),
             last_seen: Default::default(),
             retention: Default::default(),
+            desktop_vm: Default::default(),
             key_change: Default::default(),
             ai: Default::default(),
             orch: Default::default(),

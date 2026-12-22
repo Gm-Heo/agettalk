@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bridge_storage::StoreError;
+use bridge_storage::desktop_vm::DesktopVmSettings;
 use bridge_storage::retention::{LastSeen, Retention};
 use time::OffsetDateTime;
 
@@ -59,6 +60,9 @@ pub(super) struct PcAdmin {
     unreadable_warned: AtomicBool,
     /// Refusal audits (J2) that could not be written yet, oldest first (review B6).
     unwritten: Mutex<VecDeque<RefusedAudit>>,
+    /// The desktop VM idle time in effect (as saved), shared with the desktop manager, which
+    /// reads it on every look.
+    desktop_idle: Arc<crate::desktop::IdleOff>,
 }
 
 impl PcAdmin {
@@ -73,6 +77,25 @@ impl PcAdmin {
             retained_at: Mutex::new(None),
             unreadable_warned: AtomicBool::new(false),
             unwritten: Mutex::new(VecDeque::new()),
+            desktop_idle: Arc::new(crate::desktop::IdleOff::default()),
+        }
+    }
+
+    /// With the desktop VM setting as the store holds it.
+    pub(super) fn with_desktop_vm(self, d: DesktopVmSettings) -> Self {
+        self.desktop_idle.set(d.idle_off_minutes);
+        self
+    }
+
+    /// The desktop VM idle time, shared with the desktop manager.
+    pub(super) fn desktop_idle(&self) -> Arc<crate::desktop::IdleOff> {
+        self.desktop_idle.clone()
+    }
+
+    /// The desktop VM setting in effect.
+    pub(super) fn desktop_vm(&self) -> DesktopVmSettings {
+        DesktopVmSettings {
+            idle_off_minutes: self.desktop_idle.minutes(),
         }
     }
 
@@ -414,6 +437,44 @@ impl Ops {
                     .retained_at
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = None;
+                Ok(behind)
+            })
+            .await
+        }
+    }
+
+    /// Save the desktop VM idle time with a `configChanged` entry in the same commit, then put
+    /// it in effect: the desktop manager reads it on its next look (every minute), always
+    /// counting from the last use. Allowed during the emergency lock (it changes no access).
+    pub(super) fn desktop_vm_set(
+        self: &Arc<Self>,
+        d: DesktopVmSettings,
+    ) -> impl Future<Output = Result<bool, ChangeError>> + Send + use<> {
+        let admitted = if d.well_formed() {
+            admitted(self, Work::Config)
+        } else {
+            Err(ChangeError::InvalidSetting)
+        };
+        let ops = self.clone();
+        async move {
+            let permit = admitted?;
+            let runtime = ops.runtime.clone();
+            super::detached(&runtime, async move {
+                let _permit = permit;
+                let _order = ops.settings_writes.lock().await;
+                let note = bridge_storage::AuditNote {
+                    at: OffsetDateTime::now_utc(),
+                    event: bridge_storage::AuditEvent::ConfigChanged,
+                    device_id: None,
+                    detail: Some(format!(
+                        "desktopVm idleOffMinutes={}",
+                        d.idle_off_minutes
+                            .map_or_else(|| "-".to_owned(), |m| m.to_string())
+                    )),
+                };
+                let result = ops.write(ops.store.save_desktop_vm(d, note)).await;
+                let behind = saved(result, "the desktop VM setting")?;
+                ops.pc.desktop_idle.set(d.idle_off_minutes);
                 Ok(behind)
             })
             .await

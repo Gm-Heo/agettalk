@@ -18,18 +18,33 @@ pub const SERVICE_NAME: &str = "AgettalkVmHelper";
 pub const HELPER_EXE: &str = "agettalk-vm-helper.exe";
 /// The helper's folder under `%ProgramFiles%`.
 pub const HELPER_DIR: &str = "agettalk-vm-helper";
+/// The guest program (`crates/bridge-vm-guest`), shipped next to the GUI and copied (hash
+/// checked) by the elevated install next to the helper, whose admin-only copy is what goes into
+/// the VM (answer media, tools disc, [`Request::GuestUpdate`]). Never run on the host.
+pub const GUEST_EXE: &str = "agettalk-vm-guest.exe";
 /// The one VM that the helper makes and works on.
 pub const VM_NAME: &str = "agettalk-desktop";
 /// The VM's folder at the root of the chosen drive (admin-only, made by the helper).
 pub const VM_ROOT_DIR: &str = "AGETTALK-VM";
-/// Bumped when a request or an answer changes shape.
-pub const PROTOCOL_VERSION: u32 = 2;
-/// Largest request frame, and largest answer but a screen.
+/// Bumped when a request or an answer changes shape (3: [`Request::Guest`]; 4:
+/// [`Request::AttachGuestTools`], [`Request::GuestUpdate`], [`Status::guest_sha256`]).
+pub const PROTOCOL_VERSION: u32 = 4;
+/// Largest request frame but a guest request, and largest answer but a screen or a guest answer.
 pub const MAX_FRAME: usize = 64 * 1024;
 /// Largest answer frame (a [`Response::Screen`] carries a JPEG in Base64).
 pub const MAX_RESPONSE_FRAME: usize = 2 * 1024 * 1024;
 /// The largest JPEG a screen answer may carry.
 pub const MAX_SCREEN_JPEG: u32 = 1024 * 1024;
+/// The largest body of a [`Request::Guest`] (bytes of UTF-8, the guest program's JSON).
+pub const MAX_GUEST_BODY: usize = 1024 * 1024;
+/// The largest answer the guest program may give (bytes of UTF-8).
+pub const MAX_GUEST_ANSWER: usize = 2 * 1024 * 1024;
+/// Largest frame of a [`Request::Guest`]: its body is a JSON string inside the frame's JSON, and
+/// escaping `"`, `\` and the JSON whitespace doubles them at most.
+pub const MAX_GUEST_REQUEST_FRAME: usize = 2 * MAX_GUEST_BODY + 1024;
+/// Largest frame of a [`Response::Guest`] (as above). A guest answer whose frame would be larger
+/// (raw control characters, which no JSON text holds) is refused as [`GuestFault::BadAnswer`].
+pub const MAX_GUEST_RESPONSE_FRAME: usize = 2 * MAX_GUEST_ANSWER + 1024;
 
 /// One request. Unknown fields and unknown commands are refused.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +71,23 @@ pub enum Request {
     Screen { max_width: u32, max_bytes: u32 },
     /// One input to the VM's screen (synthetic mouse and keyboard). Since protocol 2.
     Input(DesktopInput),
+    /// One request to the guest program in the helper's own installed VM, over a Hyper-V socket
+    /// (`crate::guest_relay`). The helper only checks the size ([`MAX_GUEST_BODY`]) and passes
+    /// the text on; it never reads it (its shape is `crate::guest_proto`). The answer is
+    /// [`Response::Guest`] or a refusal. Since protocol 3: an older helper answers
+    /// [`Refusal::BadRequest`] ([`guest_answer`] makes that [`GuestCallError::HelperOutdated`]).
+    Guest { body: String },
+    /// Puts the tools disc (`tools.iso`: the helper's copy of the guest program and
+    /// `INSTALL.CMD`) into a DVD drive of the helper's installed VM, for a VM installed before
+    /// the guest program existed: the owner runs `INSTALL.CMD` once inside the VM. An earlier
+    /// disc is taken out first; the helper takes it out itself once the guest program answers.
+    /// Since protocol 4.
+    AttachGuestTools {},
+    /// Brings the guest program of the helper's installed VM to the helper's own copy: nothing
+    /// if its `hello` already reports that SHA-256 ([`Status::guest_sha256`]), else
+    /// `stage.write` chunks and `stage.apply` (the guest program restarts itself). `Done`, or a
+    /// refusal. Since protocol 4.
+    GuestUpdate {},
 }
 
 /// A mouse button of the VM's synthetic mouse.
@@ -154,6 +186,11 @@ pub enum Response {
     Refused {
         reason: Refusal,
     },
+    /// The guest program's answer to [`Request::Guest`], as it sent it (valid UTF-8, at most
+    /// [`MAX_GUEST_ANSWER`] bytes). **Untrusted data** from inside the VM. Since protocol 3.
+    Guest {
+        body: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -173,6 +210,48 @@ pub enum Refusal {
     Failed(String),
     /// The VM is not running (screen and input only).
     VmOff,
+    /// A [`Request::Guest`] got no usable answer from the guest program. Since protocol 3.
+    Guest(GuestFault),
+}
+
+/// Why a [`Request::Guest`] got no answer.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum GuestFault {
+    /// No connection within the time limit: the VM is off or starting, or the guest program
+    /// does not run (not installed, nobody signed in).
+    Unreachable,
+    /// Connected, but the request was not taken or the answer did not come in time.
+    Timeout,
+    /// The answer was too large, not UTF-8, or cut off.
+    BadAnswer,
+}
+
+/// What became of a [`Request::Guest`], for its caller.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GuestCallError {
+    /// The helper is older than protocol 3: it must be installed again (updated).
+    #[error("the VM helper is too old for the guest program")]
+    HelperOutdated,
+    #[error("the VM helper refused: {0:?}")]
+    Refused(Refusal),
+    #[error("the VM helper gave an unexpected answer")]
+    Unexpected,
+}
+
+/// The guest program's answer out of the helper's answer to a [`Request::Guest`]. A helper of an
+/// older protocol can't read that request and answers [`Refusal::BadRequest`]; a current one
+/// never does for a request that [`write_request`] could write, so that becomes
+/// [`GuestCallError::HelperOutdated`].
+pub fn guest_answer(resp: Response) -> Result<String, GuestCallError> {
+    match resp {
+        Response::Guest { body } => Ok(body),
+        Response::Refused {
+            reason: Refusal::BadRequest,
+        } => Err(GuestCallError::HelperOutdated),
+        Response::Refused { reason } => Err(GuestCallError::Refused(reason)),
+        _ => Err(GuestCallError::Unexpected),
+    }
 }
 
 /// Where the setup is. The order is the order of the work.
@@ -286,6 +365,14 @@ pub struct Status {
     pub problem: Option<Problem>,
     /// A job runs now.
     pub busy: bool,
+    /// Lowercase hex SHA-256 of the helper's copy of the guest program: what a guest program's
+    /// `hello` (`exeSha256`) should report, else [`Request::GuestUpdate`] brings it there. Empty
+    /// when the helper has no copy (or is older than protocol 4).
+    #[serde(default)]
+    pub guest_sha256: String,
+    /// The tools disc is in the VM's DVD drive ([`Request::AttachGuestTools`]).
+    #[serde(default)]
+    pub tools_attached: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -303,17 +390,72 @@ pub fn write_frame(w: &mut impl Write, value: &impl Serialize) -> Result<(), Fra
     write_frame_max(w, value, MAX_FRAME)
 }
 
-/// The helper's answer: up to [`MAX_RESPONSE_FRAME`].
+/// The largest frame of this request: [`MAX_GUEST_REQUEST_FRAME`] for [`Request::Guest`], else
+/// [`MAX_FRAME`].
+pub fn request_frame_max(req: &Request) -> usize {
+    match req {
+        Request::Guest { .. } => MAX_GUEST_REQUEST_FRAME,
+        _ => MAX_FRAME,
+    }
+}
+
+/// Writes a request to the helper (a guest request's body at most [`MAX_GUEST_BODY`]).
+pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), FrameError> {
+    if let Request::Guest { body } = req
+        && body.len() > MAX_GUEST_BODY
+    {
+        return Err(FrameError::TooLarge);
+    }
+    write_frame_max(w, req, request_frame_max(req))
+}
+
+/// A request out of a frame's bytes (`body.len()` at most [`MAX_GUEST_REQUEST_FRAME`]): only a
+/// guest request may be larger than [`MAX_FRAME`], and its body at most [`MAX_GUEST_BODY`].
+pub fn request_from_frame(body: &[u8]) -> Result<Request, FrameError> {
+    if body.len() > MAX_GUEST_REQUEST_FRAME {
+        return Err(FrameError::TooLarge);
+    }
+    let req: Request = serde_json::from_slice(body).map_err(|_| FrameError::Json)?;
+    let fits = match &req {
+        Request::Guest { body: text } => text.len() <= MAX_GUEST_BODY,
+        _ => body.len() <= MAX_FRAME,
+    };
+    if fits {
+        Ok(req)
+    } else {
+        Err(FrameError::TooLarge)
+    }
+}
+
+/// Reads one request (as the helper does, without its pipe's waits).
+pub fn read_request(r: &mut impl Read) -> Result<Request, FrameError> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len)?;
+    let len = usize::try_from(u32::from_le_bytes(len)).map_err(|_| FrameError::TooLarge)?;
+    if len > MAX_GUEST_REQUEST_FRAME {
+        return Err(FrameError::TooLarge);
+    }
+    let mut body = zeroize::Zeroizing::new(vec![0u8; len]);
+    r.read_exact(&mut body)?;
+    request_from_frame(&body)
+}
+
+/// The helper's answer: up to [`MAX_RESPONSE_FRAME`], a guest answer up to
+/// [`MAX_GUEST_RESPONSE_FRAME`].
 pub fn write_response(w: &mut impl Write, value: &Response) -> Result<(), FrameError> {
-    write_frame_max(w, value, MAX_RESPONSE_FRAME)
+    let max = match value {
+        Response::Guest { .. } => MAX_GUEST_RESPONSE_FRAME,
+        _ => MAX_RESPONSE_FRAME,
+    };
+    write_frame_max(w, value, max)
 }
 
-/// Reads the helper's answer (up to [`MAX_RESPONSE_FRAME`]).
+/// Reads the helper's answer (up to [`MAX_GUEST_RESPONSE_FRAME`]).
 pub fn read_response(r: &mut impl Read) -> Result<Response, FrameError> {
-    read_frame_max(r, MAX_RESPONSE_FRAME)
+    read_frame_max(r, MAX_GUEST_RESPONSE_FRAME)
 }
 
-fn write_frame_max(
+pub(crate) fn write_frame_max(
     w: &mut impl Write,
     value: &impl Serialize,
     max: usize,
@@ -334,7 +476,7 @@ pub fn read_frame<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> Result<T
     read_frame_max(r, MAX_FRAME)
 }
 
-fn read_frame_max<T: serde::de::DeserializeOwned>(
+pub(crate) fn read_frame_max<T: serde::de::DeserializeOwned>(
     r: &mut impl Read,
     max: usize,
 ) -> Result<T, FrameError> {
@@ -461,6 +603,145 @@ mod tests {
         assert!(write_frame(&mut buf, &big).is_err());
         write_response(&mut buf, &big).unwrap();
         assert_eq!(read_response(&mut buf.as_slice()).unwrap(), big);
+    }
+
+    fn frame_of(text: &str) -> Vec<u8> {
+        let mut f = u32::try_from(text.len()).unwrap().to_le_bytes().to_vec();
+        f.extend(text.as_bytes());
+        f
+    }
+
+    #[test]
+    fn guest_requests_are_larger_but_bounded() {
+        // A guest body of the largest size, full of characters that JSON escapes, still fits.
+        let body = "\"\\\n".repeat(MAX_GUEST_BODY / 3);
+        let req = Request::Guest { body };
+        let mut buf = Vec::new();
+        write_request(&mut buf, &req).unwrap();
+        assert!(buf.len() > MAX_FRAME);
+        assert_eq!(read_request(&mut buf.as_slice()).unwrap(), req);
+        assert_eq!(
+            serde_json::to_string(&Request::Guest { body: "{}".into() }).unwrap(),
+            r#"{"op":"guest","body":"{}"}"#
+        );
+
+        // One byte over the body limit is refused on both sides.
+        let over = Request::Guest {
+            body: "a".repeat(MAX_GUEST_BODY + 1),
+        };
+        assert!(matches!(
+            write_request(&mut Vec::new(), &over),
+            Err(FrameError::TooLarge)
+        ));
+        let text = serde_json::to_string(&over).unwrap();
+        assert!(matches!(
+            read_request(&mut frame_of(&text).as_slice()),
+            Err(FrameError::TooLarge)
+        ));
+        // Other requests keep the 64 KB limit.
+        let iso = Request::ImportIso {
+            drive: "D".into(),
+            iso_path: "x".repeat(MAX_FRAME),
+        };
+        assert!(write_request(&mut Vec::new(), &iso).is_err());
+        let text = serde_json::to_string(&iso).unwrap();
+        assert!(matches!(
+            read_request(&mut frame_of(&text).as_slice()),
+            Err(FrameError::TooLarge)
+        ));
+        // A frame longer than the guest limit is refused before it is read.
+        let mut huge = u32::try_from(MAX_GUEST_REQUEST_FRAME + 1)
+            .unwrap()
+            .to_le_bytes()
+            .to_vec();
+        huge.extend([b' '; 16]);
+        assert!(matches!(
+            read_request(&mut huge.as_slice()),
+            Err(FrameError::TooLarge)
+        ));
+        // Unknown fields; a body that is not a string.
+        for bad in [
+            r#"{"op":"guest","body":"{}","vm":"other"}"#,
+            r#"{"op":"guest","body":{"op":"hello"}}"#,
+            r#"{"op":"guest"}"#,
+        ] {
+            assert!(
+                read_request(&mut frame_of(bad).as_slice()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn guest_answers_and_their_errors() {
+        let big = Response::Guest {
+            body: "x".repeat(MAX_GUEST_ANSWER),
+        };
+        let mut buf = Vec::new();
+        write_response(&mut buf, &big).unwrap();
+        assert_eq!(read_response(&mut buf.as_slice()).unwrap(), big);
+        assert_eq!(guest_answer(big), Ok("x".repeat(MAX_GUEST_ANSWER)));
+        // Raw control characters would make the frame too large: the writer refuses it.
+        let worst = Response::Guest {
+            body: "\u{1}".repeat(MAX_GUEST_ANSWER),
+        };
+        assert!(write_response(&mut Vec::new(), &worst).is_err());
+
+        let fault = Response::Refused {
+            reason: Refusal::Guest(GuestFault::Unreachable),
+        };
+        assert_eq!(
+            serde_json::to_string(&fault).unwrap(),
+            r#"{"result":"refused","reason":{"kind":"guest","detail":"unreachable"}}"#
+        );
+        assert_eq!(
+            guest_answer(fault),
+            Err(GuestCallError::Refused(Refusal::Guest(
+                GuestFault::Unreachable
+            )))
+        );
+        // What a protocol-2 helper answers to a request it can't read.
+        assert_eq!(
+            guest_answer(Response::Refused {
+                reason: Refusal::BadRequest
+            }),
+            Err(GuestCallError::HelperOutdated)
+        );
+        assert_eq!(
+            guest_answer(Response::Done),
+            Err(GuestCallError::Unexpected)
+        );
+    }
+
+    #[test]
+    fn guest_tools_requests_are_closed_and_status_reads_older_helpers() {
+        for (req, text) in [
+            (Request::AttachGuestTools {}, r#"{"op":"attachGuestTools"}"#),
+            (Request::GuestUpdate {}, r#"{"op":"guestUpdate"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&req).unwrap(), text);
+            let mut buf = Vec::new();
+            write_request(&mut buf, &req).unwrap();
+            assert_eq!(read_request(&mut buf.as_slice()).unwrap(), req);
+        }
+        // No path, no file, no VM: nothing can be named.
+        for bad in [
+            r#"{"op":"attachGuestTools","iso":"C:\\x.iso"}"#,
+            r#"{"op":"guestUpdate","exe":"C:\\x.exe"}"#,
+            r#"{"op":"guestUpdate","sha256":"00"}"#,
+        ] {
+            assert!(
+                read_request(&mut frame_of(bad).as_slice()).is_err(),
+                "{bad}"
+            );
+        }
+        // A protocol-3 helper's status has neither new field.
+        let mut old = serde_json::to_value(Status::default()).unwrap();
+        let obj = old.as_object_mut().unwrap();
+        obj.remove("guestSha256");
+        obj.remove("toolsAttached");
+        let st: Status = serde_json::from_value(old).unwrap();
+        assert!(st.guest_sha256.is_empty() && !st.tools_attached);
     }
 
     #[test]
