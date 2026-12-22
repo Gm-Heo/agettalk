@@ -304,8 +304,27 @@ fn claude_code_spinner_words_are_noise() {
     assert!(is_noise("· Combobulating…"));
     assert!(is_noise("* Combobulating…"));
     assert!(!is_noise("* another"));
-    assert!(!is_noise("* two words…"));
+    assert!(is_noise("* Compacting conversation… (0s)"));
+    assert!(!is_noise("* a sentence that goes on and on…"));
     assert!(!is_noise("· a note"));
+}
+
+/// In an agent CLI's room, Claude Code's tip, tool result lines and long rules are left out; the
+/// answer and a real error under a result line stay.
+#[test]
+fn agent_cli_tips_results_and_rules_are_left_out() {
+    let mut t = T::new(20, 80);
+    t.a.set_strip_typed(true);
+    let rule = "\u{2500}".repeat(60);
+    let screen = format!(
+        "The answer\r\n  \u{23bf}  Tip: You haven't used the plugin lately\r\n      and start faster.\r\n\
+         {rule}\r\n  \u{23bf}  Referenced file app\\lib\\home.dart\r\n  \u{23bf}  API Error: 529\r\nKept too\r\n> "
+    );
+    let p = t.feed(0, screen.as_bytes());
+    assert_eq!(
+        outputs(&p)[0].text,
+        "The answer\n  \u{23bf}  API Error: 529\nKept too"
+    );
 }
 
 /// Blocks stay within 32 KiB; what does not fit goes on in the next block, nothing is lost.
