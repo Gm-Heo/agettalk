@@ -301,12 +301,21 @@ fn spinners_and_progress_bars_are_left_out() {
 /// Claude Code's `· Combobulating…` / `* Combobulating…` frames count as noise; bullets do not.
 #[test]
 fn claude_code_spinner_words_are_noise() {
-    assert!(is_noise("· Combobulating…"));
-    assert!(is_noise("* Combobulating…"));
-    assert!(!is_noise("* another"));
-    assert!(is_noise("* Compacting conversation… (0s)"));
-    assert!(!is_noise("* a sentence that goes on and on…"));
-    assert!(!is_noise("· a note"));
+    assert!(is_claude_spinner("· Combobulating…"));
+    assert!(is_claude_spinner("* Combobulating…"));
+    assert!(is_claude_spinner("* Compacting conversation… (0s)"));
+    assert!(!is_claude_spinner("* another"));
+    assert!(!is_claude_spinner("* a sentence that goes on and on…"));
+    assert!(!is_claude_spinner("* two words…"));
+    assert!(!is_claude_spinner("· a note"));
+    // Only the agent CLI room drops them: a list item in a shell room stays.
+    let mut t = T::new(20, 80);
+    let p = t.feed(0, "* Loading…\r\n· Combobulating…\r\n> ".as_bytes());
+    assert_eq!(outputs(&p)[0].text, "* Loading…\n· Combobulating…");
+    let mut t = T::new(20, 80);
+    t.a.set_strip_typed(true);
+    let p = t.feed(0, "Answer\r\n· Combobulating…\r\n> ".as_bytes());
+    assert_eq!(outputs(&p)[0].text, "Answer");
 }
 
 /// In an agent CLI's room, Claude Code's tip, tool result lines and long rules are left out; the
@@ -318,12 +327,12 @@ fn agent_cli_tips_results_and_rules_are_left_out() {
     let rule = "\u{2500}".repeat(60);
     let screen = format!(
         "The answer\r\n  \u{23bf}  Tip: You haven't used the plugin lately\r\n      and start faster.\r\n\
-         {rule}\r\n  \u{23bf}  Referenced file app\\lib\\home.dart\r\n  \u{23bf}  API Error: 529\r\nKept too\r\n> "
+         {rule}\r\n  \u{23bf}  Referenced file app\\lib\\home.dart\r\n  \u{23bf}  API Error: 529\r\n  \u{23bf}  Error: Permission denied\r\nKept too\r\n> "
     );
     let p = t.feed(0, screen.as_bytes());
     assert_eq!(
         outputs(&p)[0].text,
-        "The answer\n  \u{23bf}  API Error: 529\nKept too"
+        "The answer\n  \u{23bf}  API Error: 529\n  \u{23bf}  Error: Permission denied\nKept too"
     );
 }
 

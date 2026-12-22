@@ -861,7 +861,10 @@ impl Assembler {
             .iter()
             .map(|r| r.trim_end())
             // Before the chrome filter: it has to see the status lines.
-            .filter(|r| !(self.strip_typed && status.drops(r)) && !is_screen_chrome(r))
+            .filter(|r| {
+                !(self.strip_typed && (is_claude_spinner(r) || status.drops(r)))
+                    && !is_screen_chrome(r)
+            })
             .filter(|r| !self.is_typed(r, now))
             .collect::<Vec<_>>()
             .join("\n");
@@ -998,7 +1001,8 @@ impl Assembler {
             || self.is_typed(line, now)
             || is_noise(line)
             || only_prompt(line)
-            || (self.strip_typed && (is_long_rule(line) || self.status.drops(line)))
+            || (self.strip_typed
+                && (is_claude_spinner(line) || is_long_rule(line) || self.status.drops(line)))
         {
             return;
         }
@@ -1233,26 +1237,32 @@ pub fn is_noise(line: &str) -> bool {
             return true;
         }
     }
-    // Claude Code's own spinner frames: `· Combobulating…`, `* Combobulating…` (one word, then
-    // an ellipsis). A bullet such as `* item` has no such word, so it stays.
-    if matches!(first, '·' | '*' | '✳') && t.chars().count() <= 80 {
-        if let Some(word) = t[first.len_utf8()..].strip_prefix(' ') {
-            if let Some((verb, tail)) = word.split_once('…') {
-                // `Combobulating…`, `Compacting conversation… (0s)`: up to three words, and
-                // at most a parenthesis after the ellipsis.
-                let tail = tail.trim();
-                if !verb.is_empty()
-                    && verb.split(' ').count() <= 3
-                    && (tail.is_empty() || tail.starts_with('('))
-                {
-                    return true;
-                }
-            }
-        }
-    }
     let bar = t.chars().filter(|c| bar_glyph(*c)).count();
     let visible = t.chars().filter(|c| !c.is_whitespace()).count();
     bar >= 10 && bar * 10 >= visible * 4 && (t.contains('%') || has_fraction(t))
+}
+
+/// Claude Code's own spinner frames: `· Combobulating…`, `* Combobulating…`,
+/// `✳ Compacting conversation… (0s)`: one word (or `Compacting conversation`), an ellipsis and at
+/// most a parenthesis. Used in an agent CLI's room only ([`Assembler::set_strip_typed`]): in a
+/// shell room `* Loading…` may be a list item.
+fn is_claude_spinner(line: &str) -> bool {
+    let t = line.trim();
+    let Some(first) = t.chars().next() else {
+        return false;
+    };
+    if !matches!(first, '·' | '*' | '✳') || t.chars().count() > 80 {
+        return false;
+    }
+    let Some(word) = t[first.len_utf8()..].strip_prefix(' ') else {
+        return false;
+    };
+    let Some((verb, tail)) = word.split_once('…') else {
+        return false;
+    };
+    let tail = tail.trim();
+    (!verb.is_empty() && !verb.contains(' ') || verb == "Compacting conversation")
+        && (tail.is_empty() || tail.starts_with('('))
 }
 
 /// A horizontal rule of an agent CLI's screen (`──────…`, at least 20): not a table border,
@@ -1404,6 +1414,12 @@ const CLI_ERRORS: &[&str] = &[
     "request timeout",
     "api timeout",
     "etimedout",
+    // A tool's failure under a `⎿` result line.
+    "error:",
+    "permission denied",
+    "no such file",
+    "command failed",
+    "exit code",
 ];
 
 fn is_cli_error(line: &str) -> bool {
