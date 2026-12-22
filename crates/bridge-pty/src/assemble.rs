@@ -1237,8 +1237,14 @@ pub fn is_noise(line: &str) -> bool {
     // an ellipsis). A bullet such as `* item` has no such word, so it stays.
     if matches!(first, '·' | '*' | '✳') && t.chars().count() <= 80 {
         if let Some(word) = t[first.len_utf8()..].strip_prefix(' ') {
-            if let Some((verb, _)) = word.split_once('…') {
-                if !verb.is_empty() && !verb.contains(' ') {
+            if let Some((verb, tail)) = word.split_once('…') {
+                // `Combobulating…`, `Compacting conversation… (0s)`: up to three words, and
+                // at most a parenthesis after the ellipsis.
+                let tail = tail.trim();
+                if !verb.is_empty()
+                    && verb.split(' ').count() <= 3
+                    && (tail.is_empty() || tail.starts_with('('))
+                {
                     return true;
                 }
             }
@@ -1316,9 +1322,15 @@ fn status_line(line: &str) -> Option<Status> {
     if lower.ends_with("(ctrl+o to expand)") {
         return Some(Status::Tools);
     }
-    // `⎿ Tip: You haven't used the frontend-design plugin lately…` under the spinner; its
-    // wrapped lines are indented deeper and go with it.
-    if let Some(rest) = lower.strip_prefix(['⎿', '└']) {
+    // `⎿ Tip: You haven't used the frontend-design plugin lately…` under the spinner, and the
+    // tool result lines `⎿ Referenced file …`, `⎿ Read 20 lines`: lines under them that are
+    // indented deeper go with them. A real error stays.
+    if let Some(rest) = lower.strip_prefix('⎿') {
+        if !is_cli_error(rest) {
+            return Some(Status::Tools);
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('└') {
         if rest.trim_start().starts_with("tip:") {
             return Some(Status::Tools);
         }
