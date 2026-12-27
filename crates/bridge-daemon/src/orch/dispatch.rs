@@ -19,8 +19,8 @@
 //!    and the tree's wall budget have no limit by default ([`tasks::UNLIMITED_MS`]): a run ends
 //!    on its result, its owner's stop or cancel, the emergency lock, a revocation, or its lane's
 //!    process exit;
-//! 4. queued tasks, oldest first, within the limits: at most 8 runs in flight
-//!    (`rooms::talk::MAX_RUNNING_LANES`), at most 2 delegated ones (Bridge-wide, inside the 8),
+//! 4. queued tasks, oldest first, within the limits: at most 10 runs in flight
+//!    (`rooms::talk::MAX_RUNNING_LANES`), at most 2 delegated ones (Bridge-wide, inside the 10),
 //!    one per lane, and (delegated) within the tree's wall budget. Each takes its project lock
 //!    (rw; a handoff from its parent, or a wait), then **right before the write** is checked
 //!    again: feature switches, the emergency lock, the target agent and its profile digest, the

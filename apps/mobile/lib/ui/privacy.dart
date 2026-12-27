@@ -159,15 +159,23 @@ class NativeDeviceAuthenticator implements DeviceAuthenticator {
   }
 }
 
-/// 앱 잠금 상태. [locked] 는 백그라운드에 다녀온 뒤 기기 인증으로 풀 때까지, [obscured] 는
+/// 앱 잠금 상태. [locked] 는 백그라운드에 [AppLock.grace] 넘게 다녀온 뒤 기기 인증으로 풀 때까지, [obscured] 는
 /// 앱이 앞에 있지 않은 동안.
 class AppLock extends ChangeNotifier {
-  AppLock({DeviceAuthenticator authenticator = const NativeDeviceAuthenticator()})
-    : _auth = authenticator;
+  AppLock({
+    DeviceAuthenticator authenticator = const NativeDeviceAuthenticator(),
+    this.grace = const Duration(minutes: 30),
+    this._now = DateTime.now,
+  }) : _auth = authenticator;
 
   static const String unlockReason = 'AGETTALK 화면 잠금 해제';
 
   final DeviceAuthenticator _auth;
+
+  /// 백그라운드에 이보다 짧게 다녀오면 인증을 다시 묻지 않는다(2026-12-27 소유자 결정).
+  final Duration grace;
+  final DateTime Function() _now;
+  DateTime? _awayAt;
   bool _locked = false;
   bool _obscured = false;
   bool _authenticating = false;
@@ -190,6 +198,22 @@ class AppLock extends ChangeNotifier {
     if (_obscured == v) return;
     _obscured = v;
     notifyListeners();
+  }
+
+  /// 백그라운드로 갔다. [grace] 가 0 이거나 이미 잠겨 있으면 바로 잠근다.
+  void _leave() {
+    _awayAt ??= _now();
+    if (_locked || grace == Duration.zero) lock();
+  }
+
+  /// 돌아왔다. [grace] 를 넘겼으면(시계가 뒤로 갔어도) 잠그고, 잠기지 않았으면 true.
+  bool _comeBack() {
+    final at = _awayAt;
+    if (at == null) return false;
+    _awayAt = null;
+    final away = _now().difference(at);
+    if (away.isNegative || away >= grace) lock();
+    return !_locked;
   }
 
   void lock() {
@@ -305,6 +329,11 @@ class _PrivacyGuardState extends State<PrivacyGuard> with WidgetsBindingObserver
   void didChangeAppLifecycleState(AppLifecycleState state) {
     switch (state) {
       case AppLifecycleState.resumed:
+        if (_lock._comeBack()) {
+          for (final r in widget.repositories()) {
+            r.unlock();
+          }
+        }
         _lock._setObscured(false);
       case AppLifecycleState.inactive:
         _lock._setObscured(true);
@@ -316,7 +345,7 @@ class _PrivacyGuardState extends State<PrivacyGuard> with WidgetsBindingObserver
           r.lock();
         }
         unawaited(SensitiveClipboard.clearIfOwned());
-        _lock.lock();
+        _lock._leave();
     }
   }
 

@@ -192,6 +192,13 @@ pub(crate) trait Backend: Send + Sync {
     ) -> BoxFut<()> {
         Box::pin(async {})
     }
+    /// SEC-PROF-11 for one execution profile right before a phone starts it: if only its
+    /// vendor's own updater changed its files, it is approved again before the future ends (so
+    /// the start runs the new file). Nothing ends; anything else changes nothing. Default:
+    /// nothing.
+    fn exec_vendor_update(&self, _profile_id: String) -> BoxFut<()> {
+        Box::pin(async {})
+    }
     /// The AI talk group's store (participants, root folder, icons; `bridge.rs` over the store).
     /// Default `None`: the group is not wired and `ai.group.v1` is not announced (fail closed).
     fn talk_store(&self) -> Option<Arc<dyn crate::rooms::talk::TalkStore>> {

@@ -493,7 +493,7 @@ async fn every_failing_stage_leaves_no_room_and_stores_nothing() {
     assert!(r.rooms.get("r").is_none());
     assert_eq!(r.launch.prepares.load(Ordering::SeqCst), 0);
 
-    // On the room's thread: each case its own rig (the start rate is 4 per minute).
+    // On the room's thread: each case its own rig (the start rate is 10 per minute).
     struct Case {
         what: &'static str,
         setup: fn(&Rig),
@@ -1174,18 +1174,31 @@ async fn a_profile_change_ends_its_sessions() {
     assert_eq!(r.persist.count(), 1);
 }
 
-/// SEC-PROF-11: a vendor-update approval waits while a session of the profile runs (it would
-/// end it); `profile_running` says so for that profile only, and no longer once it ended.
+/// SEC-PROF-11 (owner decision 2026-12-27): an approval after the vendor's own update gives the
+/// profile a new digest without `on_profile_changed`. An active session goes on (input is
+/// written, nothing is killed); a start still in progress, validated with the old digest, fails
+/// at its check at `active` (`profile.changed`).
 #[tokio::test]
-async fn vendor_update_waits_for_a_running_session_of_the_profile() {
+async fn a_vendor_update_leaves_a_running_session_of_the_profile() {
     let r = rig(Readiness::UserConfirm);
-    assert!(!r.rooms.profile_running(PROFILE));
     let mut l = live(&r, "r", "a").await;
-    assert!(r.rooms.profile_running(PROFILE));
-    assert!(!r.rooms.profile_running("exec-other"));
-    r.rooms.on_profile_changed(PROFILE);
-    next_where(&mut l.rx, phase_is(Phase::Ended)).await;
-    assert!(!r.rooms.profile_running(PROFILE));
+    let st = r.rooms.create_ai_room(req("r2", "b")).unwrap();
+    let mut rx = st.events;
+    next_where(&mut rx, phase_is(Phase::AwaitingReady)).await;
+    let mut updated = profile(Readiness::UserConfirm);
+    updated.digest = [9; 32];
+    r.profiles.set(Ok(updated));
+    l.h.text("a", "m", "hi").unwrap();
+    next_where(&mut l.rx, delivery_of("m")).await;
+    assert_eq!(l.term.written(), [b"hi\r".to_vec()]);
+    assert_eq!(l.term.kills(), 0);
+    assert_eq!(l.h.phase(), Phase::Active);
+    st.handle.confirm_ready(1).unwrap();
+    assert_eq!(
+        outcome(st.done).await.unwrap_err().code,
+        FailCode::ProfileChanged
+    );
+    assert_eq!(l.h.phase(), Phase::Active);
 }
 
 #[tokio::test]
@@ -1238,8 +1251,8 @@ async fn bridge_shutdown_ends_every_session_and_starts_nothing() {
 
 // ------------------------------------------------------------------------- limits and restart
 
-/// SEC-PROC-05: 4 starts per device per minute (failed ones count), 4 running processes per
-/// device and 8 per Bridge.
+/// SEC-PROC-05: 10 starts per device per minute (failed ones count), 10 running processes per
+/// device and per Bridge.
 #[tokio::test]
 async fn sec_proc_05_process_limit_and_start_rate() {
     let r = rig(Readiness::UserConfirm);
@@ -1250,21 +1263,21 @@ async fn sec_proc_05_process_limit_and_start_rate() {
         outcome(st.done).await.unwrap_err();
     }
     assert_eq!(
-        r.rooms.create_ai_room(req("f9", "a")).unwrap_err(),
+        r.rooms.create_ai_room(req("f99", "a")).unwrap_err(),
         CreateFailed::new(Stage::Validating, FailCode::RateLimited)
     );
     *r.launch.fail_prepare.lock().unwrap() = None;
 
     let mut rooms = Vec::new();
     for d in ["a", "b"] {
-        for i in 0..MAX_PROCESSES_DEVICE {
+        for i in 0..MAX_PROCESSES_BRIDGE / 2 {
             r.clock.advance(Duration::from_secs(60));
             rooms.push(live(&r, &format!("{d}{i}"), d).await);
         }
     }
     r.clock.advance(Duration::from_secs(60));
     assert_eq!(
-        r.rooms.create_ai_room(req("a9", "a")).unwrap_err().code,
+        r.rooms.create_ai_room(req("a99", "a")).unwrap_err().code,
         FailCode::RateLimited
     );
     assert_eq!(

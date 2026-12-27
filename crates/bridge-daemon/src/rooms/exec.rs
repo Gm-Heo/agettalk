@@ -1943,7 +1943,7 @@ mod tests {
             book.plan(&vendor(new.clone()), &|_| false).err(),
             Some(ChangeError::AlreadyExists)
         );
-        // The vendor-update profile is told apart (the running-session check uses it).
+        // The vendor-update profile is told apart (its approval leaves the sessions running).
         assert_eq!(vendor(new.clone()).vendor_update_of(), Some(id.as_str()));
         assert_eq!(
             change(Kind::Reapprove(id.clone()), Some(new), None).vendor_update_of(),

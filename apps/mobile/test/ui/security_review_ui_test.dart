@@ -105,7 +105,7 @@ void main() {
   group('M2 unlock', () {
     Future<AppLock> lockedApp(WidgetTester t, _Auth auth) async {
       _phone(t);
-      final lock = AppLock(authenticator: auth);
+      final lock = AppLock(authenticator: auth, grace: Duration.zero);
       addTearDown(lock.dispose);
       final repo = _repo();
       addTearDown(repo.dispose);
@@ -127,6 +127,39 @@ void main() {
       expect(repo.locked, isTrue);
       return lock;
     }
+
+    testWidgets('back within 30 minutes needs no authentication; later it locks', (t) async {
+      var now = DateTime(2026, 12, 27, 8);
+      final lock = AppLock(now: () => now);
+      addTearDown(lock.dispose);
+      final repo = _repo();
+      addTearDown(repo.dispose);
+      await t.pumpWidget(
+        MaterialApp(
+          builder: (context, child) =>
+              PrivacyGuard(repositories: () => [repo], lock: lock, child: child!),
+          home: const Scaffold(body: Text('home')),
+        ),
+      );
+      Future<void> away(Duration d) async {
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        now = now.add(d);
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await t.pump();
+      }
+
+      await away(const Duration(minutes: 29));
+      expect(lock.locked, isFalse);
+      expect(repo.locked, isFalse);
+      await away(const Duration(minutes: 30));
+      expect(lock.locked, isTrue);
+      expect(repo.locked, isTrue);
+      await t.pump(RoomRepository.backgroundGrace);
+    });
 
     testWidgets('unlock calls device authentication; failure keeps the app locked', (t) async {
       final auth = _Auth(const [
@@ -286,6 +319,45 @@ void main() {
       await t.pump(const Duration(seconds: 1));
       expect(find.byKey(const ValueKey('approval-target')), findsNothing);
       expect(find.text('above the sheet'), findsOneWidget, reason: 'the dialog on top is not popped');
+      expect(result, 'closed');
+      expect(p.state, ApprovalPromptState.declined);
+    });
+
+    testWidgets('a request declined elsewhere (background within the grace) closes the sheet', (t) async {
+      _phone(t);
+      final lock = AppLock();
+      addTearDown(lock.dispose);
+      final repo = _repo();
+      addTearDown(repo.dispose);
+      final p = _prompt();
+      var result = 'open';
+      await t.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => AppLockScope(lock: lock, child: child!),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () async {
+                  await showApprovalSheet(context, repo: repo, prompt: p, roomName: 'app');
+                  result = 'closed';
+                },
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.tap(find.text('open'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 400));
+      expect(find.byKey(const ValueKey('approval-target')), findsOneWidget);
+      // What the rooms' lock does on going to background: the request is declined. The screen
+      // lock stays off (back within 30 minutes).
+      repo.decline(p);
+      await t.pump();
+      await t.pump(const Duration(seconds: 1));
+      expect(lock.locked, isFalse);
+      expect(find.byKey(const ValueKey('approval-target')), findsNothing);
       expect(result, 'closed');
       expect(p.state, ApprovalPromptState.declined);
     });

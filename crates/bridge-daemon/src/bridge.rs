@@ -66,6 +66,12 @@ const AI_SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
 /// How often the AI rooms' history checkpoint is saved in the store when it is due (S7).
 const HISTORY_CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
 
+/// SEC-PROF-11 after a start's identity mismatch: how many more times, and how long apart, a
+/// file that can't be read now (an updater still writing it) is looked at before the profile
+/// is marked (`Ops::exec_room_mismatch`).
+const VENDOR_UNREADABLE_TRIES: u32 = 3;
+const VENDOR_UNREADABLE_AGAIN: Duration = Duration::from_secs(10);
+
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error(transparent)]
@@ -687,6 +693,10 @@ struct Ops {
     /// Per profile, what its last vendor-update check that changed nothing looked at
     /// (`vendor_update::Seen`): the same again is not measured again.
     vendor_seen: Mutex<std::collections::BTreeMap<String, vendor_update::Seen>>,
+    /// **Tests only**: the owner's home folder for the vendor-update checks instead of
+    /// `USERPROFILE`/`HOME` (a test's files stay below its own test root).
+    #[cfg(test)]
+    vendor_home: Mutex<Option<std::path::PathBuf>>,
     pairing_listener: Mutex<Option<PairingListener>>,
     /// The QR of the newest session, for `BridgeHandle::pairing_qr`, until the session leaves
     /// `open` or its listener is stopped. `None` inside if it could not be kept. Wiped on drop.
@@ -1274,7 +1284,6 @@ impl Ops {
         use crate::rooms::ChangeError;
         use crate::rooms::exec::{ExecDone, ExecPlan};
         let admitted = (|| {
-            self.exec_vendor_lane_check(&change)?;
             let write = match self.rooms.exec_plan(&change)? {
                 // A change that needs the owner's word never only tightens: during the lock it
                 // is refused at once, not reviewed first.
@@ -1384,32 +1393,15 @@ impl Ops {
     /// An execution-profile change in memory, then (S6 required (a)) every AI session of that
     /// profile ends: a disable, an update, a reapproval or a mark. After the rooms mutex is
     /// released: the AI rooms read the profiles under it. A change of the folder labels only
-    /// ends nothing (display only, outside the digest).
-    fn exec_apply(&self, write: crate::rooms::exec::ExecWrite) {
+    /// ends nothing (display only, outside the digest), nor does an approval after the vendor's
+    /// own update (`vendor`, SEC-PROF-11, owner decision 2026-12-27): the sessions running were
+    /// started from the old file while it was approved, and go on.
+    fn exec_apply(&self, write: crate::rooms::exec::ExecWrite, vendor: bool) {
         let id = write.profile_id().to_owned();
         let content = write.changes_content();
         self.rooms.exec_apply(write);
-        if content {
+        if content && !vendor {
             self.exec_changed(&id);
-        }
-    }
-
-    /// A session of the profile runs now (`AiRooms::profile_running`); `false` before the AI
-    /// rooms started.
-    fn exec_profile_running(&self, id: &str) -> bool {
-        self.ai().is_some_and(|ai| ai.rooms.profile_running(id))
-    }
-
-    /// SEC-PROF-11: an approval after a vendor's update never ends a running session (it would,
-    /// through [`Self::exec_changed`]): while one of the profile runs it is refused as `Busy`,
-    /// nothing written, and a later check (a list, a start, a mismatch) approves it.
-    fn exec_vendor_lane_check(
-        &self,
-        change: &crate::rooms::exec::ExecChange,
-    ) -> Result<(), crate::rooms::ChangeError> {
-        match change.vendor_update_of() {
-            Some(id) if self.exec_profile_running(id) => Err(crate::rooms::ChangeError::Busy),
-            _ => Ok(()),
         }
     }
 
@@ -1446,8 +1438,45 @@ impl Ops {
         room: String,
         reasons: Vec<bridge_rooms::exec_profile::ReapprovalReason>,
     ) {
+        use bridge_rooms::exec_profile::VENDOR_UPDATE_REASONS;
         use bridge_storage::exec_profiles::ExecStateRecord;
+        // SEC-PROF-11 first, before anything is marked: a difference its vendor's own updater
+        // explains is approved again here, and no session of the profile ends (the start that
+        // found it failed; the next one runs the new file). Files that measure as approved now
+        // (another check approved them meanwhile): what this start compared against is gone,
+        // nothing to mark. A file that can't be read now (its updater still writing it) is
+        // looked at again a few times before it is marked. Anything else is marked as before.
+        // Until then the profile stays approved in memory; a start meanwhile still compares the
+        // files right before its spawn and fails closed.
+        use vendor_update::Vendor;
+        let checked = self.rooms.exec_digest(&id);
+        if reasons.iter().all(|r| VENDOR_UPDATE_REASONS.contains(r)) {
+            let mut tries = 0;
+            loop {
+                match self
+                    .vendor_update_settled(&id, vendor_update::Look::Full)
+                    .await
+                {
+                    Vendor::Approved => return,
+                    Vendor::Current => {
+                        tracing::warn!(profile = %id, room = %room, "an AI room's identity check found a difference, but the files measure as approved now; nothing is marked");
+                        return;
+                    }
+                    Vendor::Unreadable if tries < VENDOR_UNREADABLE_TRIES => {
+                        tries += 1;
+                        tokio::time::sleep(VENDOR_UNREADABLE_AGAIN).await;
+                    }
+                    Vendor::Unreadable | Vendor::Busy | Vendor::No => break,
+                }
+            }
+        }
         let _order = self.rooms.changes.lock().await;
+        // Changed meanwhile (the owner's change, another approval, disabled): what the start
+        // compared against is not the profile any more; its next start checks the files again.
+        if self.rooms.exec_digest(&id) != checked {
+            tracing::info!(profile = %id, room = %room, "an execution profile changed while an identity difference was looked at; nothing is marked");
+            return;
+        }
         let marked = self.rooms.exec_mark(&id, &reasons);
         self.exec_changed(&id);
         let Some((expected, state, saved)) = marked else {
@@ -1513,8 +1542,8 @@ impl Ops {
             ExecPlan::Write(w) => *w,
         };
         self.exec_lock_allows(write.tightening)?;
-        // Again right before the write: a session may have started since admission.
-        self.exec_vendor_lane_check(&change)?;
+        // SEC-PROF-11: an approval after the vendor's own update leaves the sessions running.
+        let vendor = change.vendor_update_of().is_some();
         let note = write.note.clone();
         let result = match write.op.clone() {
             StoreOp::Create(record) => {
@@ -1581,11 +1610,11 @@ impl Ops {
             Ok(()) if locked_out => Err(unknown_after_lock()),
             Err(StoreError::AnchorBehind(_)) if locked_out => Err(unknown_after_lock()),
             Ok(()) => {
-                self.exec_apply(write);
+                self.exec_apply(write, vendor);
                 done(false)
             }
             Err(StoreError::AnchorBehind(_)) => {
-                self.exec_apply(write);
+                self.exec_apply(write, vendor);
                 done(true)
             }
             Err(e) if e.nothing_written() => Err(ChangeError::NotSaved(e.to_string())),
@@ -1593,7 +1622,7 @@ impl Ops {
                 // A disable or a narrowing may be on disk: keep it in effect. A new or loosened
                 // profile stays out until a restart shows what was saved.
                 if write.tightening {
-                    self.exec_apply(write);
+                    self.exec_apply(write, vendor);
                 }
                 tracing::error!(error = %e, "it is unknown whether an execution profile change was saved");
                 Err(ChangeError::SaveUnknown(e.to_string()))
@@ -2572,6 +2601,16 @@ impl crate::rooms::live::Backend for LiveBackend {
         })
     }
 
+    fn exec_vendor_update(&self, profile_id: String) -> crate::rooms::live::BoxFut<()> {
+        let ops = self.0.upgrade();
+        Box::pin(async move {
+            if let Some(ops) = ops {
+                ops.vendor_update_settled(&profile_id, vendor_update::Look::Cheap)
+                    .await;
+            }
+        })
+    }
+
     /// The AI talk group is wired over the store (`ai.group.v1`).
     fn talk_store(&self) -> Option<Arc<dyn crate::rooms::talk::TalkStore>> {
         Some(Arc::new(TalkBackend(self.0.clone())))
@@ -3155,6 +3194,8 @@ impl PreparedBridge {
             vendor_checks: Mutex::new(std::collections::BTreeSet::new()),
             vendor_measure_slots: Arc::new(Semaphore::new(1)),
             vendor_seen: Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(test)]
+            vendor_home: Mutex::new(None),
             pairing_listener: Mutex::new(None),
             pairing_qr: Mutex::new(None),
             network_info: Mutex::new(network_info),
@@ -4023,6 +4064,26 @@ impl BridgeHandle {
     /// SEC-PROF-11 for every CLI profile, on its own task (the PC's profile lists).
     pub(crate) fn exec_vendor_sweep(&self) {
         self.ops.vendor_sweep();
+    }
+
+    /// **Tests only**: the home folder the vendor-update checks use (see `Ops::vendor_home`).
+    #[cfg(test)]
+    pub(crate) fn set_vendor_home_for_test(&self, home: std::path::PathBuf) {
+        *self
+            .ops
+            .vendor_home
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(home);
+    }
+
+    /// **Tests only**: whether any vendor-update check runs now.
+    #[cfg(test)]
+    pub(crate) fn vendor_checks_idle_for_test(&self) -> bool {
+        self.ops
+            .vendor_checks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
     }
 
     /// The identity check of an execution profile against its files now; see

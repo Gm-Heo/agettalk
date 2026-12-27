@@ -142,7 +142,11 @@ class UiHarness {
 
   Widget app() => MaterialApp(
     builder: (context, child) =>
-        PrivacyGuard(repositories: () => [repo], child: child!),
+        PrivacyGuard(
+          repositories: () => [repo],
+          lock: AppLock(grace: Duration.zero),
+          child: child!,
+        ),
     home: RoomScreen(repo: repo, roomId: 'room-1'),
   );
 }
