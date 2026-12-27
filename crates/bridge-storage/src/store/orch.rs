@@ -74,6 +74,26 @@ impl Store {
         self.ready()?;
         self.orch_supported()?;
         let mut next = self.current.state.clone();
+        // SEC-PROF-11: a schedule follows its agent profile only across vendor
+        // auto-approvals, checked here against the profile in the same commit.
+        // A profile that moved on since the caller looked, or is not approved right now (a mark
+        // before its re-approval), is a passing state: the caller tries again later.
+        if let ScheduleOp::FollowVendor { profile_digest, .. } = &op {
+            let s = next.orch.schedules.get(id).ok_or(StoreError::Refused("no such schedule"))?;
+            let p = next
+                .exec_profiles
+                .get(&s.agent_profile_id)
+                .ok_or(StoreError::Refused("the schedule needs a new approval"))?;
+            if p.digest != *profile_digest {
+                return Err(StoreError::Refused(orch::FOLLOW_PROFILE_MOVED));
+            }
+            if p.state != crate::exec_profiles::ExecStateRecord::Approved {
+                return Err(StoreError::Refused(orch::FOLLOW_PROFILE_NOT_APPROVED));
+            }
+            if !p.vendor_followable(&s.profile_digest) {
+                return Err(StoreError::Refused("the schedule needs a new approval"));
+            }
+        }
         let record = orch::apply_schedule(&mut next.orch.schedules, id, expected, op, now_ms)
             .map_err(StoreError::Refused)?;
         self.commit_orch(next, note)?;

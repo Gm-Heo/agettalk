@@ -39,7 +39,7 @@ use bridge_rooms::exec_profile::{
 use bridge_security::rng::sha256;
 use bridge_storage::exec_profiles::{
     ApprovalPolicyRecord, EntryFileRecord, EnvVarRecord, ExecAgentRecord, ExecProfileRecord,
-    ExecProfiles, ExecStateRecord, FileIdRecord, McpAccessRecord, PtySizeRecord,
+    ExecProfiles, ExecStateRecord, FileIdRecord, MAX_VENDOR_FROM, McpAccessRecord, PtySizeRecord,
 };
 use bridge_storage::{AuditEvent, AuditNote};
 use time::OffsetDateTime;
@@ -739,7 +739,26 @@ pub(crate) fn record_of(p: &ExecProfile) -> ExecProfileRecord {
         model: None,
         model_args: None,
         mcp: None,
+        // SEC-PROF-11: none (an owner's write). Only the vendor re-approval sets it.
+        vendor_from: vec![],
     }
+}
+
+/// SEC-PROF-11: the profile's vendor digests after a vendor re-approval from `old` (its digest
+/// before) to `new`: `old` added last, `new` taken out (a CLI put back as it was), the oldest
+/// dropped past [`MAX_VENDOR_FROM`].
+fn vendor_lineage(before: &[[u8; 32]], old: [u8; 32], new: [u8; 32]) -> Vec<[u8; 32]> {
+    let mut v: Vec<[u8; 32]> = before
+        .iter()
+        .copied()
+        .filter(|d| *d != old && *d != new)
+        .collect();
+    if old != new {
+        v.push(old);
+    }
+    let over = v.len().saturating_sub(MAX_VENDOR_FROM);
+    v.drain(..over);
+    v
 }
 
 /// A stored profile as `bridge-rooms` types.
@@ -1248,6 +1267,18 @@ impl ExecBook {
         &self.registry
     }
 
+    /// SEC-PROF-11: the digests the approved profile `id` had before vendor auto-approvals
+    /// since the owner last wrote it (`ExecProfileRecord::vendor_from`). Empty for any other
+    /// profile, and when the stored record is not for the profile's current digest.
+    pub(crate) fn vendor_from(&self, id: &str) -> Vec<[u8; 32]> {
+        match (self.records.get(id), self.registry.current_digest(id)) {
+            (Some(r), Some(d)) if r.digest == d && r.state == ExecStateRecord::Approved => {
+                r.vendor_from.clone()
+            }
+            _ => vec![],
+        }
+    }
+
     /// The phone's `exec.profile.list.result` (S6b) with the **extended** digests: built from
     /// the bare registry by `bridge-rooms`, then each `profileDigest` replaced by the one the
     /// challenges bind. A profile whose digest can't be made is left out (fail closed).
@@ -1518,7 +1549,10 @@ impl ExecBook {
                 let expected = self.stored_digest(id)?;
                 // The agent content (MCP, model, folder policy) stays as it is.
                 next.inner.reapprove(id, spec).map_err(room_error)?;
-                let record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
+                let mut record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
+                // The digest it had before goes on the list a schedule may follow from.
+                let before = &self.records.get(id).ok_or(ChangeError::Internal)?.vendor_from;
+                record.vendor_from = vendor_lineage(before, expected, record.digest);
                 Ok(ExecPlan::Write(Box::new(ExecWrite {
                     op: StoreOp::Update {
                         expected,
@@ -1657,7 +1691,14 @@ impl ExecBook {
                     .get_mut(id)
                     .ok_or(ChangeError::Internal)?
                     .content = content.clone();
-                let record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
+                let mut record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
+                // The owner saved the same content (the same digest): the vendor digests stay.
+                // A changed one is the owner's new content: a schedule needs the owner again.
+                if !changed {
+                    record
+                        .vendor_from
+                        .clone_from(&self.records.get(id).ok_or(ChangeError::Internal)?.vendor_from);
+                }
                 // Never the model name or the template: whether there is one, the policy, and
                 // the MCP permission.
                 let detail = format!(
@@ -1701,7 +1742,11 @@ impl ExecBook {
                 let meta = &meta;
                 let expected = self.stored_digest(id)?;
                 next.agents.get_mut(id).ok_or(ChangeError::Internal)?.meta = meta.clone();
-                let record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
+                let mut record = record_with(&next.get(id).ok_or(ChangeError::Internal)?);
+                // Outside the digest: the vendor digests stay (the store keeps them too).
+                record
+                    .vendor_from
+                    .clone_from(&self.records.get(id).ok_or(ChangeError::Internal)?.vendor_from);
                 // Whether the handle is set (never the handle), the kind, and the icon by its
                 // preset ID or hash prefix (never a path). Only `key=value` pairs: the store
                 // refuses any other form for this event (`check_event_detail`), and then nothing
@@ -1948,6 +1993,127 @@ mod tests {
         assert_eq!(
             change(Kind::Reapprove(id.clone()), Some(new), None).vendor_update_of(),
             None
+        );
+    }
+
+    /// SEC-PROF-11 (schedules follow, 2026-12-27): each vendor re-approval puts the digest the
+    /// profile had before on its record's vendor digests (two in a row here); an agent change
+    /// outside the digest keeps them; an owner's reapproval empties them.
+    #[test]
+    fn vendor_digests_grow_with_vendor_updates_and_reset_on_an_owner_write() {
+        let home = r"\\?\C:\Users\me";
+        let release =
+            |v: &str| format!(r"{home}\.codex\packages\standalone\releases\{v}\bin\codex.exe");
+        let v1 = ExecProfileSpec {
+            requested_path: r"C:\Users\me\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe"
+                .into(),
+            canonical_path: release("0.1.0-x86_64-pc-windows-msvc"),
+            ..spec()
+        };
+        let (mut book, id) = book_with(v1.clone());
+        let d0 = book.records[&id].digest;
+        assert!(book.records[&id].vendor_from.is_empty());
+        let vendor = |s: ExecProfileSpec| {
+            change(Kind::Reapprove(id.clone()), Some(s), None)
+                .into_vendor_update(home.to_owned())
+                .unwrap()
+        };
+        let v2 = ExecProfileSpec {
+            canonical_path: release("0.2.0-x86_64-pc-windows-msvc"),
+            file_sha256: [7; 32],
+            ..v1.clone()
+        };
+        let w = write(book.plan(&vendor(v2.clone()), &|_| false).unwrap());
+        assert!(matches!(&w.op, StoreOp::Update { record, .. } if record.vendor_from == vec![d0]));
+        book.apply(w);
+        let d1 = book.records[&id].digest;
+        assert_ne!(d0, d1);
+        assert_eq!(book.vendor_from(&id), vec![d0]);
+        let v3 = ExecProfileSpec {
+            canonical_path: release("0.3.0-x86_64-pc-windows-msvc"),
+            file_sha256: [8; 32],
+            ..v1.clone()
+        };
+        book.apply(write(book.plan(&vendor(v3.clone()), &|_| false).unwrap()));
+        let d2 = book.records[&id].digest;
+        assert_eq!(book.vendor_from(&id), vec![d0, d1]);
+        // Agent metadata (outside the digest): kept, in memory as in the store.
+        let w = write(
+            book.plan(&ExecChange::icon(id.clone(), None, d2), &|_| false)
+                .unwrap(),
+        );
+        assert!(matches!(w.op, StoreOp::Agent { .. }));
+        book.apply(w);
+        assert_eq!(book.vendor_from(&id), vec![d0, d1]);
+        // The same agent content saved again (same digest): kept.
+        let same = book.registry().get(&id).unwrap().content().clone();
+        let w = write(
+            book.plan(&ExecChange::content(id.clone(), same, d2, None), &|_| false)
+                .unwrap(),
+        );
+        assert!(matches!(&w.op, StoreOp::Update { record, .. } if record.vendor_from == vec![d0, d1]));
+        book.apply(w);
+        assert_eq!(book.vendor_from(&id), vec![d0, d1]);
+        // The owner's changed content (confirmed with the word): emptied.
+        let plan = |c| book.plan(&ExecChange::content(id.clone(), with_model("m-1"), d2, c), &|_| false);
+        let r = review(plan(None).unwrap());
+        let w = write(
+            plan(Some(ExecConfirm {
+                word: r.word.into(),
+                review: r.review,
+            }))
+            .unwrap(),
+        );
+        assert!(matches!(&w.op, StoreOp::Update { record, .. } if record.vendor_from.is_empty()));
+        book.apply(w);
+        assert!(book.vendor_from(&id).is_empty());
+        // Followed again by a vendor update, then marked: none offered while it needs the PC
+        // (the stored list stays for after its approval).
+        let d3 = book.records[&id].digest;
+        let v4 = ExecProfileSpec {
+            canonical_path: release("0.4.0-x86_64-pc-windows-msvc"),
+            file_sha256: [9; 32],
+            ..v1.clone()
+        };
+        book.apply(write(book.plan(&vendor(v4), &|_| false).unwrap()));
+        assert_eq!(book.vendor_from(&id), vec![d3]);
+        book.mark_needs_reapproval(&id, &[ReapprovalReason::FileHashMismatch])
+            .unwrap();
+        assert!(book.vendor_from(&id).is_empty());
+        assert_eq!(book.records[&id].vendor_from, vec![d3]);
+        // The owner's reapproval: empty.
+        let r = review(
+            book.plan(&change(Kind::Reapprove(id.clone()), Some(v3.clone()), None), &|_| false)
+                .unwrap(),
+        );
+        let ok = change(
+            Kind::Reapprove(id.clone()),
+            Some(v3),
+            Some(ExecConfirm {
+                word: r.word.into(),
+                review: r.review,
+            }),
+        );
+        let w = write(book.plan(&ok, &|_| false).unwrap());
+        assert!(matches!(&w.op, StoreOp::Update { record, .. } if record.vendor_from.is_empty()));
+        book.apply(w);
+        assert!(book.vendor_from(&id).is_empty());
+    }
+
+    #[test]
+    fn vendor_lineage_is_bounded_and_drops_the_oldest() {
+        let mut v: Vec<[u8; 32]> = vec![];
+        for i in 0..(MAX_VENDOR_FROM as u8 + 3) {
+            v = vendor_lineage(&v, [i; 32], [i + 1; 32]);
+        }
+        assert_eq!(v.len(), MAX_VENDOR_FROM);
+        assert_eq!(v.first(), Some(&[3; 32]));
+        assert_eq!(v.last(), Some(&[MAX_VENDOR_FROM as u8 + 2; 32]));
+        assert_eq!(vendor_lineage(&[[1; 32]], [2; 32], [2; 32]), vec![[1; 32]]);
+        // A CLI put back as it was: its own digest leaves the list, no duplicate.
+        assert_eq!(
+            vendor_lineage(&[[1; 32], [2; 32]], [3; 32], [2; 32]),
+            vec![[1; 32], [3; 32]]
         );
     }
 

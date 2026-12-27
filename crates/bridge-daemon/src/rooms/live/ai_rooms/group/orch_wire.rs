@@ -811,10 +811,14 @@ impl GroupOrchEnv {
             let first = of_agent.next()?;
             first.enabled || of_agent.any(|p| p.enabled)
         };
-        let (meta, digest) = live.rooms.lock().and_then(|g| {
+        let (meta, digest, vendor_from) = live.rooms.lock().and_then(|g| {
             let v = g.exec.registry().get(agent_id)?;
             let meta = AgentMeta::of(&v);
-            Some((meta, g.exec.registry().current_digest(agent_id)?))
+            Some((
+                meta,
+                g.exec.registry().current_digest(agent_id)?,
+                g.exec.vendor_from(agent_id),
+            ))
         })?;
         let handle = meta.handle.clone()?;
         let mcp = self.profiles.mcp_on(agent_id);
@@ -824,6 +828,7 @@ impl GroupOrchEnv {
             name: meta.name.clone(),
             profile_id: agent_id.to_owned(),
             profile_digest: digest,
+            vendor_from,
             active: enabled && meta.approved && !meta.disabled,
             may_delegate: mcp,
             accepts_delegation: mcp,
@@ -1281,6 +1286,26 @@ impl Live {
             live: Arc::downgrade(self),
         }
         .origin(caller)
+    }
+
+    /// **Tests only**: [`OrchEnv::agent`] of the [`GroupOrchEnv`] the orchestrator and the
+    /// scheduler see (MCP flags off). `None` before `enable_orchestration`.
+    pub(crate) fn orch_agent_for_test(
+        self: &Arc<Self>,
+        agent_id: &str,
+    ) -> Option<crate::orch::AgentInfo> {
+        struct Off;
+        impl McpProfileFlags for Off {
+            fn mcp_on(&self, _: &str) -> bool {
+                false
+            }
+        }
+        GroupOrchEnv {
+            live: Arc::downgrade(self),
+            gate: self.orch_wire()?.gate().clone(),
+            profiles: Arc::new(Off),
+        }
+        .agent(agent_id)
     }
 
     /// **Tests only**: one [`GroupSchedSink`] publish over this `Live`.

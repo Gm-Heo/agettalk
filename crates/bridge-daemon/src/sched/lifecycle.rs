@@ -30,6 +30,7 @@ use bridge_storage::AuditNote;
 use bridge_storage::orchestration::{ScheduleOp, ScheduleRecord, ScheduleState};
 use serde_json::{Value, json};
 
+use super::engine::Follow;
 use super::model::{self, CardCtx};
 use super::ports::PortError;
 use super::{KIND_CARD, KIND_CARD_UPDATE, KIND_STATE, SchedError, Scheduler};
@@ -468,9 +469,19 @@ impl Scheduler {
             return Err(SchedError::Conflict);
         }
         let now = self.now_ms();
-        let live_ok = self
-            .env
-            .agent(&rec.agent_profile_id)
+        // A profile changed only by vendor auto-approvals is followed first (SEC-PROF-11).
+        let agent = self.env.agent(&rec.agent_profile_id);
+        let rec = match &agent {
+            Some(a) if a.profile_digest != rec.profile_digest => {
+                match self.follow_vendor(&rec, a, now).await {
+                    Follow::Followed(r) => *r,
+                    Follow::Later => return Err(SchedError::StoreUnavailable),
+                    Follow::Refused => rec,
+                }
+            }
+            _ => rec,
+        };
+        let live_ok = agent
             .is_some_and(|a| a.profile_digest == rec.profile_digest)
             && self
                 .env

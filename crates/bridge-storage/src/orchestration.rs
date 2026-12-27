@@ -636,6 +636,13 @@ impl ScheduleRecord {
 /// Every schedule, by id.
 pub type Schedules = BTreeMap<String, ScheduleRecord>;
 
+/// [`ScheduleOp::FollowVendor`] refused because the agent profile's digest is not the one the
+/// caller gave (it changed since the caller read it): try again with the profile as it is.
+pub const FOLLOW_PROFILE_MOVED: &str = "the agent profile has changed";
+/// [`ScheduleOp::FollowVendor`] refused because the agent profile is not approved right now (an
+/// identity mark before its re-approval): try again later; nothing runs meanwhile.
+pub const FOLLOW_PROFILE_NOT_APPROVED: &str = "the agent profile is not approved";
+
 /// A change of a schedule's state ([`apply_schedule`]). Every change names the state the caller
 /// saw; another one is `"the schedule has changed"` (compare and set).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -662,6 +669,18 @@ pub enum ScheduleOp {
     /// `active` or `paused` -> `needs_reapproval` (the profile digest or the project folder
     /// changed, design §11.1).
     RequireReapproval,
+    /// `active` or `paused` stays as it is, bound to the agent profile's new digest
+    /// `profile_digest`, with `approved_digest` the digest of the same definition under it
+    /// (SEC-PROF-11: the profile only changed by vendor auto-approvals). Who approved it and
+    /// when stay. The store checks in the same commit that the agent profile has the digest
+    /// `profile_digest` and may be followed from the schedule's digest
+    /// (`ExecProfileRecord::vendor_followable`), and that the schedule's approval covered the
+    /// definition as it is (the caller gives `was`, its approved digest).
+    FollowVendor {
+        was: [u8; 32],
+        profile_digest: [u8; 32],
+        approved_digest: [u8; 32],
+    },
     /// `active` stays `active` with a new next fire time (missed fires, a clock jump).
     Reschedule { next_due_utc_ms: i64 },
     /// Any state but `ended` -> `ended` (final).
@@ -792,6 +811,20 @@ pub(crate) fn apply_schedule(
         (S::Active | S::Paused, ScheduleOp::RequireReapproval) => {
             next.state = S::NeedsReapproval;
             next.next_due_utc_ms = None;
+        }
+        (
+            S::Active | S::Paused,
+            ScheduleOp::FollowVendor {
+                was,
+                profile_digest,
+                approved_digest,
+            },
+        ) => {
+            if r.approved_digest != Some(was) {
+                return Err("the schedule has changed");
+            }
+            next.profile_digest = profile_digest;
+            next.approved_digest = Some(approved_digest);
         }
         (S::Active, ScheduleOp::Reschedule { next_due_utc_ms }) => {
             next.next_due_utc_ms = Some(next_due_utc_ms);

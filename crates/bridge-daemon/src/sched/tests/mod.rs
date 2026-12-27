@@ -1554,6 +1554,188 @@ async fn pc_changes_are_audited_and_resume_only_widens_with_a_scheduler() {
     assert!(all.is_empty());
 }
 
+/// SEC-PROF-11 (owner decision 2026-12-27): a profile changed only by vendor auto-approvals
+/// (two in a row here) is followed: still active, bound to the new digest with the digest of
+/// the same definition under it, audited, and it fires on time without a new signature.
+#[tokio::test]
+async fn a_vendor_update_of_the_profile_is_followed() {
+    let w = world(seoul_0250());
+    let old = seed_daily(&w, "sch-1", "03:00", "Asia/Seoul");
+    {
+        let mut d = w.env.d();
+        let a = d.agents.get_mut(AGENT).unwrap();
+        a.profile_digest = [8; 32];
+        a.vendor_from = vec![[7; 32], DIGEST];
+    }
+    w.clock.advance_to(seoul_0300());
+    let k = "2025-01-02T03:00@Asia/Seoul";
+    assert_eq!(w.tick().await.fired, vec![("sch-1".to_owned(), k.to_owned())]);
+    let rec = w.store.rec("sch-1");
+    assert_eq!(rec.state, ScheduleState::Active);
+    assert_eq!(rec.profile_digest, [8; 32]);
+    assert_eq!(rec.approved_digest, Some(model::stored_digest(&rec)));
+    assert_ne!(rec.approved_digest, old.approved_digest);
+    // Who approved it and when stay; nothing else of the definition changed.
+    assert_eq!(rec.approved_by, old.approved_by);
+    assert_eq!(rec.approved_at_ms, old.approved_at_ms);
+    assert_eq!(rec.project_file_id, old.project_file_id);
+    let notes = w.store.d().notes.clone();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].event, bridge_storage::AuditEvent::ScheduleChanged);
+    let detail = notes[0].detail.clone().unwrap();
+    assert_eq!(
+        detail,
+        format!(
+            "schedule=sch-1 change=vendor_followed profile={AGENT} from={} to={} defFrom={} \
+             defTo={} by=bridge",
+            model::hex(&DIGEST),
+            model::hex(&[8; 32]),
+            model::hex(&old.approved_digest.unwrap()),
+            model::hex(&rec.approved_digest.unwrap()),
+        )
+    );
+    assert!(bridge_storage::check_event_detail(
+        notes[0].event,
+        Some(&detail)
+    ));
+    // After a restart (the store's record is what counts) a further update is followed too.
+    let w = w.restart();
+    {
+        let mut d = w.env.d();
+        let a = d.agents.get_mut(AGENT).unwrap();
+        a.profile_digest = [6; 32];
+        a.vendor_from = vec![[7; 32], DIGEST, [8; 32]];
+    }
+    w.tick().await;
+    let rec = w.store.rec("sch-1");
+    assert_eq!(rec.state, ScheduleState::Active);
+    assert_eq!(rec.profile_digest, [6; 32]);
+}
+
+/// An owner's change of the profile (its vendor digests are then empty), or a digest that is
+/// not one of them, still needs a new approval.
+#[tokio::test]
+async fn an_owner_change_of_the_profile_still_needs_reapproval() {
+    let w = world(seoul_0250());
+    seed_daily(&w, "sch-1", "03:00", "Asia/Seoul");
+    seed_daily(&w, "sch-2", "03:00", "Asia/Seoul");
+    let mut r = w.store.rec("sch-2");
+    r.profile_digest = [5; 32];
+    r.approved_digest = Some(model::stored_digest(&r));
+    w.store.put(r);
+    {
+        let mut d = w.env.d();
+        let a = d.agents.get_mut(AGENT).unwrap();
+        a.profile_digest = [8; 32];
+        // sch-1's DIGEST is not on the list (an owner's write emptied it since).
+        a.vendor_from = vec![[5; 32]];
+    }
+    // sch-3: approved for another definition than the one stored: never followed.
+    seed_daily(&w, "sch-3", "03:00", "Asia/Seoul");
+    let mut r = w.store.rec("sch-3");
+    r.profile_digest = [5; 32];
+    r.approved_digest = Some([1; 32]);
+    w.store.put(r);
+    w.clock.advance_to(seoul_0300());
+    let fired = w.tick().await.fired;
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].0, "sch-2");
+    assert_eq!(w.store.rec("sch-1").state, ScheduleState::NeedsReapproval);
+    assert_eq!(w.store.rec("sch-1").profile_digest, DIGEST);
+    assert_eq!(w.store.rec("sch-2").state, ScheduleState::Active);
+    assert_eq!(w.store.rec("sch-3").state, ScheduleState::NeedsReapproval);
+    assert_eq!(w.store.rec("sch-3").profile_digest, [5; 32]);
+    assert_eq!(w.store.d().notes.len(), 1);
+}
+
+/// A passing state of the profile is never a lasting `needs_reapproval`: the store saying the
+/// profile moved on since it was read, or is not approved right now (a mark before its
+/// re-approval), or the profile not offered at all (marked), fires nothing and is looked at
+/// again on the next tick. An owner's change seen then still needs a new approval.
+#[tokio::test]
+async fn a_passing_profile_state_is_tried_again_and_a_real_change_still_needs_reapproval() {
+    use bridge_storage::orchestration::{FOLLOW_PROFILE_MOVED, FOLLOW_PROFILE_NOT_APPROVED};
+    let w = world(seoul_0250());
+    seed_daily(&w, "sch-1", "03:00", "Asia/Seoul");
+    seed_daily(&w, "sch-2", "03:00", "Asia/Seoul");
+    {
+        let mut d = w.env.d();
+        let a = d.agents.get_mut(AGENT).unwrap();
+        a.profile_digest = [8; 32];
+        a.vendor_from = vec![DIGEST];
+    }
+    w.store
+        .d()
+        .follow_refusals
+        .extend([FOLLOW_PROFILE_MOVED, FOLLOW_PROFILE_NOT_APPROVED]);
+    w.clock.advance_to(seoul_0300());
+    assert!(w.tick().await.fired.is_empty(), "not fired meanwhile");
+    for id in ["sch-1", "sch-2"] {
+        let r = w.store.rec(id);
+        assert_eq!(r.state, ScheduleState::Active, "{id}");
+        assert_eq!(r.profile_digest, DIGEST, "{id}");
+    }
+    assert!(w.store.d().notes.is_empty());
+    // Not offered (the profile is marked): nothing changes either.
+    let agent = w.env.d().agents.remove(AGENT).unwrap();
+    w.clock.advance(MIN);
+    assert!(w.tick().await.fired.is_empty());
+    assert_eq!(w.store.rec("sch-1").state, ScheduleState::Active);
+    // Approved again by the vendor check: followed, and the missed time is handled as before.
+    w.env.d().agents.insert(AGENT.into(), agent.clone());
+    w.clock.advance(MIN);
+    w.tick().await;
+    assert_eq!(w.store.rec("sch-1").profile_digest, [8; 32]);
+    assert_eq!(w.store.rec("sch-1").state, ScheduleState::Active);
+    // Then the owner's change (the list emptied): a new approval, as always.
+    {
+        let mut d = w.env.d();
+        let a = d.agents.get_mut(AGENT).unwrap();
+        a.profile_digest = [9; 32];
+        a.vendor_from = vec![];
+    }
+    w.clock.advance(MIN);
+    w.tick().await;
+    assert_eq!(w.store.rec("sch-1").state, ScheduleState::NeedsReapproval);
+}
+
+/// Another binding still counts after the follow: a changed folder needs a new approval.
+#[tokio::test]
+async fn a_followed_schedule_keeps_its_other_bindings() {
+    let w = world(seoul_0250());
+    seed_daily(&w, "sch-1", "03:00", "Asia/Seoul");
+    {
+        let mut d = w.env.d();
+        let a = d.agents.get_mut(AGENT).unwrap();
+        a.profile_digest = [8; 32];
+        a.vendor_from = vec![DIGEST];
+        d.projects.get_mut(PROJECT).unwrap().file_id = "fid-2".into();
+    }
+    w.clock.advance_to(seoul_0300());
+    assert!(w.tick().await.fired.is_empty());
+    let rec = w.store.rec("sch-1");
+    assert_eq!(rec.state, ScheduleState::NeedsReapproval);
+    assert_eq!(rec.project_file_id, FILE_ID);
+}
+
+/// A paused schedule follows on resume, without a new signature.
+#[tokio::test]
+async fn a_paused_schedule_resumes_across_a_vendor_update() {
+    let w = world(seoul_0250());
+    seed_daily(&w, "sch-1", "03:00", "Asia/Seoul");
+    w.s.pause("sch-1", "dev-1").await.unwrap();
+    {
+        let mut d = w.env.d();
+        let a = d.agents.get_mut(AGENT).unwrap();
+        a.profile_digest = [8; 32];
+        a.vendor_from = vec![DIGEST];
+    }
+    let r = w.s.resume("sch-1", "dev-1").await.unwrap();
+    assert_eq!(r.state, ScheduleState::Active);
+    assert_eq!(r.profile_digest, [8; 32]);
+    assert_eq!(r.approved_digest, Some(model::stored_digest(&r)));
+}
+
 /// A changed profile makes a PC resume `needs_reapproval` (approved on the phone only); the
 /// move is not audited as a resume.
 #[tokio::test]
