@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use super::tests::{TestDir, device, exec_record, note, now, open, open_err};
 use super::*;
+use crate::exec_profiles::{ExecProfileRecord, ExecStateRecord};
 use crate::orchestration::tests::{T0, approve, draft, registration, standing, standing_use};
 use crate::orchestration::{
     CliVerifiedVersionRecord, CursorAdvance, DRAFT_TTL_MS, MAX_ACTIVE_SCHEDULES, McpRegMode,
@@ -186,6 +187,99 @@ fn schedule_changes_are_compare_and_set() {
     assert_eq!(last.detail.as_deref(), Some("schedule=sch-a change=ended"));
     s.remove_schedule("sch-a", None).unwrap();
     assert!(s.schedules().is_empty());
+}
+
+/// SEC-PROF-11: a schedule follows its profile's new digest only when the profile's record (in
+/// the same commit) has that digest and lists the schedule's digest among its vendor digests,
+/// and the schedule's approval is the one the caller saw. The audit entry is in the commit; both
+/// survive a restart.
+#[test]
+fn a_schedule_follows_only_a_vendor_update_of_its_profile() {
+    let (d, mut s) = setup();
+    active(&mut s, "sch-a");
+    let follow = |to: u8, was: u8| ScheduleOp::FollowVendor {
+        was: [was; 32],
+        profile_digest: [to; 32],
+        approved_digest: [0xbb; 32],
+    };
+    let apply = |s: &mut Store, op| s.apply_schedule("sch-a", ScheduleState::Active, op, T0, None);
+    let refused = Err(StoreError::Refused("the schedule needs a new approval"));
+    // The profile has not changed.
+    assert_eq!(apply(&mut s, follow(0x11, 0xaa)), refused);
+    // An owner's update (no vendor digests).
+    let owner = ExecProfileRecord {
+        digest: [0x22; 32],
+        ..exec_record("exec-1")
+    };
+    let updated = note(AuditEvent::ExecProfileUpdated, "profile=exec-1");
+    s.update_exec_profile([0x11; 32], owner, updated.clone())
+        .unwrap();
+    assert_eq!(apply(&mut s, follow(0x22, 0xaa)), refused);
+    // A vendor update from the schedule's digest.
+    let vendor = ExecProfileRecord {
+        digest: [0x33; 32],
+        vendor_from: vec![[0x22; 32], [0x11; 32]],
+        ..exec_record("exec-1")
+    };
+    s.update_exec_profile([0x22; 32], vendor, updated).unwrap();
+    // Not the profile's digest now (it moved on): a passing state, told apart.
+    assert_eq!(
+        apply(&mut s, follow(0x22, 0xaa)),
+        Err(StoreError::Refused(crate::orchestration::FOLLOW_PROFILE_MOVED))
+    );
+    // Marked (not approved right now): a passing state too.
+    let mark = note(AuditEvent::ExecIdentityMismatch, "profile=exec-1");
+    s.set_exec_profile_state(
+        "exec-1",
+        [0x33; 32],
+        ExecStateRecord::NeedsReapproval,
+        vec!["file_hash_mismatch".into()],
+        mark,
+    )
+    .unwrap();
+    assert_eq!(
+        apply(&mut s, follow(0x33, 0xaa)),
+        Err(StoreError::Refused(crate::orchestration::FOLLOW_PROFILE_NOT_APPROVED))
+    );
+    let approved = note(AuditEvent::ExecProfileApproved, "profile=exec-1");
+    s.set_exec_profile_state("exec-1", [0x33; 32], ExecStateRecord::Approved, vec![], approved)
+        .unwrap();
+    let generation = s.current.index.generation;
+    // Another approval than the stored one.
+    assert_eq!(
+        apply(&mut s, follow(0x33, 0xcc)),
+        Err(StoreError::Refused("the schedule has changed"))
+    );
+    assert_eq!(s.current.index.generation, generation, "nothing written");
+    let audited = note(
+        AuditEvent::ScheduleChanged,
+        "schedule=sch-a change=vendor_followed by=bridge",
+    );
+    let r = s
+        .apply_schedule(
+            "sch-a",
+            ScheduleState::Active,
+            follow(0x33, 0xaa),
+            T0,
+            Some(audited),
+        )
+        .unwrap();
+    assert_eq!(r.state, ScheduleState::Active);
+    assert_eq!(r.profile_digest, [0x33; 32]);
+    assert_eq!(r.approved_digest, Some([0xbb; 32]));
+    assert_eq!(r.approved_by.as_deref(), Some("dev-a"));
+    let last = s.audit_log(1).unwrap().pop().unwrap();
+    assert_eq!(
+        last.detail.as_deref(),
+        Some("schedule=sch-a change=vendor_followed by=bridge")
+    );
+    drop(s);
+    let (s, l) = open(&d.0);
+    assert_eq!(s.schedules()["sch-a"], r);
+    assert_eq!(
+        l.exec_profiles["exec-1"].vendor_from,
+        vec![[0x22; 32], [0x11; 32]]
+    );
 }
 
 /// The fire fence, step 1: the cursor moves only from where the caller saw it; a conflict

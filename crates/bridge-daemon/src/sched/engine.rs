@@ -18,9 +18,12 @@ use bridge_rooms::schedule::{self, AttemptFailure, Decision, Due, Recurrence};
 use bridge_rooms::tasks::{DelegationError, LockError, TaskState};
 use bridge_storage::history::{OccurrenceClaim, OccurrenceOutcome, TASK_KEEP_MS};
 use bridge_storage::orchestration::{
-    ConditionKind, CursorAdvance, ScheduleOp, ScheduleRecord, ScheduleState, Schedules,
+    ConditionKind, CursorAdvance, FOLLOW_PROFILE_MOVED, FOLLOW_PROFILE_NOT_APPROVED, ScheduleOp,
+    ScheduleRecord, ScheduleState, Schedules,
 };
+use bridge_storage::{AuditEvent, AuditNote};
 use serde_json::json;
+use time::OffsetDateTime;
 
 use super::model::{self, OccurrenceNote};
 use super::ports::PortError;
@@ -28,7 +31,18 @@ use super::{
     KIND_CARD_UPDATE, KIND_CLOCK, KIND_OCCURRENCE, KIND_STATE, MIN_WAKE, ON_TIME_GRACE_MS,
     SAFETY_TICK, Scheduler, Watch,
 };
-use crate::orch::{Caller, OrchError, Origin, TaskSpec};
+use crate::orch::{AgentInfo, Caller, OrchError, Origin, TaskSpec};
+
+/// What [`Scheduler::follow_vendor`] did.
+#[derive(Debug)]
+pub(super) enum Follow {
+    /// Bound to the profile's digest now (the new record).
+    Followed(Box<ScheduleRecord>),
+    /// Not a vendor-only change, or the store refused it: the owner approves it again.
+    Refused,
+    /// The store did not answer: tried again on the next tick.
+    Later,
+}
 
 /// What one tick did (for the loop and the tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,6 +362,80 @@ impl Scheduler {
         }
     }
 
+    /// SEC-PROF-11 (owner decision 2026-12-27): the active or paused schedule `rec`, bound to
+    /// a digest its agent profile had before vendor auto-approvals only (`agent.vendor_from`),
+    /// is bound to the profile's digest now, with the digest of the same definition under it
+    /// as its approved digest, and an audit entry in the same commit. Only when its approval
+    /// covered the definition exactly as stored (so only the profile digest differs); the store
+    /// checks the profile's record again. Who approved it and when stay; its other bindings
+    /// (folder, permissions, content, tzdb) are checked as before.
+    pub(super) async fn follow_vendor(
+        &self,
+        rec: &ScheduleRecord,
+        agent: &AgentInfo,
+        now: i64,
+    ) -> Follow {
+        if agent.profile_digest == rec.profile_digest
+            || !agent.vendor_from.contains(&rec.profile_digest)
+        {
+            return Follow::Refused;
+        }
+        let was = model::stored_digest(rec);
+        if rec.approved_digest != Some(was) {
+            return Follow::Refused;
+        }
+        let approved_digest =
+            model::definition_digest(rec, &agent.profile_digest, &rec.project_file_id);
+        let op = ScheduleOp::FollowVendor {
+            was,
+            profile_digest: agent.profile_digest,
+            approved_digest,
+        };
+        let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(now) * 1_000_000)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        // The profile digests and the schedule's definition digests, before and after.
+        let note = AuditNote {
+            at,
+            event: AuditEvent::ScheduleChanged,
+            device_id: None,
+            detail: Some(format!(
+                "schedule={} change=vendor_followed profile={} from={} to={} defFrom={} \
+                 defTo={} by=bridge",
+                rec.id,
+                rec.agent_profile_id,
+                model::hex(&rec.profile_digest),
+                model::hex(&agent.profile_digest),
+                model::hex(&was),
+                model::hex(&approved_digest),
+            )),
+        };
+        match self
+            .store
+            .apply_schedule_noted(&rec.id, rec.state, op, now, Some(note))
+            .await
+        {
+            Ok(r) => {
+                tracing::info!(schedule = %rec.id, profile = %rec.agent_profile_id,
+                    "schedule follows a vendor re-approval of its profile");
+                Follow::Followed(Box::new(r))
+            }
+            // A passing state of the profile (it moved on since it was read, or a mark waits
+            // for its re-approval): not fired meanwhile, looked at again on the next tick, when
+            // a real change (an owner's write empties the list) needs the owner as always.
+            Err(PortError::Refused(why))
+                if why == FOLLOW_PROFILE_MOVED || why == FOLLOW_PROFILE_NOT_APPROVED =>
+            {
+                tracing::debug!(schedule = %rec.id, refusal = why, "schedule follow later");
+                Follow::Later
+            }
+            Err(PortError::Refused(why)) => {
+                tracing::info!(schedule = %rec.id, refusal = why, "schedule not followed");
+                Follow::Refused
+            }
+            Err(PortError::NotSaved | PortError::Unknown) => Follow::Later,
+        }
+    }
+
     async fn require_reapproval(&self, rec: &ScheduleRecord, reason: &str, now: i64) {
         if let Ok(r) = self
             .store
@@ -514,9 +602,23 @@ impl Scheduler {
         let Some(project) = self.env.project(&rec.project_name) else {
             return;
         };
-        if agent.profile_digest != rec.profile_digest {
-            return self.require_reapproval(rec, "profile_changed", now).await;
-        }
+        // A profile changed only by vendor auto-approvals is followed (SEC-PROF-11); any other
+        // change needs the owner again.
+        let followed;
+        let rec = if agent.profile_digest == rec.profile_digest {
+            rec
+        } else {
+            match self.follow_vendor(rec, &agent, now).await {
+                Follow::Followed(r) => {
+                    followed = *r;
+                    &followed
+                }
+                Follow::Later => return,
+                Follow::Refused => {
+                    return self.require_reapproval(rec, "profile_changed", now).await;
+                }
+            }
+        };
         if project.file_id != rec.project_file_id {
             return self.require_reapproval(rec, "project_changed", now).await;
         }

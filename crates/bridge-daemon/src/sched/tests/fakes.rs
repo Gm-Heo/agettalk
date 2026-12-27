@@ -134,6 +134,7 @@ impl FakeEnv {
             name: "Codex".into(),
             profile_id: AGENT.into(),
             profile_digest: DIGEST,
+            vendor_from: vec![],
             active: true,
             may_delegate: true,
             accepts_delegation: true,
@@ -222,6 +223,8 @@ pub(crate) struct StoreData {
     /// `set_retry` calls, and whether they fail (nothing saved).
     pub(crate) retry_writes: usize,
     pub(crate) fail_retry_writes: bool,
+    /// The next `FollowVendor` is refused this way (the real store's check of the profile).
+    pub(crate) follow_refusals: std::collections::VecDeque<&'static str>,
 }
 
 #[derive(Default)]
@@ -334,6 +337,11 @@ impl SchedStore for FakeStore {
     ) -> PortFuture<'a, Result<ScheduleRecord, PortError>> {
         use ScheduleState as S;
         let mut d = self.d();
+        let refusal = if matches!(op, ScheduleOp::FollowVendor { .. }) {
+            d.follow_refusals.pop_front()
+        } else {
+            None
+        };
         let r = (|| {
             let r = d
                 .schedules
@@ -391,6 +399,24 @@ impl SchedStore for FakeStore {
                 }
                 (S::Active, ScheduleOp::Reschedule { next_due_utc_ms }) => {
                     n.next_due_utc_ms = Some(next_due_utc_ms);
+                }
+                // The real store also checks the agent profile's record in the same commit.
+                (
+                    S::Active | S::Paused,
+                    ScheduleOp::FollowVendor {
+                        was,
+                        profile_digest,
+                        approved_digest,
+                    },
+                ) => {
+                    if let Some(why) = refusal {
+                        return Err(PortError::Refused(why));
+                    }
+                    if r.approved_digest != Some(was) {
+                        return Err(PortError::Refused("the schedule has changed"));
+                    }
+                    n.profile_digest = profile_digest;
+                    n.approved_digest = Some(approved_digest);
                 }
                 (S::Draft | S::Active | S::Paused | S::NeedsReapproval, ScheduleOp::End) => {
                     n.state = S::Ended;

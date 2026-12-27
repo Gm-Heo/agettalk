@@ -36,7 +36,8 @@
 //! limits and end when a run reported `conditionMet` (condition `condition_met` only); a wall clock that moved against the monotonic clock by more than 2 minutes
 //! ([`bridge_rooms::schedule::clock_drift`]) stops that tick's fires, skips what the jump passed
 //! and publishes `schedule.clock`; a changed profile digest, project file id or tzdb marker ⇒
-//! `needs_reapproval`. Nothing fires while the PC or the Bridge is off, and nothing is caught up
+//! `needs_reapproval`, except a profile digest changed only by vendor auto-approvals, which is
+//! followed (SEC-PROF-11, SEC-SCHED-08; `engine::Scheduler::follow_vendor`). Nothing fires while the PC or the Bridge is off, and nothing is caught up
 //! except by `once_on_return`.
 //!
 //! # Lifecycle (P4c)

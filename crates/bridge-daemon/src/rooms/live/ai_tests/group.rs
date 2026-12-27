@@ -2442,6 +2442,37 @@ async fn lane_sessions_reach_the_store_late_and_again() {
     assert_eq!(s.saved("lane-1"), None);
 }
 
+/// SEC-PROF-11 (schedules follow, 2026-12-27): the agent the orchestrator and the scheduler see
+/// carries its profile's vendor digests from the book; none once the profile needs the PC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_orchestrator_sees_the_vendor_digests_of_an_approved_profile() {
+    let g = group_rig_n(2, |r| r.vendor_from = vec![[0x5a; 32], [0x5b; 32]]).await;
+    let _gid = group(&g).await;
+    let stores = crate::rooms::live::ai_rooms::OrchStartup {
+        task_store: Some(Arc::new(crate::orch::tests::fakes::FakeStore::default())
+            as Arc<dyn crate::orch::TaskStore>),
+        sched_store: Some(Arc::new(crate::sched::tests::fakes::FakeStore::default())
+            as Arc<dyn crate::sched::ports::SchedStore>),
+        ..Default::default()
+    };
+    assert!(g.r.live.enable_orchestration(stores).await);
+    let a = g.r.live.orch_agent_for_test(&g.a1).unwrap();
+    assert_eq!(a.vendor_from, vec![[0x5a; 32], [0x5b; 32]]);
+    // Marked (needs the PC): not offered at all, so nothing is followed meanwhile.
+    assert!(
+        g.r.live
+            .rooms
+            .exec_mark(&g.a1, &[ReapprovalReason::FileHashMismatch])
+            .is_some()
+    );
+    assert!(g.r.live.orch_agent_for_test(&g.a1).is_none());
+    // The other agent, still approved, keeps its list.
+    assert_eq!(
+        g.r.live.orch_agent_for_test(&g.a2).unwrap().vendor_from,
+        vec![[0x5a; 32], [0x5b; 32]]
+    );
+}
+
 /// SEC-PROF-11 (owner decision 2026-12-27): a phone's `participant.start` asks for the
 /// vendor-update check of the agent first. A profile that needed the PC only because its CLI
 /// updated itself starts at once; one the check does not approve is still

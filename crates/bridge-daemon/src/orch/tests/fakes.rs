@@ -531,6 +531,7 @@ pub(crate) fn agent(id: &str, handle: &str, n: u8) -> AgentInfo {
         name: format!("Agent {handle}"),
         profile_id: format!("prof-{handle}"),
         profile_digest: [n; 32],
+        vendor_from: vec![],
         active: true,
         may_delegate: true,
         accepts_delegation: true,

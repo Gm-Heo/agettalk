@@ -435,6 +435,45 @@ pub struct ExecProfileRecord {
     /// The daemon recomputes it at load and refuses a profile whose digest differs.
     #[serde(with = "hex_bytes")]
     pub digest: [u8; 32],
+    /// SEC-PROF-11: the digests this profile had before each vendor auto-approval since the
+    /// owner last wrote its content (oldest first, at most [`MAX_VENDOR_FROM`], without
+    /// duplicates, never `digest` itself). Outside the digest. Only the Bridge's vendor
+    /// re-approval adds one; every owner write of the content (create, update, reapprove, a
+    /// changed agent content) leaves it empty. A schedule approved under one of them follows
+    /// the profile to `digest` (`ScheduleOp::FollowVendor`); any other digest needs the owner
+    /// again. Left out when empty (a record without it has none).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "hex_list"
+    )]
+    pub vendor_from: Vec<[u8; 32]>,
+}
+
+/// At most this many digests in [`ExecProfileRecord::vendor_from`] (the oldest go first).
+pub const MAX_VENDOR_FROM: usize = 32;
+
+/// A list of digests as lowercase hex; when present, not empty (left out instead).
+mod hex_list {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error, ser::SerializeSeq};
+
+    pub fn serialize<S: Serializer>(v: &[[u8; 32]], s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(v.len()))?;
+        for d in v {
+            seq.serialize_element(&crate::rooms::hex(d))?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 32]>, D::Error> {
+        let v = Vec::<String>::deserialize(d)?;
+        if v.is_empty() {
+            return Err(D::Error::custom("vendor_from is left out when empty"));
+        }
+        v.iter()
+            .map(|t| super::unhex(t).ok_or_else(|| D::Error::custom("bad hex")))
+            .collect()
+    }
 }
 
 impl ExecProfileRecord {
@@ -516,6 +555,20 @@ impl ExecProfileRecord {
             // As `check_agent_content`: off is the field left out, so a stored one is on (and
             // `rw` never without `on`).
             && self.mcp.is_none_or(|m| m.on)
+            && self.vendor_from.len() <= MAX_VENDOR_FROM
+            && !self.vendor_from.contains(&self.digest)
+            && self
+                .vendor_from
+                .iter()
+                .enumerate()
+                .all(|(i, d)| !self.vendor_from[..i].contains(d))
+    }
+
+    /// Whether a schedule approved under `from` may follow this profile to its digest: it is
+    /// approved and `from` is one of the digests it had before vendor auto-approvals since the
+    /// owner last wrote it (SEC-PROF-11).
+    pub fn vendor_followable(&self, from: &[u8; 32]) -> bool {
+        self.state == ExecStateRecord::Approved && self.vendor_from.contains(from)
     }
 
     fn agent_ok(&self) -> bool {
@@ -714,7 +767,60 @@ pub(crate) mod tests {
             state: ExecStateRecord::Approved,
             reapproval_reasons: vec![],
             digest: [0x11; 32],
+            vendor_from: vec![],
         }
+    }
+
+    #[test]
+    fn vendor_digests_have_one_form_and_bounds() {
+        let p = exec_profile("exec-1");
+        // None: left out, as every record written before it existed.
+        assert!(!serde_json::to_string(&p).unwrap().contains("vendor_from"));
+        let with = ExecProfileRecord {
+            vendor_from: vec![[1; 32], [2; 32]],
+            ..p.clone()
+        };
+        assert!(with.well_formed_strict());
+        let json = serde_json::to_string(&with).unwrap();
+        assert!(json.contains(&format!(
+            r#""vendor_from":["{}","{}"]"#,
+            "01".repeat(32),
+            "02".repeat(32)
+        )));
+        let back: ExecProfileRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, with);
+        assert!(with.vendor_followable(&[1; 32]));
+        assert!(!with.vendor_followable(&[3; 32]));
+        // Only an approved profile is followed.
+        let marked = ExecProfileRecord {
+            state: ExecStateRecord::NeedsReapproval,
+            reapproval_reasons: vec!["file_hash_mismatch".into()],
+            ..with.clone()
+        };
+        assert!(!marked.vendor_followable(&[1; 32]));
+        // `[]` is not a second form of none.
+        let empty = json.replace(
+            &format!(r#""vendor_from":["{}","{}"]"#, "01".repeat(32), "02".repeat(32)),
+            r#""vendor_from":[]"#,
+        );
+        assert!(serde_json::from_str::<ExecProfileRecord>(&empty).is_err());
+        // No duplicate, never its own digest, at most MAX_VENDOR_FROM.
+        for bad in [
+            vec![[1; 32], [1; 32]],
+            vec![p.digest],
+            (0..=MAX_VENDOR_FROM).map(|i| [i as u8 + 0x40; 32]).collect(),
+        ] {
+            let r = ExecProfileRecord {
+                vendor_from: bad,
+                ..p.clone()
+            };
+            assert!(!r.well_formed_strict());
+        }
+        let max = ExecProfileRecord {
+            vendor_from: (0..MAX_VENDOR_FROM).map(|i| [i as u8 + 0x40; 32]).collect(),
+            ..p
+        };
+        assert!(max.well_formed_strict());
     }
 
     #[test]

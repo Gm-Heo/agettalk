@@ -694,7 +694,9 @@ pub enum AuditEvent {
     McpStaticTokenChanged,
     /// The PC owner paused, resumed or deleted an AI talk group schedule (P4e, PROTOCOL §13.6
     /// "admin side"). `detail`: `schedule=<id> change=paused|resumed|deleted by=pc`. Never the
-    /// instruction.
+    /// instruction. Also the Bridge binding a schedule to its agent profile's new digest after a
+    /// vendor auto-approval (SEC-PROF-11): `schedule=<id> change=vendor_followed profile=<id>
+    /// from=<hex> to=<hex> defFrom=<hex> defTo=<hex> by=bridge` (profile, then definition digests).
     ScheduleChanged,
     /// A phone attachment was written to a chat room's folder (design `attachments.md` §5.2).
     /// `detail`: `room=<id> kind=<kind> bytes=<N> sha256=<hex>`. Never a name or a path.

@@ -150,6 +150,10 @@ pub struct AgentInfo {
     pub profile_id: String,
     /// The profile's current extended digest.
     pub profile_digest: [u8; 32],
+    /// The digests the profile had before vendor auto-approvals since the owner last wrote it
+    /// (SEC-PROF-11, `ExecProfileRecord::vendor_from`). Only a schedule follows across them
+    /// (`sched`); a waiting task's approval still goes stale (SEC-DLG-06).
+    pub vendor_from: Vec<[u8; 32]>,
     /// Invited, enabled, profile approved.
     pub active: bool,
     /// May ask other agents for work (delegation permission of the caller side).
