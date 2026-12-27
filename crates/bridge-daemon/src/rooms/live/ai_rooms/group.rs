@@ -79,6 +79,10 @@ const FANOUTS_MAX: usize = 64;
 /// is dropped by the tick (each target's delivery fails, see `sweep_fanouts`), so a lost item
 /// can never fill [`FANOUTS_MAX`] and starve `message.send`.
 const FANOUT_TTL: Duration = Duration::from_secs(180);
+/// How long `participant.start` waits for the SEC-PROF-11 check it set off (a measurement of
+/// a large CLI may take longer): past it the start goes on with the profile as it is, and the
+/// check, on its own task, still finishes (the next start sees its approval).
+const VENDOR_START_WAIT: Duration = Duration::from_secs(10);
 /// What is kept of a delivered text for the signal's echo check: its last
 /// `MAX_WINDOW_BYTES`, all `bridge_pty::signals::detect_signal` looks at (so the check is the
 /// same as with the whole text). A digest or a head would break it (it matches the output's
@@ -464,7 +468,8 @@ pub(crate) struct GroupLive {
     /// `image.get` parts per device ([`crate::rooms::talk::IMAGE_PARTS_PER_MINUTE`]).
     image_gets: Mutex<IconLimit>,
     /// `participant.start` one at a time (B7): the lane look-up, the running count, the lane's
-    /// creation and its start are one step, so two starts never make two lanes or a ninth.
+    /// creation and its start are one step, so two starts never make two lanes or one over
+    /// `MAX_RUNNING_LANES`.
     starts: tokio::sync::Mutex<()>,
     /// Counts root changes (B8): a start that saw another value before its spawn is ended.
     root_epoch: AtomicU64,
@@ -3294,6 +3299,20 @@ impl AiLive {
         let Some(store) = self.talk() else {
             return error(RoomError::NotImplemented.code(), c);
         };
+        // SEC-PROF-11: a profile whose CLI only updated itself is approved again first, so this
+        // start runs the new file instead of `profile.reapproval_required` or a failed identity
+        // check. Only for an enabled participant (checked again below), and before the one-start
+        // lock. The check runs on its own task, never cancelled; this start waits for it at most
+        // `VENDOR_START_WAIT`. Nothing ends; anything else changes nothing.
+        if self
+            .member(&x.room_id, &x.agent_id)
+            .is_some_and(|p| p.enabled)
+        {
+            let check = self
+                .runtime
+                .spawn(live.backend.exec_vendor_update(x.agent_id.clone()));
+            let _ = tokio::time::timeout(VENDOR_START_WAIT, check).await;
+        }
         // One start at a time, to its end (B7).
         let _one = self.group.starts.lock().await;
         // A root change from here on ends this start (B8).

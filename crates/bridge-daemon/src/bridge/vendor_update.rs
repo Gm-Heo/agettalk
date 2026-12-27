@@ -17,17 +17,23 @@
 //! `change=auto_reapprove reason=vendor_update`), then memory. One check per profile at a time
 //! ([`Ops::vendor_checks`]). Approved and measured the same: nothing is written.
 //!
-//! Never while a session of the profile runs (the approval would end it): checked before
-//! measuring and again under `Rooms::changes` right before the write; the profile is left as it
-//! is, and a later trigger approves it once the session ended.
+//! Running sessions of the profile go on (owner decision 2026-12-27): they were started from
+//! the old file while it was approved, and the approval changes nothing they hold (their MCP
+//! tokens are bound to the lane session, not to the digest). Only a start still in progress
+//! fails at its next check of the digest (`profile.changed`; started again, it runs the new
+//! file). Every other change of a profile still ends its sessions.
 //!
 //! A check that changed nothing (refused, the same file) remembers what it looked at
-//! ([`Seen`]); while that stays the same the profile is not measured again.
+//! ([`Seen`]); while that stays the same the profile is not measured again ([`Look::Cheap`]).
 //!
 //! When: at the Bridge's start and when the PC lists the profiles or reads an agent's MCP state
 //! (on its own task, never awaited by the answer; [`Look::Cheap`]: measured only if the
-//! requested path now resolves elsewhere or the size changed), and right after an identity check
-//! marked a profile ([`Look::Full`]).
+//! requested path now resolves elsewhere or the size changed); right before a phone starts an
+//! agent's lane (on its own task, waited for at most 10 seconds, [`Look::Cheap`], so the start
+//! runs the new file at once); when a start's identity check found a difference, **before** the
+//! profile is marked ([`Look::Full`]: approved, nothing is marked and no session ends; a file
+//! that can't be read now is looked at again a few times; otherwise marked as before); and right
+//! after an identity check marked a profile ([`Look::Full`]).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -48,8 +54,26 @@ pub(crate) enum Look {
     /// An `approved` profile is measured only when its requested path resolves to another path
     /// or its file has another size now (metadata only, nothing hashed otherwise).
     Cheap,
-    /// Measured: an identity check just found a difference.
+    /// Measured, whatever an earlier check remembered ([`Seen`]): an identity check just found
+    /// a difference.
     Full,
+}
+
+/// What a check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Vendor {
+    /// Approved again now (a vendor update).
+    Approved,
+    /// Approved, and its files measure as approved now ([`Look::Full`] only): nothing to do.
+    Current,
+    /// Another check of the profile runs now.
+    Busy,
+    /// A file could not be read or measured in time now (an updater still writing it, a lock):
+    /// nothing changed, nothing remembered; looking again later may approve it.
+    Unreadable,
+    /// Anything else: not a vendor update, nothing to approve, or not now (the lock, no slot,
+    /// a store error); nothing changed.
+    No,
 }
 
 /// Takes the profile out of [`Ops::vendor_checks`] when its check ends, however it ends.
@@ -105,6 +129,8 @@ enum Checked {
     Measured(ExecChange, String, Seen),
     /// Nothing to approve; what was looked at, to remember (`None`: already remembered).
     Unchanged(Option<Seen>),
+    /// A file could not be read now (`FileUnreadable`): nothing remembered.
+    Unreadable,
 }
 
 /// The same path, as the platform spells canonical paths (Windows: without `\\?\`, any case).
@@ -161,24 +187,42 @@ impl Ops {
         });
     }
 
-    /// The check of one profile (see the module docs). Returns whether it was approved again.
+    /// The check of one profile (see the module docs), on the triggers that do not wait.
+    /// Returns whether it was approved again.
     pub(super) async fn vendor_update(self: &Arc<Self>, id: &str, look: Look) -> bool {
+        self.vendor_check(id, look, false).await == Vendor::Approved
+    }
+
+    /// The check of one profile for a trigger that waits for its outcome (a phone's start, a
+    /// start's identity mismatch): waits for the checks' slot, and for another check of the
+    /// same profile to end before it looks itself (each at most [`MEASURE_LIMIT`]). Never
+    /// [`Vendor::Busy`] unless that wait ran out.
+    pub(super) async fn vendor_update_settled(self: &Arc<Self>, id: &str, look: Look) -> Vendor {
+        let until = tokio::time::Instant::now() + MEASURE_LIMIT;
+        loop {
+            match self.vendor_check(id, look, true).await {
+                Vendor::Busy if tokio::time::Instant::now() < until => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                v => return v,
+            }
+        }
+    }
+
+    /// The check itself. `wait`: the checks' slot is waited for (else taken only if free).
+    async fn vendor_check(self: &Arc<Self>, id: &str, look: Look, wait: bool) -> Vendor {
         let Some((spec, state)) = self.rooms.exec_spec_state(id) else {
-            return false;
+            return Vendor::No;
         };
         if !eligible(&spec, &state) {
-            return false;
+            return Vendor::No;
         }
-        // Never while a session of it runs: the approval would end it (owner decision). Nothing
-        // is remembered; the next list, start or mismatch after it ended checks again.
-        if self.exec_profile_running(id) {
-            return false;
-        }
-        let Some(home) = crate::admin::mcp_reg::default_home() else {
-            return false;
+        // A session of the profile may run: the approval leaves it running (module docs).
+        let Some(home) = self.vendor_home() else {
+            return Vendor::No;
         };
         let Some(digest) = self.rooms.exec_digest(id) else {
-            return false;
+            return Vendor::No;
         };
         {
             let mut set = match self.vendor_checks.lock() {
@@ -186,19 +230,30 @@ impl Ops {
                 Err(p) => p.into_inner(),
             };
             if !set.insert(id.to_owned()) {
-                return false;
+                return Vendor::Busy;
             }
         }
         let _in_flight = InFlight {
             ops: self,
             id: id.to_owned(),
         };
-        // The checks' own slot (the owner's measurements keep theirs); taken: next time.
-        let Ok(slot) = self.vendor_measure_slots.clone().try_acquire_owned() else {
-            return false;
+        // The checks' own slot (the owner's measurements keep theirs); taken: next time, or
+        // waited for.
+        let slots = self.vendor_measure_slots.clone();
+        let slot = if wait {
+            match tokio::time::timeout(MEASURE_LIMIT, slots.acquire_owned()).await {
+                Ok(Ok(slot)) => slot,
+                _ => return Vendor::No,
+            }
+        } else {
+            match slots.try_acquire_owned() {
+                Ok(slot) => slot,
+                Err(_) => return Vendor::No,
+            }
         };
         let approved = state == ExecProfileState::Approved;
         let cheap = look == Look::Cheap && approved;
+        let full = look == Look::Full;
         let cancel = Arc::new(AtomicBool::new(false));
         let (stored, request_id, give_up) = (spec.clone(), id.to_owned(), cancel.clone());
         let before = state.clone();
@@ -206,7 +261,7 @@ impl Ops {
         let task = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let seen = Seen::now(digest, &stored, &before);
-            if ops.vendor_seen_get(&request_id).as_ref() == Some(&seen) {
+            if !full && ops.vendor_seen_get(&request_id).as_ref() == Some(&seen) {
                 return Checked::Unchanged(None);
             }
             if cheap && !looks_changed(&stored) {
@@ -230,6 +285,8 @@ impl Ops {
             };
             match measure(request, Some(stored), &give_up) {
                 Ok(change) => Checked::Measured(change, home, seen),
+                // Being written (an updater mid-way) or locked: not remembered, looked at again.
+                Err(ChangeError::FileUnreadable) => Checked::Unreadable,
                 Err(_) => Checked::Unchanged(Some(seen)),
             }
         });
@@ -239,42 +296,63 @@ impl Ops {
                 if let Some(seen) = seen {
                     self.vendor_seen_set(id, seen);
                 }
-                return false;
+                return Vendor::No;
             }
-            Ok(Err(_)) => return false,
+            Ok(Ok(Checked::Unreadable)) => return Vendor::Unreadable,
+            Ok(Err(_)) => return Vendor::No,
             Err(_) => {
                 cancel.store(true, Ordering::Relaxed);
-                return false;
+                return Vendor::Unreadable;
             }
         };
         // Nothing changed: nothing to approve.
         if approved && change.measured() == Some(&spec) {
             self.vendor_seen_set(id, seen);
-            return false;
+            return if full { Vendor::Current } else { Vendor::No };
         }
         let Some(change) = change.into_vendor_update(home) else {
-            return false;
+            return Vendor::No;
         };
         match self.exec_change(change).await {
             Ok(ExecDone::Changed { .. }) => {
                 tracing::info!(profile = %id, change = "auto_reapprove", reason = "vendor_update", "an execution profile was approved again after its vendor's own update");
-                true
+                Vendor::Approved
             }
-            Ok(ExecDone::Review(_)) => false,
+            Ok(ExecDone::Review(_)) => Vendor::No,
             // The rule refused it, or nothing to approve: the same again is not measured again.
             Err(e @ (ChangeError::InvalidProfile | ChangeError::AlreadyExists)) => {
-                if matches!(e, ChangeError::InvalidProfile) {
+                let current = matches!(e, ChangeError::AlreadyExists);
+                if !current {
                     tracing::info!(profile = %id, "an execution profile's files changed, but not only by its vendor's update; it needs the PC's approval");
                 }
                 self.vendor_seen_set(id, seen);
-                false
+                // Approved meanwhile as it measures now (another change in between).
+                if current && full {
+                    Vendor::Current
+                } else {
+                    Vendor::No
+                }
             }
-            // A session runs (`Busy`), the lock, a shutdown, a store error: next time.
+            // The lock, a shutdown, a store error: next time.
             Err(e) => {
                 tracing::debug!(profile = %id, error = %e, "the approval after a vendor's update waits");
-                false
+                Vendor::No
             }
         }
+    }
+
+    /// The owner's home folder (`USERPROFILE`/`HOME`; a test's own one when it set one).
+    fn vendor_home(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(h) = self
+            .vendor_home
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Some(h);
+        }
+        crate::admin::mcp_reg::default_home()
     }
 
     fn vendor_seen_get(&self, id: &str) -> Option<Seen> {

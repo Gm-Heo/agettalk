@@ -152,6 +152,11 @@ struct Fake {
     #[allow(clippy::type_complexity)]
     on_audit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     mismatches: Mutex<Vec<(String, String, Vec<ReapprovalReason>)>>,
+    /// The profiles `exec_vendor_update` was asked about, in order.
+    vendor_checks: Mutex<Vec<String>>,
+    /// Set: the next `exec_vendor_update` loads these records (as an approval after the
+    /// vendor's own update would leave the profiles).
+    vendor_approves: Mutex<Option<ExecProfiles>>,
     /// The AI talk group's store (`group` tests); `None`: the group is not wired.
     talk: Mutex<Option<Arc<group::FakeTalk>>>,
 }
@@ -237,6 +242,18 @@ impl Backend for FakeBackend {
                 .lock()
                 .unwrap()
                 .push((profile_id, room_id, reasons));
+        })
+    }
+    fn exec_vendor_update(&self, profile_id: String) -> BoxFut<()> {
+        let (fake, rooms) = (self.fake.clone(), self.rooms.clone());
+        Box::pin(async move {
+            fake.vendor_checks.lock().unwrap().push(profile_id);
+            let approve = fake.vendor_approves.lock().unwrap().take();
+            if let Some(records) = approve
+                && let Some(mut g) = rooms.lock()
+            {
+                g.exec = ExecBook::load(records, &|_| false);
+            }
         })
     }
     fn talk_store(&self) -> Option<Arc<dyn crate::rooms::talk::TalkStore>> {
@@ -3805,6 +3822,152 @@ mod real {
         let e = next(&mut rx, |e| e.kind == "session.ended").await;
         assert_eq!(e.payload["reason"], "identity");
         assert_eq!(e.payload["generation"], 3);
+        tokio::time::timeout(T * 6, h.shutdown()).await.unwrap();
+    }
+
+    /// SEC-PROF-11 through the real bridge (owner decision 2026-12-27): the CLI is replaced in
+    /// place below the home folder while a session of it runs (a vendor's update). Another
+    /// room's start fails its identity check; that difference is a vendor update, so the
+    /// profile is approved again (audited `auto_reapprove`), nothing is marked and the running
+    /// session goes on (it still answers); the next start runs the new file. An owner's
+    /// reapproval still ends the sessions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_vendor_update_keeps_the_session_and_an_owner_reapproval_ends_it() {
+        use bridge_storage::AuditEvent;
+        let root = TestRoot::new();
+        let home = root.join("home");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        let exe = bin.join("agettalk-pty-fixture.exe");
+        std::fs::copy(fixture(), &exe).unwrap();
+        let h = start(&root).await;
+        h.set_vendor_home_for_test(home.clone());
+        h.seed_device(owner(DA)).await.unwrap();
+        let ExecOutcome::Created(profile) = exec(
+            &h,
+            ExecRequest::Create {
+                input: input(&root, &exe, "Fixture"),
+                confirm: None,
+            },
+        )
+        .await
+        else {
+            panic!("not created")
+        };
+        let l = live(&h);
+        let (_guard, mut rx) = l.register(DA);
+        let create = |name: &str, crid: &str| {
+            l.handle(
+                &owner(DA),
+                br#"{"type":"room.create"}"#,
+                RoomFrame {
+                    kind: "room.create".into(),
+                    payload: json!({"profileId": profile, "name": name}),
+                },
+                None,
+                crid,
+            )
+            .unwrap()
+        };
+        let active_in = |room: String| {
+            move |e: &ServerEvent| {
+                e.kind == "room.state"
+                    && e.room_id.as_deref() == Some(room.as_str())
+                    && e.payload["phase"] == "active"
+            }
+        };
+        let ev = create("one", "c-1");
+        assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
+        let one = ev.payload["roomId"].as_str().unwrap().to_owned();
+        next(&mut rx, active_in(one.clone())).await;
+        let approved_before = h
+            .audit_log(100)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.event == AuditEvent::ExecProfileApproved)
+            .count();
+
+        // The vendor's update: the running file renamed, a new one in its place.
+        std::fs::rename(&exe, bin.join("old.exe")).unwrap();
+        std::fs::copy(fixture(), &exe).unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&exe).unwrap();
+            f.write_all(&[0]).unwrap();
+        }
+        // A second room's start compares the files and fails; the vendor check approves.
+        let ev = create("two", "c-2");
+        let failed = if ev.kind == "room.create.failed" {
+            ev
+        } else {
+            next(&mut rx, |e| e.kind == "room.create.failed").await
+        };
+        assert_eq!(failed.payload["code"], "exec.identity", "{:?}", failed.payload);
+        let mut log = Vec::new();
+        for _ in 0..300 {
+            log = h.audit_log(100).await.unwrap();
+            let approved = log
+                .iter()
+                .filter(|e| e.event == AuditEvent::ExecProfileApproved)
+                .count();
+            if approved > approved_before && h.vendor_checks_idle_for_test() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let detail = format!("profile={profile} change=auto_reapprove reason=vendor_update");
+        assert!(
+            log.iter().any(|e| e.event == AuditEvent::ExecProfileApproved
+                && e.detail.as_deref() == Some(detail.as_str())),
+            "{log:?}"
+        );
+        assert!(
+            !log.iter().any(|e| e.event == AuditEvent::ExecIdentityMismatch),
+            "nothing is marked: {log:?}"
+        );
+        // The running session goes on: it still answers.
+        let ai_cmd = |kind: &str, payload: Value, crid: &str| {
+            let raw = serde_json::to_vec(&json!({"protocolVersion": 1, "eventId": "e",
+                "type": kind, "clientRequestId": crid, "payload": payload}))
+            .unwrap();
+            let p = parse_client_frame(&raw).unwrap();
+            l.ai_command(&owner(DA), &raw, p.command, None, crid)
+                .unwrap()
+        };
+        let sent = ai_cmd(
+            "message.send",
+            json!({"roomId": one, "text": "still"}),
+            "c-3",
+        );
+        assert_eq!(sent.kind, "message.accepted", "{:?}", sent.payload);
+        next(&mut rx, |e| {
+            e.kind == "screen.snapshot"
+                && e.room_id.as_deref() == Some(one.as_str())
+                && e.payload["rows"].to_string().contains("got:still")
+        })
+        .await;
+        // The next start runs the new file.
+        let ev = create("three", "c-4");
+        assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
+        let three = ev.payload["roomId"].as_str().unwrap().to_owned();
+        next(&mut rx, active_in(three)).await;
+
+        // The owner's reapproval ends the sessions of the profile, the first one included.
+        exec_confirmed(
+            &h,
+            ExecRequest::Reapprove {
+                id: profile.clone(),
+                confirm: None,
+            },
+        )
+        .await;
+        let e = next(&mut rx, |e| {
+            e.kind == "session.ended" && e.room_id.as_deref() == Some(one.as_str())
+        })
+        .await;
+        assert_eq!(e.payload["reason"], "identity");
         tokio::time::timeout(T * 6, h.shutdown()).await.unwrap();
     }
 

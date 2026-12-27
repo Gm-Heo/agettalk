@@ -19,9 +19,9 @@ use super::types::FailCode;
 
 pub const MAX_ROOMS_BRIDGE: usize = 256;
 pub const MAX_ROOMS_DEVICE: usize = 16;
-pub const MAX_PROCESSES_BRIDGE: usize = 8;
-pub const MAX_PROCESSES_DEVICE: usize = 4;
-pub const STARTS_PER_MINUTE: usize = 4;
+pub const MAX_PROCESSES_BRIDGE: usize = 10;
+pub const MAX_PROCESSES_DEVICE: usize = 10;
+pub const STARTS_PER_MINUTE: usize = 10;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// The rooms the store holds now (all kinds), as the caller counts them.
@@ -188,41 +188,36 @@ mod tests {
         Arc::new(Mutex::new(AiLimits::new()))
     }
 
-    /// SEC-PROC-05 (pure part): 4 processes per device, 8 per Bridge, released on drop.
+    /// SEC-PROC-05 (pure part): 10 processes per device and per Bridge, released on drop.
     #[test]
     fn sec_proc_05_process_limits() {
         let l = shared();
         let t = Instant::now();
         let mut slots = Vec::new();
-        for i in 0..4 {
+        for i in 0..MAX_PROCESSES_DEVICE as u32 {
             // Spread over time so that the start rate does not refuse first.
             let at = t + RATE_WINDOW * i;
             slots.push(ProcessSlot::take(&l, "a", at).unwrap());
         }
-        let late = t + RATE_WINDOW * 10;
-        assert_eq!(
-            ProcessSlot::take(&l, "a", late).unwrap_err(),
-            FailCode::RateLimited
-        );
-        for _ in 0..4 {
-            slots.push(ProcessSlot::take(&l, "b", late).unwrap());
+        let late = t + RATE_WINDOW * 20;
+        for device in ["a", "c"] {
+            assert_eq!(
+                ProcessSlot::take(&l, device, late).unwrap_err(),
+                FailCode::RateLimited
+            );
         }
-        assert_eq!(
-            ProcessSlot::take(&l, "c", late).unwrap_err(),
-            FailCode::RateLimited
-        );
-        assert_eq!(lock(&l).running(), 8);
+        assert_eq!(lock(&l).running(), MAX_PROCESSES_BRIDGE);
         slots.pop();
-        assert_eq!(lock(&l).running_of("b"), 3);
+        assert_eq!(lock(&l).running_of("a"), MAX_PROCESSES_DEVICE - 1);
         ProcessSlot::take(&l, "c", late).unwrap();
     }
 
-    /// SEC-PROC-05 (pure part): 4 starts per device per minute, failed ones included.
+    /// SEC-PROC-05 (pure part): 10 starts per device per minute, failed ones included.
     #[test]
     fn sec_proc_05_start_rate() {
         let l = shared();
         let t = Instant::now();
-        for _ in 0..4 {
+        for _ in 0..STARTS_PER_MINUTE {
             drop(ProcessSlot::take(&l, "a", t).unwrap());
         }
         assert_eq!(

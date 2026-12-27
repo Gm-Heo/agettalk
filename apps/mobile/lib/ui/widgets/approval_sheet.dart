@@ -106,6 +106,7 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
   void initState() {
     super.initState();
     PrivacyChannel.retainSecure();
+    widget.repo.addListener(_onRepo);
     WidgetsBinding.instance.addPostFrameCallback((_) => _afterLayout());
     _tick = Timer.periodic(const Duration(milliseconds: 500), (_) {
       if (!mounted) return;
@@ -155,6 +156,12 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
     if (_lock?.locked ?? false) _close(false);
   }
 
+  /// 이 요청이 더는 기다리지 않으면(백그라운드에서 거절됨, 만료, 무효) 시트를 닫는다. 30분 유예
+  /// 안에 돌아오면 화면 잠금은 없지만, 백그라운드로 갈 때 이미 거절된 요청이다.
+  void _onRepo() {
+    if (widget.prompt.state != ApprovalPromptState.waiting) _close(false);
+  }
+
   void _close(bool approved) {
     if (_closing || !mounted) return;
     _closing = true;
@@ -166,6 +173,7 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
     _tick?.cancel();
     _dwell?.cancel();
     _lock?.removeListener(_onLock);
+    widget.repo.removeListener(_onRepo);
     PrivacyChannel.releaseSecure();
     super.dispose();
   }

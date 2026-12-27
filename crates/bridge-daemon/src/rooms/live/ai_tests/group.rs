@@ -1362,14 +1362,14 @@ async fn the_seventh_participant_is_refused() {
     assert_eq!(g.talk.participants.lock().unwrap().len(), 6);
 }
 
-/// At most 8 running lanes on the Bridge: 8 start (two devices, 4 processes each, in two chat
-/// rooms), the ninth (a third device) is `room.limit` before anything is made or started.
+/// At most 10 running lanes on the Bridge: 10 start (three devices, in two chat
+/// rooms), the eleventh is `room.limit` before anything is made or started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_ninth_running_lane_is_refused() {
+async fn the_eleventh_running_lane_is_refused() {
     const C: &str = "dev-c";
-    assert_eq!(crate::rooms::talk::MAX_RUNNING_LANES, 8);
+    assert_eq!(crate::rooms::talk::MAX_RUNNING_LANES, 10);
     assert_eq!(crate::rooms::MAX_LANES + 1, 64);
-    let g = group_rig_n(5, |_| {}).await;
+    let g = group_rig_n(6, |_| {}).await;
     let (_ga, mut rx) = g.r.live.register(A);
     let gid = group(&g).await;
     for (i, a) in g.agents.iter().enumerate().skip(2) {
@@ -1384,7 +1384,7 @@ async fn the_ninth_running_lane_is_refused() {
     }
     // A second room with the same agents: one lane per (room, agent), all counted together.
     let gid2 = room_named(&g, "team2").await;
-    for (i, a) in g.agents.iter().enumerate().skip(2).take(2) {
+    for (i, a) in g.agents.iter().enumerate().skip(2).take(3) {
         gcmd(
             &g.r,
             &owner(A),
@@ -1405,19 +1405,21 @@ async fn the_ninth_running_lane_is_refused() {
         (B, &gid2, 2),
         (B, &gid, 3),
         (B, &gid2, 3),
+        (C, &gid, 4),
+        (C, &gid2, 4),
     ];
     for (dev, room, agent) in plan {
         start_in(&g, &mut rx, dev, room, &g.agents[agent]).await;
     }
-    assert_eq!(g.r.live.ai_running_lanes(), 8);
+    assert_eq!(g.r.live.ai_running_lanes(), 10);
     let made = lanes(&g.r).len();
     let prepares = g.r.launch.prepares.load(Ordering::SeqCst);
     let ev = gcmd(
         &g.r,
         &owner(C),
         "participant.start",
-        json!({"roomId": gid, "agentId": g.agents[4]}),
-        "c-9",
+        json!({"roomId": gid, "agentId": g.agents[5]}),
+        "c-11",
     )
     .await;
     assert_eq!(code(&ev), "room.limit");
@@ -2438,4 +2440,48 @@ async fn lane_sessions_reach_the_store_late_and_again() {
     until(|| stored("lane-1") == Some(rec(two))).await;
     s.forget("lane-1");
     assert_eq!(s.saved("lane-1"), None);
+}
+
+/// SEC-PROF-11 (owner decision 2026-12-27): a phone's `participant.start` asks for the
+/// vendor-update check of the agent first. A profile that needed the PC only because its CLI
+/// updated itself starts at once; one the check does not approve is still
+/// `profile.reapproval_required`, nothing started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_approves_a_vendor_update_first() {
+    let g = group_rig().await;
+    let (_ga, mut rx) = g.r.live.register(A);
+    let gid = group(&g).await;
+    // The profiles as the vendor-update approval leaves them: approved, as before.
+    let records: ExecProfiles = {
+        let st = g.r.live.rooms.lock().unwrap();
+        let reg = st.exec.registry().inner();
+        g.agents
+            .iter()
+            .zip(HANDLES)
+            .map(|(id, h)| (id.clone(), agent_record(reg, id, h)))
+            .collect()
+    };
+    assert!(
+        g.r.live
+            .rooms
+            .exec_mark(&g.a1, &[ReapprovalReason::FileHashMismatch])
+            .is_some()
+    );
+    let ev = gcmd(
+        &g.r,
+        &owner(A),
+        "participant.start",
+        json!({"roomId": gid, "agentId": g.a1}),
+        "c-1",
+    )
+    .await;
+    assert_eq!(code(&ev), "profile.reapproval_required");
+    assert!(lanes(&g.r).is_empty());
+    *g.r.fake.vendor_approves.lock().unwrap() = Some(records);
+    let (lane, _term) = start(&g, &mut rx, &gid, &g.a1).await;
+    assert!(lanes(&g.r).contains(&lane));
+    assert_eq!(
+        *g.r.fake.vendor_checks.lock().unwrap(),
+        vec![g.a1.clone(), g.a1.clone()]
+    );
 }

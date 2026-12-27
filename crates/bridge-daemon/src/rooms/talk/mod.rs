@@ -45,7 +45,7 @@ pub(crate) const GROUP_CAPABILITY: &str = "ai.group.v1";
 /// 2026-12-17). Announced with [`GROUP_CAPABILITY`]: an older Bridge refuses the field.
 pub(crate) const SEND_NOW_CAPABILITY: &str = "ai.sendnow.v1";
 /// Running lanes of the group at once (on top of the AI rooms' own process limits).
-pub(crate) const MAX_RUNNING_LANES: usize = 8;
+pub(crate) const MAX_RUNNING_LANES: usize = 10;
 /// `participant.state.excerpt`, in bytes.
 pub(crate) const MAX_EXCERPT_BYTES: usize = 200;
 /// `agent.icon` requests per device and minute.

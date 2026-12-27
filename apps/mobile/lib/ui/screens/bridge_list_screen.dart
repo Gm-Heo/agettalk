@@ -208,7 +208,7 @@ class _BridgeTile extends StatelessWidget {
     final (tone, filled) = linkTone(b.link);
     final status = removing
         ? '지우는 중…'
-        : '${linkLabel(b.link)} · 방 ${b.rooms.length}개'
+        : '${linkLabel(b.link)} · 방 ${b.rooms.length + (b.talks.supported ? b.talks.rooms.length : 0)}개'
               '${b.linkError == null ? '' : ' · ${errorLabel(b.linkError!)}'}';
     return PressScale(
       enabled: !removing,
