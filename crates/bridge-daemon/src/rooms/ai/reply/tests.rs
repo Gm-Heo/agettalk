@@ -1580,6 +1580,79 @@ fn a_resumed_claude_lane_ties_its_log_at_once_and_reads_the_next_turn() {
     assert_eq!(names.len(), 1);
 }
 
+/// 2026-12-27 device log: `claude --resume` of a conversation cut in the middle of a tool call
+/// logs the call's end and a synthetic "No response requested." (`stop_sequence`), read only
+/// after the first new prompt was written. Neither a reply nor a turn end: the owner's turn is
+/// still open until the answer to that prompt ends.
+#[test]
+fn the_resume_filler_ends_no_turn() {
+    let synthetic = |stop: &str, text: &str, api: bool| {
+        let mut v: serde_json::Value = serde_json::from_str(&claude_assistant(
+            CWD,
+            false,
+            json!([{"type": "text", "text": text}]),
+        ))
+        .unwrap();
+        v["message"]["model"] = json!("<synthetic>");
+        v["message"]["stop_reason"] = json!(stop);
+        v["isApiErrorMessage"] = json!(api);
+        v.to_string()
+    };
+    let f = Claude::new(Path::new("/c"), CWD, SESSION).unwrap();
+    let l = f.parse(synthetic("stop_sequence", "No response requested.", false).as_bytes());
+    assert_eq!((l.assistant, l.turn_end), (None, false));
+    // An API error, another text, or one that closes a real turn still counts.
+    for line in [
+        synthetic("stop_sequence", "You've hit your limit", true),
+        synthetic("stop_sequence", "Something else", false),
+        synthetic("end_turn", "No response requested.", false),
+    ] {
+        let l = f.parse(line.as_bytes());
+        assert!(l.turn_end && l.assistant.is_some(), "{line}");
+    }
+    // The same words from the model itself are its answer.
+    let own = claude_assistant(
+        CWD,
+        false,
+        json!([{"type": "text", "text": "No response requested."}]),
+    )
+    .replace("\"end_turn\"", "\"stop_sequence\"");
+    assert!(f.parse(own.as_bytes()).turn_end);
+
+    let root = TestRoot::new();
+    let dir = root.path().join("projects").join(slug(CWD).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut src = claude_source(&dir, SystemTime::now(), SESSION);
+    src.wrote("draw it", Instant::now());
+    let log = session_file(&dir, SESSION);
+    let cut = claude_rec(
+        "user",
+        CWD,
+        false,
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t0",
+            "content": "[Tool call interrupted: the session ended]"}]}),
+    );
+    let working = claude_assistant(CWD, false, json!([{"type": "text", "text": "Building."}]))
+        .replace("\"end_turn\"", "\"tool_use\"");
+    write_lines(
+        &log,
+        &[
+            cut,
+            synthetic("stop_sequence", "No response requested.", false),
+            claude_user(CWD, "draw it"),
+            working,
+        ],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["Building."]);
+    assert_eq!(src.take_turn_ends(), 0, "the owner's turn is still open");
+    write_lines(
+        &log,
+        &[claude_assistant(CWD, false, json!([{"type": "text", "text": "Done."}]))],
+    );
+    assert_eq!(texts(&poll_some(&mut src)), ["Done."]);
+    assert_eq!(src.take_turn_ends(), 1);
+}
+
 /// Turn ends (the AI talk group's relay): Claude Code's assistant line with a final
 /// `stop_reason` (`end_turn`, ...) and its interrupt line end a turn; `tool_use` does not, nor a
 /// sub-agent's line. Codex's `task_complete` and `turn_aborted` do.

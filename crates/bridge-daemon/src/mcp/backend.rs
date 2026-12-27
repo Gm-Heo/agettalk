@@ -183,9 +183,10 @@ pub trait GroupPort: Send + Sync {
     }
     /// `send_image`: the image file `path` of the caller's room folder, posted to the room as
     /// the caller's `message.image` (design `ai-talk-group.md` §6.3, SEC-TALK-18): read only
-    /// inside the folder, an image type by its bytes, its size and dimensions in bounds, in the
-    /// caller's own turn of the owner's current (not secret, not command) message, within the
-    /// per-message count. Stored sealed before its event. Default: `feature.disabled`.
+    /// inside the folder, an image type by its bytes, its size and dimensions in bounds, for the
+    /// owner's current (not secret, not command) message, by a lane it was written to (its turn
+    /// or its follow-up work), within the per-message count. Stored sealed before its event.
+    /// Default: `feature.disabled`.
     fn send_image<'a>(
         &'a self,
         _caller: &'a Binding,
@@ -501,7 +502,7 @@ fn text_of(code: &str) -> &'static str {
         "talk.limited" => "refused: the owner has limited you for now; you cannot ask others",
         "room.busy" => "refused: the room is busy; try again later",
         "image.no_conversation" => {
-            "refused: you can post an image only while answering the owner's current message"
+            "refused: you can post an image only for the owner's current message, once you got it"
         }
         "image.limit" => "refused: the image limit for this owner message was reached",
         "image.stopped" => "refused: the owner stopped the agents' talk for this message",
