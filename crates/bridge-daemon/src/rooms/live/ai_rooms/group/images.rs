@@ -9,8 +9,10 @@
 //!   canonical paths after the read).
 //! * **Images only, by their bytes:** PNG, JPEG, GIF, WebP ([`crate::rooms::talk::image`]),
 //!   at most [`MAX_IMAGE_BYTES`] and 8192 pixels a side; JPEG and PNG metadata dropped (JPEG cut at its `EOI`).
-//! * **When:** in the caller's own turn of the owner's current message (never a secret's or a
-//!   CLI command's: they have no talk, [`Exchange`]), at most
+//! * **When:** for the owner's current message only, by a lane it was written to: in the lane's
+//!   own turn of it, or after that turn ended while it is still the last thing written to the
+//!   lane (a CLI goes on by itself when its background command ends). A new owner message ends
+//!   that at once. Never a secret's or a CLI command's (they have no talk, [`Exchange`]); at most
 //!   [`crate::rooms::talk::exchange::MAX_IMAGES_PER_MESSAGE`] per message, 6 a minute per run
 //!   (the MCP limiter),
 //!   never under the emergency lock or a history lock, never from an agent the owner limited,
@@ -106,7 +108,8 @@ impl AiLive {
             let caller_turn = match st.on_turn.get(lane) {
                 Some(o) => Some(o.gmid.clone()),
                 None if st.order.holds(lane) => st.turns.get(lane).cloned(),
-                None => None,
+                // Its turn ended: a follow-up of the message last written to it.
+                None => st.sent_msg.get(lane).cloned(),
             };
             let x = st
                 .exchanges

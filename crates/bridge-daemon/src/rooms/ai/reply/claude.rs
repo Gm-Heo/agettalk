@@ -142,6 +142,25 @@ fn idle_compaction_notice(content: &str) -> bool {
 /// `tool_use` does not: the CLI goes on with the tool's result.
 const TURN_ENDS: [&str; 4] = ["end_turn", "stop_sequence", "max_tokens", "refusal"];
 
+/// What `claude --resume` logs by itself to close a conversation that was cut in the middle of a
+/// turn (the owner's PC, 2026-12-27): no answer to anything.
+const RESUME_FILLER: &str = "No response requested.";
+
+/// Whether an assistant line's `message` is the [`RESUME_FILLER`]: model `<synthetic>`, stop
+/// reason `stop_sequence`, that text alone. It can reach the log after the first new prompt
+/// was written ([`super::ReplySource`] skips only what is there by then): taken for a turn end,
+/// it would end the owner's turn before it began. (An `end_turn` one closes a real turn.)
+fn resume_filler(v: &Value, msg: &Value) -> bool {
+    let is = |k: &str, want: &str| msg.get(k).and_then(Value::as_str) == Some(want);
+    is("model", "<synthetic>")
+        && is("stop_reason", "stop_sequence")
+        && v.get("isApiErrorMessage").and_then(Value::as_bool) != Some(true)
+        && msg
+            .get("content")
+            .and_then(texts)
+            .is_some_and(|t| t.trim() == RESUME_FILLER)
+}
+
 /// The start of the user line Claude Code logs when the owner interrupts a turn.
 const INTERRUPTED: &str = "[Request interrupted by user";
 
@@ -242,6 +261,8 @@ impl LogFormat for Claude {
                     }
                 }
             },
+            // Neither a reply nor a turn end.
+            (Some("assistant"), Some("assistant")) if resume_filler(&v, msg) => {}
             (Some("assistant"), Some("assistant")) => {
                 // A string content is not what the CLI writes for a reply; only text blocks.
                 if content.is_array() {

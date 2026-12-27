@@ -119,7 +119,8 @@ impl Exchange {
         MAX_EXCHANGES.saturating_sub(self.used)
     }
 
-    /// Takes one image post of `caller_turn` (the caller's own turn, as [`Exchange::check`]):
+    /// Takes one image post of `caller_turn` (the owner message of the caller's own turn, or, once
+    /// that ended, the one last written to its lane; unlike [`Exchange::check`]'s):
     /// `Err` is the wire code. Give it back with [`Exchange::image_failed`] if it fails.
     pub(crate) fn take_image(&mut self, caller_turn: Option<&str>) -> Result<(), &'static str> {
         if caller_turn != Some(self.gmid.as_str()) {

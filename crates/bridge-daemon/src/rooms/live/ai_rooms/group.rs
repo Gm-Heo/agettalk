@@ -257,6 +257,10 @@ struct GroupSt {
     /// with its output): output after it is that input's answer. Set to [`Record::Skip`] by a
     /// write that is not a group delivery, and by the emergency lock or a history lock.
     sent_class: HashMap<String, Record>,
+    /// Lane → the group message last written to it (its `message.delivery{sent}`): what its work
+    /// is for, also after its turn ended (`send_image` in a follow-up answer, design §6.3).
+    /// Dropped by a write that is not a group delivery and by the lane's end.
+    sent_msg: HashMap<String, String>,
     /// Chat room → the agents' talk of its current owner message (design §6.2; memory only,
     /// dropped with the transcripts).
     exchanges: HashMap<String, Exchange>,
@@ -1541,6 +1545,10 @@ impl AiLive {
                             st.injected(&room, true);
                         }
                         let msg = msg.map(|(e, s, r, _)| (e, s, r));
+                        match st.lane_msgs.get(message_id).map(|m| m.group_message_id.clone()) {
+                            Some(gmid) => st.sent_msg.insert(room.clone(), gmid),
+                            None => st.sent_msg.remove(&room),
+                        };
                         st.sent_class.insert(room.clone(), class);
                         if let Some((echo, secret, _)) = msg {
                             let t = st
@@ -1698,6 +1706,7 @@ impl AiLive {
             st.deferred.remove(lane);
             st.turn_origins.remove(lane);
             st.sent_class.remove(lane);
+            st.sent_msg.remove(lane);
             st.cards.retain(|_, (l, _)| l != lane);
             let step = st.finish_turn(lane, Some("ended"));
             // Its open asks, and those asked of it, end: no answer comes of them (§6.2).

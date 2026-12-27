@@ -513,8 +513,9 @@ impl Tool {
                 "Show the owner an image you made (a chart, a picture, a screenshot): save it \
                  in your room folder (your working folder) first, then give its path (relative \
                  to the folder). PNG, JPEG, GIF or WebP, at most 5 MiB and 8192 pixels a side; \
-                 caption at most 500 bytes. Only during your turn of the owner's current \
-                 message, at most 10 per message. Other agents see only the caption. Returns \
+                 caption at most 500 bytes. Only for the owner's current message to you (also \
+                 when your background work for it ends later, until the owner writes again), \
+                 at most 10 per message. Other agents see only the caption. Returns \
                  {accepted, imageId}."
             }
             // The browser tools: `browser_tools::description`.

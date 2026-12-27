@@ -295,5 +295,101 @@ async fn sec_talk_18_an_image_not_sent_is_deleted() {
     );
 }
 
+/// A follow-up answer after the lane's turn ended (a background command of the owner's message
+/// finished, 2026-12-27) may still post, under the same count and the owner's stop; not a lane
+/// the message was not written to, and no longer once the owner sent a newer message, whoever
+/// it is for. `say_to` stays bound to the open turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sec_talk_18_a_follow_up_posts_until_the_next_owner_message() {
+    use crate::rooms::ai::{AiEvent, ReplyMark};
+    let root = TestRoot::new();
+    let room = root.join("room");
+    std::fs::create_dir_all(&room).unwrap();
+    std::fs::write(room.join("chart.png"), TINY_PNG).unwrap();
+
+    let g = group_rig().await;
+    let (_ga, mut rx) = g.r.live.register(A);
+    let gid = group(&g).await;
+    let (l1, _t1) = start(&g, &mut rx, &gid, &g.a1).await;
+    let (l2, _t2) = start(&g, &mut rx, &gid, &g.a2).await;
+    put_lane_in(&g, &l1, &room);
+    put_lane_in(&g, &l2, &room);
+    let generation = g.r.ai().rooms.get(&l2).unwrap().generation();
+    let mark = |mark| {
+        let ev = AiEvent::ReplyMark {
+            room_id: l2.clone(),
+            generation,
+            mark,
+        };
+        g.r.ai().group_observe_for_test(&g.r.live, &ev);
+    };
+    let caller = super::run_binding(&l2, &g.a2, u64::from(generation));
+    mark(ReplyMark::Bound);
+
+    let ev = send(&g.r, &gid, "@codex build and show it", "c-1");
+    let g1 = ev.payload["messageId"].as_str().unwrap().to_owned();
+    next(&mut rx, delivery(&g1, &g.a2, "sent")).await;
+    // The turn ends (its folder is let go); the background command goes on.
+    mark(ReplyMark::TurnEnd);
+    assert!(!g.r.ai().group_holds_folder_for_test(&l2), "the turn is over");
+    assert!(post(&g, &l2, &g.a2, "chart.png", None).await.is_ok());
+    let ev = next(&mut rx, |e| e.kind == "message.image").await;
+    assert_eq!(ev.payload["groupMessageId"], g1.as_str());
+    // Claude never got the message; asking another agent needs the open turn.
+    assert_eq!(
+        post(&g, &l1, &g.a1, "chart.png", None).await,
+        Err("image.no_conversation")
+    );
+    assert_eq!(
+        g.r.live
+            .say_to_for_test(&caller, "claude", "hi")
+            .await
+            .map(|a| a.remaining),
+        Err("talk.no_conversation")
+    );
+    // The message's count goes on.
+    for i in 1..10 {
+        assert!(post(&g, &l2, &g.a2, "chart.png", None).await.is_ok(), "{i}");
+    }
+    assert_eq!(
+        post(&g, &l2, &g.a2, "chart.png", None).await,
+        Err("image.limit")
+    );
+
+    // A newer owner message, to the other agent only: the earlier work posts no more.
+    let ev = send(&g.r, &gid, "@claude something else", "c-2");
+    let g2 = ev.payload["messageId"].as_str().unwrap().to_owned();
+    next(&mut rx, delivery(&g2, &g.a1, "sent")).await;
+    assert_eq!(
+        post(&g, &l2, &g.a2, "chart.png", None).await,
+        Err("image.no_conversation")
+    );
+
+    // The owner's stop holds for a follow-up too. (Claude's turn lets the folder go first.)
+    let ev = AiEvent::ReplyMark {
+        room_id: l1.clone(),
+        generation: g.r.ai().rooms.get(&l1).unwrap().generation(),
+        mark: ReplyMark::TurnEnd,
+    };
+    g.r.ai().group_observe_for_test(&g.r.live, &ev);
+    let ev = send(&g.r, &gid, "@codex once more", "c-3");
+    let g3 = ev.payload["messageId"].as_str().unwrap().to_owned();
+    next(&mut rx, delivery(&g3, &g.a2, "sent")).await;
+    mark(ReplyMark::TurnEnd);
+    let ev = gcmd(
+        &g.r,
+        &owner(A),
+        "talk.stop_exchange",
+        json!({"roomId": gid}),
+        "c-stop",
+    )
+    .await;
+    assert_eq!(ev.kind, "room.state", "{:?}", ev.payload);
+    assert_eq!(
+        post(&g, &l2, &g.a2, "chart.png", None).await,
+        Err("image.stopped")
+    );
+}
+
 /// Just over the image limit.
 const MAX_BIG: usize = bridge_storage::history::MAX_IMAGE_BYTES + 1;
